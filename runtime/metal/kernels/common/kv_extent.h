@@ -115,3 +115,51 @@ struct SplashKvAddressing {
     return tensors;
   }
 };
+
+// One KV head's slab of a page of a layer of values alone
+// (kv::Layout::keysFromValues), and its scales (INT8's; none for BF16).
+template <typename CacheElement> struct SplashKvValueSlab {
+  device typename SplashKvFormat<CacheElement>::Stored *values;
+  device typename SplashKvFormat<CacheElement>::Scale *scales;
+};
+
+// The values of a layer of KVHeads heads of HeadDim that holds them alone in
+// one place of a slot of PageKVHeads heads of PageHeadDim (kv::Layout::place,
+// splash_kv_place): its places are the slot's keys plane and then its values
+// plane, each split by the layer's heads (Gemma 4's full layers: 2 heads of
+// 512 in 8 of 256, 2 places a plane, 4 a slot), its values dimension-major
+// in either plane and its scales in the scale plane beside it, a head's
+// slabs as a view's (splash_kv_view_slab).
+template <uint KVHeads, uint HeadDim, typename CacheElement, uint PageKVHeads, uint PageHeadDim>
+struct SplashKvValuesAddressing {
+  static_assert(splash_kv_element_per_dimension<CacheElement>(), "values alone take an element a dimension");
+  static_assert(PageKVHeads * PageHeadDim % (KVHeads * HeadDim) == 0 && HeadDim % PageHeadDim == 0,
+                "a layer's heads take whole places of a plane");
+  static constexpr constant uint PlanePlaces = PageKVHeads * PageHeadDim / (KVHeads * HeadDim);
+  using Bytes = SplashKvPageBytes<PageKVHeads, PageHeadDim, CacheElement>;
+  using Format = SplashKvFormat<CacheElement>;
+  uint region;
+  uint head;
+  ulong data_offset;
+  ulong scale_offset;
+
+  SplashKvValuesAddressing(SplashKvLayer kv, uint kv_head) : region(splash_kv_region(kv)) {
+    const uint place = splash_kv_place(kv), plane = place / PlanePlaces;
+    head = place % PlanePlaces * KVHeads + kv_head;
+    data_offset = plane ? splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale, 0, SPLASH_KV_VALUES, 0) : 0;
+    scale_offset = splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale, 0,
+                                    plane ? SPLASH_KV_VALUE_SCALES : SPLASH_KV_KEY_SCALES, 0);
+  }
+
+  SplashKvValueSlab<CacheElement> page(SplashKvPage entry) const {
+    const uint index = splash_kv_page_index(entry);
+    device uchar *at = splash_kv_extent(entry, index) + region;
+    SplashKvValueSlab<CacheElement> slab{};
+    slab.values = reinterpret_cast<device typename Format::Stored *>(at + data_offset) +
+                  splash_kv_view_slab(index, PageKVHeads, PageHeadDim, head, HeadDim);
+    if constexpr (Format::TokenScales)
+      slab.scales = reinterpret_cast<device typename Format::Scale *>(at + scale_offset) +
+                    splash_kv_view_scale_slab(index, PageKVHeads, head);
+    return slab;
+  }
+};

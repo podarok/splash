@@ -484,8 +484,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # as a tail of 4 (Engine::kReplyTailStates), which retires down to the
 # reply's last state once a start goes on from it (Engine::retireReplyTail),
 # so that the states such a claim counts do not grow with each page of each
-# reply.
-ENGINE_LINE_BUDGET = 35_899
+# reply. 35,929 adds 30 for Gemma 4's full layers kept as values alone
+# (kv::Layout::keysFromValues): a persistent cache namespace of their own and
+# the start's line naming a cache of their keys and values that it no longer
+# reads (staleKeysCacheNote).
+ENGINE_LINE_BUDGET = 35_929
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

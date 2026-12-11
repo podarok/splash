@@ -452,7 +452,12 @@ struct QwenHybridLayout : QwenTargetDimensions {
             // A second geometry's layers (Gemma 4's full layers,
             // those of the base page) store it as a view in their slots.
             .baseKvHeads = fullAttentionKvHeads,
-            .baseHeadDimension = fullAttentionHeadDimension};
+            .baseHeadDimension = fullAttentionHeadDimension,
+            // Whose keys are their values' (K = V), both of one RMS norm,
+            // the keys' weighted and the values' not: K = RoPE(w x V), so
+            // their pages hold the values alone and their attention rebuilds
+            // the keys.
+            .keysFromValues = fullAttentionSharedKv && valueNorm};
   }
   // The GDN layers' state and, after it in a cell, a PLE convolution's
   // history and the QSA indexer's pending keys.
