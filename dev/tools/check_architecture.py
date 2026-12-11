@@ -459,7 +459,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # model whose states hold no bytes (Gemma 4 without a draft): a state's slot
 # is a page there (model::CompositeStateLayout::slotPayloadBytes), which the
 # start opens the tier for and reports, where its quota opened nothing.
-ENGINE_LINE_BUDGET = 35_614
+# 35,616 adds 2 for a reply's states of no bytes, each page's kept, so a
+# follow-up that renders the reply back in part resumes where it leaves it.
+ENGINE_LINE_BUDGET = 35_616
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
