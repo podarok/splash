@@ -240,8 +240,8 @@ void checkLayout() {
         "packed q|k|v widths: sliding 8192, full q|k 9216");
   const splash::kv::Layout kv = layout.kvLayout();
   check(kv.valid() && kv.attentionLayers == 30 && kv.kvHeads == 8 && kv.headDimension == 256 &&
-            kv.windowTokens == 1023 && kv.pageSlots() == 5 && kv.windowUnitPages() == 5,
-        "KV pages: 8 x 256 slots, window 1023, 5 base slots (full layers) and 5 window pages");
+            kv.windowTokens == 1023 && kv.keysFromValues && kv.pageSlots() == 2 && kv.windowUnitPages() == 13,
+        "KV pages: 8 x 256 slots, window 1023, the full layers' values alone in 2 base slots, 13 window pages");
   check(full.kvWidth() <= kv.kvHeads * kv.headDimension, "the full layers' 2 x 512 K/V fits a slot as a view");
   check(layout.stopTokens.tokens().size() == 3 && layout.stopTokens.contains(1) && layout.stopTokens.contains(106) &&
             layout.stopTokens.contains(50) && layout.vocabularySize == 262'144 && layout.logitSoftcap == 30.0F &&

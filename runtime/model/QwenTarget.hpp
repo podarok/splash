@@ -332,8 +332,11 @@ struct QwenTargetPrefillBuffers final {
   // made as ropeCos and ropeSin are; none for one geometry.
   metal::MetalBuffer fullRopeCos;
   metal::MetalBuffer fullRopeSin;
-  // The RoPE inverse frequencies the tables were made of (rotaryPairs).
+  // The RoPE inverse frequencies the tables were made of (rotaryPairs), and
+  // those of the second geometry's (fullRopeCos), with which a layer of
+  // values alone rebuilds its keys (ops::RebuiltKeys).
   metal::MetalBuffer ropeInverseFrequencies;
+  metal::MetalBuffer fullRopeInverseFrequencies;
   // Each sequence's rows of the chunk (SplashLaneRows), as the host writes
   // them, which the attention layers read (ops::AttentionRows).
   metal::MetalBuffer laneRows;

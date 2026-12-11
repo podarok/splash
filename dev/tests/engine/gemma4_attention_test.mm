@@ -42,9 +42,13 @@ using test::require;
 constexpr uint32_t kPageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
 constexpr std::array<uint32_t, 5> kFullLayers{5, 11, 17, 23, 29};
 
-kv::Layout gemmaLayout(kv::Format format) {
+// The family's layout keeps the full layers' values alone
+// (kv::Layout::keysFromValues, checkValuesOnly); `keys` gives the layout of
+// a base view of keys and values, the one the checks below it take.
+kv::Layout gemmaLayout(kv::Format format, bool keys = true) {
   kv::Layout layout = model::Gemma4Layout{}.kvLayout();
   layout.format = format;
+  layout.keysFromValues = !keys;
   return layout;
 }
 
@@ -407,6 +411,127 @@ std::vector<std::string> checkKernels(kv::Format format) {
   return names;
 }
 
+// The family's layout, of the full layers' values alone (keysFromValues):
+// four layers a slot, two base slots for five layers, the window's layers in
+// slots of their own; a layer's bytes a token half a base view's of keys and
+// values; the places' values and scales (kv_extent.h's
+// SplashKvValuesAddressing) filling a slot's two planes exactly; the
+// kernels the host picks, which never score INT8 queries.
+std::vector<std::string> checkValuesOnly(kv::Format format) {
+  const std::string what = "gemma4 " + name(format) + " values alone: ";
+  const std::string f = format == kv::Format::Int8 ? "q8" : "bf16";
+  const kv::Layout pool = gemmaLayout(format, false), keys = gemmaLayout(format);
+  require(model::Gemma4Layout{}.kvLayout().keysFromValues, what + "the family keeps the full layers' keys");
+  require(pool.valid() && pool.hasBaseView() && !pool.isView(), what + "invalid");
+  require(pool.basePlaces() == 4 && pool.pageSlots() == 2 && pool.windowUnitPages() == 13 && pool.blockPages() == 14 &&
+              pool.blockRegions() == 27,
+          what + "slots");
+  require(!pool.pageLayout(0).isView() && pool.pageLayout(0).kvHeads == 8, what + "base page commits as the view");
+  for (uint32_t i = 0; i < kFullLayers.size(); ++i) {
+    const uint32_t layer = kFullLayers[i];
+    require(pool.blockPage(layer) == 0 && pool.region(layer) == i / 4 && pool.place(layer) == i % 4,
+            what + "full layer " + std::to_string(layer) + "'s slot or place");
+    const kv::Layout attends = pool.layerLayout(layer);
+    require(attends.isView() && attends.keysFromValues && attends.valid(), what + "full layer's layout");
+  }
+  std::set<uint32_t> regions;
+  for (uint32_t layer = 0; layer < 30; ++layer)
+    if (pool.windowed(layer)) {
+      require(pool.place(layer) == 0 && pool.region(layer) >= 2 && regions.insert(pool.region(layer)).second,
+              what + "window layer " + std::to_string(layer) + " shares a region");
+    }
+  require(regions.size() == 25, what + "window regions");
+
+  // A full layer's bytes a token: what it holds, its 2 heads' values and in
+  // INT8 their scales, half of a view's keys and values; what it takes, a
+  // place (a quarter slot), half of a view's half slot. (A head of 512 keeps
+  // its scale in the first of its two physical heads' rows, either way.)
+  const uint64_t element = format == kv::Format::Int8 ? 1 : 2;
+  const uint64_t scale = format == kv::Format::Int8 ? sizeof(float) : 0;
+  const uint64_t valuesAlone = 2 * (512 * element + scale), keysAndValues = 2 * valuesAlone;
+  const uint64_t place = pool.bytesPerLayerPage() / pool.basePlaces() / kPageTokens;
+  const uint64_t halfSlot = keys.bytesPerLayerPage() / 2 / kPageTokens;
+  require(place >= valuesAlone && place * pool.basePlaces() * kPageTokens == pool.bytesPerLayerPage(),
+          what + "a place does not hold a layer's values");
+  require(2 * place == halfSlot && 2 * valuesAlone == keysAndValues, what + "a full layer's bytes a token are not halved");
+  require(pool.bytesPerModelPage() * 5 == keys.bytesPerModelPage() * 2, what + "the base page is not 2 slots of 5");
+  std::cout << "  " << name(format) << ": a full layer's KV a token " << keysAndValues << " -> " << valuesAlone
+            << " B held, " << halfSlot << " -> " << place << " B taken; base page " << keys.bytesPerModelPage()
+            << " -> " << pool.bytesPerModelPage() << " B a page of " << kPageTokens << " tokens\n";
+
+  // Every place's values and scales in a page's slot, as the store and the
+  // split address them, fill its keys' and values' planes once each.
+  const uint32_t extentPages = 3, slot = 1;
+  const auto data = static_cast<uint32_t>(pool.dataBytesPerLayerPage());
+  const auto scales = static_cast<uint32_t>(pool.scaleBytesPerLayerPage());
+  for (uint32_t page = 0; page < extentPages; ++page) {
+    std::vector<uint8_t> planes(2 * uint64_t{8} * kPageTokens * 256), rows(format == kv::Format::Int8 ? 2 * 8 * kPageTokens : 0);
+    for (uint32_t place = 0; place < 4; ++place)
+      for (uint32_t kvHead = 0; kvHead < 2; ++kvHead) {
+        const uint32_t plane = place / 2, head = place % 2 * 2 + kvHead;
+        const uint32_t tensor = plane ? SPLASH_KV_VALUES : SPLASH_KV_KEYS;
+        const uint64_t base = splash_kv_offset(extentPages, data, scales, slot, tensor, 0);
+        const uint64_t own = splash_kv_offset(extentPages, data, scales, slot, tensor, page);
+        const uint64_t slab = splash_kv_view_slab(page, 8, 256, head, 512);
+        for (uint32_t token = 0; token < kPageTokens; ++token) {
+          for (uint32_t d = 0; d < 512; ++d) {
+            const uint64_t at = base + (slab + splash_kv_value_element(0, token, d, 512)) * element;
+            const uint64_t index = (at - own) / element;
+            require(at >= own && index < planes.size() / 2 && !planes[plane * planes.size() / 2 + index]++,
+                    what + "a value outside its page's plane or shared");
+          }
+          if (!rows.empty()) {
+            const uint32_t scaleTensor = plane ? SPLASH_KV_VALUE_SCALES : SPLASH_KV_KEY_SCALES;
+            const uint64_t at = splash_kv_offset(extentPages, data, scales, slot, scaleTensor, 0) +
+                                (splash_kv_view_scale_slab(page, 8, head) + splash_kv_scale_element(0, token)) * sizeof(float);
+            const uint64_t index = (at - splash_kv_offset(extentPages, data, scales, slot, scaleTensor, page)) / sizeof(float);
+            require(index < rows.size() / 2 && !rows[plane * rows.size() / 2 + index]++,
+                    what + "a scale outside its page's rows or shared");
+          }
+        }
+      }
+    // A view's head h keeps its scales in row h: rows 0-3 of each plane.
+    bool scaleRows = true;
+    for (uint64_t index = 0; index < rows.size(); ++index)
+      scaleRows = scaleRows && rows[index] == (index % (8 * kPageTokens) < 4 * kPageTokens);
+    require(std::all_of(planes.begin(), planes.end(), [](uint8_t used) { return used == 1; }) && scaleRows,
+            what + "the places do not fill the slot's planes");
+  }
+
+  // Its kernels: the view's own, never INT8 queries; the base page commits
+  // as the pages' 8 x 256.
+  const kv::Layout view = pool.layerLayout(kFullLayers[0]);
+  const ops::AttentionTraits fullTraits{.scoreScale = 1.0F, .valueNorm = true, .sharedKv = true};
+  require(ops::PagedAttention::compiles(16, view, false, 64, fullTraits), what + "not compiled");
+  std::vector<std::string> names;
+  const auto expect = [&](const std::string &got, const std::string &want) {
+    require(got == want, what + got + " is not " + want);
+    names.push_back(got);
+  };
+  expect(ops::PagedAttention::pathCommitKernel(pool.pageLayout(0)), "attention_" + f + "_commit_kv8");
+  expect(ops::PagedAttention::projectionKernel(16, view, {}, true), "attention_" + f + "_qkv_kv2_g8_d512_vonly_f32");
+  require(ops::PagedAttention::packedRowWidth(16, view) == 9216, what + "packed row is not q + k (K = V)");
+  for (const auto [history, rows] : {std::pair{4000U, 4U}, std::pair{0U, 64U}, std::pair{32000U, 64U}})
+    for (const auto activations : {ops::Int8Activations::Off, ops::Int8Activations::On}) {
+      const uint32_t pages = (history + rows + kPageTokens - 1) / kPageTokens;
+      const uint32_t stride = (rows + kPageTokens - 1) / kPageTokens * kPageTokens;
+      const std::array chunk{ops::PagedAttention::chunkParams(history, rows, stride, pages)};
+      const ops::AttentionPlan plan = ops::PagedAttention::plan(chunk, 16, view, ops::kApple10Attention, activations,
+                                                                ops::PagedAttention::workspace(4096, 16, view), {});
+      expect(plan.splitPipeline(), "attention_" + f + "_split_kv2_g8_d512_vonly");
+      expect(plan.reducePipeline(), "attention_reduce_kv2_g8_d512_vonly");
+    }
+
+  // Values alone only in a view of whole places, in formats of no scale blocks.
+  kv::Layout nvfp4 = pool;
+  nvfp4.format = kv::Format::Nvfp4;
+  require(!nvfp4.valid(), what + "NVFP4 accepted");
+  kv::Layout noView = pool;
+  noView.baseKvHeads = noView.baseHeadDimension = 0;
+  require(!noView.valid(), what + "values alone without a base view accepted");
+  return names;
+}
+
 // The full layers' table: theta^(-i / 256) for the 64 rotated of 256 pairs,
 // as ggml's freq_base^(-2i / n_dims) over 512 dimensions; YaRN refused.
 void checkProportionalRope() {
@@ -448,6 +573,10 @@ int main(int argc, char **argv) {
     });
     run(name(format) + " kernels for both geometries", [&] {
       const std::vector<std::string> names = checkKernels(format);
+      kernels.insert(kernels.end(), names.begin(), names.end());
+    });
+    run(name(format) + " full layers' values alone (keys rebuilt)", [&] {
+      const std::vector<std::string> names = checkValuesOnly(format);
       kernels.insert(kernels.end(), names.begin(), names.end());
     });
   }

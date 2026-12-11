@@ -108,9 +108,12 @@ inline void full_qkv_storage_phase(
 // row's page slot (splash_store_kv_slot), in pages of PageKVHeads heads of
 // PageHeadDim (a view's, kv::Layout::baseView). Scores scale by 1 in the
 // attention (SPLASH_ATTENTION_SCORE_SCALE_ONE), so the queries are not
-// scaled here.
+// scaled here. ValuesOnly (a layer of values alone, kv::Layout::
+// keysFromValues, SharedKv's): a K head stores its value alone, in its place
+// of the slot (splash_store_value_slot), and its key, RoPE(k_norm weight x
+// value), is rebuilt where the attention reads it (splash_rebuilt_key).
 template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, uint RotaryHalf, bool SharedKv, class W,
-          typename CacheElement, uint PageKVHeads, uint PageHeadDim>
+          typename CacheElement, uint PageKVHeads, uint PageHeadDim, bool ValuesOnly = false>
 inline void gemma_qkv_storage_phase(
     device const bfloat *qkv, device const W *q_norm, device const W *k_norm, device const float *rope_cos,
     device const float *rope_sin, device bfloat *queries, device const SplashKvPage *page_table,
@@ -120,6 +123,7 @@ inline void gemma_qkv_storage_phase(
   static_assert(QHeads % KHeads == 0);
   static_assert(RotaryPairs != 0 && RotaryPairs <= RotaryHalf && RotaryHalf + RotaryPairs <= HeadDim,
                 "the rotated pairs are dimensions of the head");
+  static_assert(!ValuesOnly || SharedKv, "a layer of values alone has its keys' rows as its values'");
   constexpr uint QWidth = QHeads * HeadDim, KWidth = KHeads * HeadDim;
   constexpr uint PackedStride = QWidth + (SharedKv ? 1 : 2) * KWidth;
   const uint sequence_row = group.y;
@@ -168,6 +172,10 @@ inline void gemma_qkv_storage_phase(
             thread_index] = result;
     return;
   }
-  splash_store_kv_slot<KHeads, HeadDim, CacheElement, false, PageKVHeads, PageHeadDim>(
-      page, sequence, params.kv, maxima, head_index, sequence_row, result, value, thread_index, lane, simd_group);
+  if constexpr (ValuesOnly)
+    splash_store_value_slot<KHeads, HeadDim, CacheElement, PageKVHeads, PageHeadDim>(
+        page, sequence, params.kv, maxima, head_index, sequence_row, value, thread_index, lane, simd_group);
+  else
+    splash_store_kv_slot<KHeads, HeadDim, CacheElement, false, PageKVHeads, PageHeadDim>(
+        page, sequence, params.kv, maxima, head_index, sequence_row, result, value, thread_index, lane, simd_group);
 }

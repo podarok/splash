@@ -214,7 +214,10 @@ constant uint SplashAttentionLanesPerRow = 4;
 // holds rows of the block tests them.
 // Masked false is a page every row of the tile sees wholly
 // (splash_attention_whole_pages): its tokens are all seen, untested.
-template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Masked, typename Score>
+// KeyScales false: the scores are of keys that take no scale (rebuilt from
+// the values, splash_rebuilt_key_attention_tile), the values still do.
+template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Masked, typename Score,
+          bool KeyScales = true>
 inline void splash_attention_page_softmax(
     threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
@@ -271,7 +274,7 @@ inline void splash_attention_page_softmax(
   float score[TokensPerLane];
   {
     float4 low = float4(scores4[0]), high = float4(scores4[1]);
-    if constexpr (Quantized) {
+    if constexpr (Quantized && KeyScales) {
       low *= key_scales[vector];
       high *= key_scales[vector + 1];
     }
@@ -521,6 +524,167 @@ inline void splash_paged_attention_tile(
   }
   auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M},
                        array<int, 2>{1, D});
+  running.store(target.slice<D, M>(0, 0));
+  if (thread_index < M) {
+    statistics[(slot * M + thread_index) * 2] = row_max[thread_index];
+    statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
+  }
+}
+
+// The position whose RoPE rotated the key at `slot`: its own, or for a slot
+// of a tree's block (from its anchor, below `visible`) its row's anchor plus
+// depth, as the projection rotated the row (rope_build_tree_tables).
+inline uint splash_rebuilt_key_position(SplashAttentionTree block, uint slot, uint visible) {
+  return block.rows && slot >= block.anchor && slot < visible ? block.anchor + block.rows[slot - block.anchor].depth
+                                                              : slot;
+}
+
+// One tile over its split's pages of a layer of values alone
+// (kv::Layout::keysFromValues): splash_paged_attention_tile's page loop,
+// whose keys each page rebuilds from its values as the projection made them
+// (gemma_qkv_storage_phase): a key's dimension d is bf16(k_norm[d] x value[d])
+// and, for d a dimension of a rotated pair (i, i + RotaryHalf), i below
+// RotaryPairs, rotated by RoPE at the key's position
+// (splash_rebuilt_key_position) by the pair's inverse frequency, as
+// target_rope_pair computes a table's (YaRN's scale 1: the host takes none).
+// The keys are rebuilt into threadgroup memory a chunk of Chunk dimensions
+// at a time, dimension-major like the values, and each chunk's product adds
+// into the page's scores; so the keys take no scale (KeyScales false) and the
+// values theirs as in the page loop. BF16 queries alone (no INT8 codes).
+// `block`: a decode lane's tree from its anchor (rows null for a prompt).
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, typename CacheElement,
+          uint ScoreScaleBits, uint PageKVHeads, uint PageHeadDim, uint RotaryPairs, uint RotaryHalf>
+inline void splash_rebuilt_key_attention_tile(
+    device bfloat *tile_queries, device const SplashKvPage *page_table, SplashKvLayer kv, uint kv_head,
+    uint committed_tokens, uint active_rows, uint splits, uint split, device float *partials,
+    device float *statistics, ulong slot, threadgroup float *scores, threadgroup bfloat *probabilities,
+    threadgroup bfloat *keys, threadgroup float *row_max, threadgroup float *row_sum,
+    threadgroup float *previous_scale, threadgroup atomic_uint *rescale, SplashAttentionTree tree,
+    SplashAttentionTree block, device const float *key_norm, device const float *inverse_frequencies,
+    uint thread_index) {
+  constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
+  constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
+  constexpr ushort N = SplashKvPageTokens;
+  constexpr ushort D = HeadDim;
+  constexpr ushort Chunk = 128;
+  static_assert(D % Chunk == 0 && RotaryPairs <= RotaryHalf && RotaryHalf + RotaryPairs <= HeadDim,
+                "whole chunks, and rotated pairs of the head");
+  static_assert(Chunk * N % 256 == 0, "a chunk's keys are whole rounds of the 256 threads");
+  const bool in_tree = tree.rows != nullptr;
+  const uint visible_tokens = committed_tokens + active_rows;
+  const uint pages = splash_attention_pages(visible_tokens);
+  const uint per_split = splash_attention_pages_per_split(pages, splits);
+  const uint page_begin = split * per_split;
+  if (page_begin >= pages)
+    return;
+  const uint page_end = min(pages, page_begin + per_split);
+  const float score_scale = splash_attention_score_scale<HeadDim, ScoreScaleBits>();
+  if (thread_index < M) {
+    row_max[thread_index] = -INFINITY;
+    row_sum[thread_index] = 0.0f;
+  }
+  uint ancestors = 0, depth = 0;
+  if (in_tree && thread_index < SplashAttentionLanesPerRow * M) {
+    const SplashTreeRow place =
+        tree.rows[min(thread_index / SplashAttentionLanesPerRow / QueryHeadsPerKVHead, active_rows - 1)];
+    ancestors = place.ancestors;
+    depth = place.depth;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  auto qt = tensor(tile_queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+  auto st = tensor(scores, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+  auto pt = tensor(probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+  auto kc = tensor(keys, dextents<int, 2>{N, Chunk}, array<int, 2>{1, N});
+  auto p0 = pt.slice<N, M>(0, 0);
+  auto q0 = qt.template slice<Chunk, M>(0, 0);
+  auto k0 = kc.template slice<N, Chunk>(0, 0);
+  auto value_type = tensor(static_cast<device CacheElement *>(nullptr), dextents<int, 2>{N, D}, array<int, 2>{1, N});
+  auto v0 = value_type.template slice<N, D>(0, 0);
+  const SplashKvValuesAddressing<KVHeads, HeadDim, CacheElement, PageKVHeads, PageHeadDim> addressing(kv, kv_head);
+  constexpr auto qk_descriptor =
+      matmul2d_descriptor(M, N, Chunk, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pv_descriptor =
+      matmul2d_descriptor(M, D, N, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_descriptor, execution_simdgroups<8>> qk;
+  matmul2d<pv_descriptor, execution_simdgroups<8>> pv;
+  auto running = pv.template get_destination_cooperative_tensor<decltype(p0), decltype(v0), float>();
+  const bool running_full = uint(running.get_capacity()) * (8u * 32u) == uint(M) * D;
+#pragma unroll
+  for (ushort index = 0; index < running.get_capacity(); ++index) {
+    if (running_full || running.is_valid_element(index))
+      running[index] = 0.0f;
+  }
+
+  const SplashAttentionWholePages whole =
+      splash_attention_whole_pages<0>(committed_tokens, active_rows, in_tree, tree.anchor);
+  // A thread's token of the page and its first dimension of a chunk: the
+  // threads take a dimension's 32 tokens side by side, as the values lie.
+  const uint token = thread_index % N;
+  for (uint page = page_begin; page < page_end; ++page) {
+    const SplashKvValueSlab<CacheElement> slab = addressing.page(page_table[page]);
+    const uint token_start = page * N;
+    const float value_scale = Quantized ? slab.scales[token] : 1.0f;
+    const uint position = splash_rebuilt_key_position(block, token_start + token, visible_tokens);
+    const auto weighted = [&](uint dimension) {
+      return float(bfloat(key_norm[dimension] * float(bfloat(float(slab.values[dimension * N + token]) * value_scale))));
+    };
+    auto page_scores = qk.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    const bool scores_full = uint(page_scores.get_capacity()) * (8u * 32u) == uint(M) * N;
+#pragma unroll
+    for (ushort index = 0; index < page_scores.get_capacity(); ++index) {
+      if (scores_full || page_scores.is_valid_element(index))
+        page_scores[index] = 0.0f;
+    }
+    for (uint chunk = 0; chunk < D / Chunk; ++chunk) {
+      for (uint element = thread_index; element < Chunk * N; element += 256) {
+        const uint dimension = chunk * Chunk + element / N;
+        const uint pair = dimension < RotaryHalf ? dimension : dimension - RotaryHalf;
+        float key = weighted(dimension);
+        if (pair < RotaryPairs) {
+          const float partner = weighted(dimension < RotaryHalf ? dimension + RotaryHalf : dimension - RotaryHalf);
+          const float angle = float(position) * inverse_frequencies[pair];
+          const float cosine = cos(angle), sine = sin(angle);
+          key = dimension < RotaryHalf ? key * cosine - partner * sine : key * cosine + partner * sine;
+        }
+        keys[element] = bfloat(key);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      auto qs = qt.template slice<Chunk, M>(chunk * Chunk, 0);
+      qk.run(qs, k0, page_scores);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    page_scores.store(st.template slice<N, M>(0, 0));
+    if (thread_index == 0)
+      atomic_store_explicit(rescale, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const float4 *value_scales = reinterpret_cast<device const float4 *>(slab.scales);
+    if (page >= whole.begin && page < whole.end)
+      splash_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, 0, Quantized, false, float, false>(
+          scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale, value_scales, value_scales,
+          token_start, visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth,
+          thread_index);
+    else
+      splash_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, 0, Quantized, true, float, false>(
+          scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale, value_scales, value_scales,
+          token_start, visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth,
+          thread_index);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(rescale, memory_order_relaxed)) {
+#pragma unroll
+      for (ushort index = 0; index < running.get_capacity(); ++index) {
+        if (!running_full && !running.is_valid_element(index))
+          continue;
+        auto coordinates = running.get_multidimensional_index(index);
+        running[index] *= previous_scale[coordinates[1]];
+      }
+    }
+    auto vt = tensor(slab.values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
+    auto vs = vt.template slice<N, D>(0, 0);
+    pv.run(p0, vs, running);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M}, array<int, 2>{1, D});
   running.store(target.slice<D, M>(0, 0));
   if (thread_index < M) {
     statistics[(slot * M + thread_index) * 2] = row_max[thread_index];

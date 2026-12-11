@@ -476,8 +476,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # the next ones' points. 35,801 adds 57 for a copy ahead that takes the end
 # of a conversation used before as many others as the runtime has lanes, its
 # chain with it (Cache::idleEnd), so that a loop of new conversations keeps
-# writing points at a full quota and live ones still take none in turn.
-ENGINE_LINE_BUDGET = 35_801
+# writing points at a full quota and live ones still take none in turn. 35,831
+# adds 30 for Gemma 4's full layers kept as values alone
+# (kv::Layout::keysFromValues): a persistent cache namespace of their own and
+# the start's line naming a cache of their keys and values that it no longer
+# reads (staleKeysCacheNote).
+ENGINE_LINE_BUDGET = 35_831
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

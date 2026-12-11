@@ -10,6 +10,7 @@
 #include "engine/RuntimeResources.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryPlan.hpp"
+#include "model/Gemma4.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/Runtime.hpp"
@@ -553,6 +554,29 @@ void testPersistentCacheNamespace() {
   require(windowName != name && persistentCacheNamespace(otherWindow, model.stateLayout) != windowName &&
               persistentCacheNamespace(otherLayers, model.stateLayout) != windowName,
           "a window, or another window or windowed layers, shared a cache namespace");
+  // Gemma 4's full layers' values alone (kv::Layout::keysFromValues) are
+  // other pages than its base view of keys and values: a namespace of their
+  // own, and a cache of the keys' under the root is named in a line saying
+  // it is not read; none where no such cache is, or the layout keeps keys.
+  RuntimeCacheIdentity values = makeRuntimeCacheIdentity(std::string(64, 'a'), std::string(64, 'b'), "build",
+                                                         model::Gemma4Layout{}.kvLayout(), {});
+  RuntimeCacheIdentity keys = values;
+  keys.kvLayout.keysFromValues = false;
+  require(values.kvLayout.keysFromValues && persistentCacheNamespace(values, attentionOnly) !=
+                                                persistentCacheNamespace(keys, attentionOnly),
+          "values alone shared a base view's cache namespace");
+  const test::TemporaryDirectory root("splash-stale-keys");
+  require(!staleKeysCacheNote(values, attentionOnly, root.path()) &&
+              !staleKeysCacheNote(values, attentionOnly, {}),
+          "a note without a cache of keys");
+  std::filesystem::create_directories(root.path() / persistentCacheNamespace(keys, attentionOnly));
+  const std::optional<std::string> note = staleKeysCacheNote(values, attentionOnly, root.path());
+  require(note && note->find(persistentCacheNamespace(keys, attentionOnly)) != std::string::npos &&
+              note->find(persistentCacheNamespace(values, attentionOnly)) != std::string::npos &&
+              note->find("does not read") != std::string::npos,
+          "a cache of keys under the root not named as unread: " + note.value_or("none"));
+  require(!staleKeysCacheNote(keys, attentionOnly, root.path()) && !staleKeysCacheNote(dense, attentionOnly, root.path()),
+          "a layout that keeps keys noted a cache");
 }
 
 // A whole model under macOS's critical pressure is refused as host

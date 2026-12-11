@@ -65,6 +65,27 @@ inline SplashKvPage splash_store_page(device const SplashKvPage *page_table, con
   return page_table[(sequence.committed_tokens + row) / SplashKvPageTokens];
 }
 
+// A layer of values alone (kv::Layout::keysFromValues) writes a row's value
+// of one KV head in its place of the row's page slot
+// (SplashKvValuesAddressing), dimension-major, as splash_store_kv_slot
+// writes a value: INT8 at a scale of its largest magnitude over 127.
+template <uint KVHeads, uint HeadDim, typename CacheElement, uint PageKVHeads, uint PageHeadDim>
+__attribute__((always_inline)) inline void splash_store_value_slot(
+    SplashKvPage page, constant SplashAttentionSequence &sequence, SplashKvLayer kv, threadgroup float *maxima,
+    uint head, uint row, bfloat value, uint dimension, uint simd_lane, uint simd_group) {
+  const SplashKvValueSlab<CacheElement> slab =
+      SplashKvValuesAddressing<KVHeads, HeadDim, CacheElement, PageKVHeads, PageHeadDim>(kv, head).page(page);
+  const uint page_token = (sequence.committed_tokens + row) % SplashKvPageTokens;
+  const ulong index = splash_kv_value_element(0, page_token, dimension, HeadDim);
+  if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {
+    slab.values[index] = value;
+  } else {
+    const float maximum = splash_store_maxima<HeadDim>(float(value), float(value), maxima, simd_lane, simd_group).y;
+    slab.values[index] = splash_store_code(float(value), maximum);
+    if (dimension == 0) slab.scales[splash_kv_scale_element(0, page_token)] = maximum == 0.0f ? 0.0f : maximum / 127.0f;
+  }
+}
+
 // PageKVHeads and PageHeadDim: a view's pages (SplashKvAddressing).
 template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor, uint PageKVHeads = KVHeads,
           uint PageHeadDim = HeadDim>
