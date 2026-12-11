@@ -139,6 +139,11 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   put(PrefillTensor::TargetInverseFrequencies,
       bytesFor<float>(geometry.target.rotaryPairs));
   put(PrefillTensor::FullTargetInverseFrequencies, bytesFor<float>(geometry.target.fullAttentionRotatedPairs));
+  const kv::Layout &kv = geometry.target.kvLayout;
+  if (kv.keysFromValues && kv.hasBaseView())
+    put(PrefillTensor::RebuiltKeys,
+        bytesFor<uint16_t>((uint64_t{geometry.target.contextTokens()} / kv::kPageTokens + 1) * kv::kPageTokens *
+                           kv.baseKvHeads * kv.baseHeadDimension));
   put(PrefillTensor::DraftInverseFrequencies,
       bytesFor<float>(geometry.draftRotaryPairs()));
   put(PrefillTensor::ContextProjected,

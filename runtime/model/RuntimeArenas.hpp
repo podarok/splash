@@ -526,6 +526,10 @@ enum class PrefillTensor : uint32_t {
   // Each sequence's rows of the chunk (SplashLaneRows), which the host
   // writes and the attention layers read (ops::AttentionRows).
   LaneLayout,
+  // A prompt's keys of a base layer of values alone, rebuilt once a chunk
+  // (ops::RebuiltKeys::keys): its view's heads of the whole context; none
+  // for another layout.
+  RebuiltKeys,
   Count,
 };
 

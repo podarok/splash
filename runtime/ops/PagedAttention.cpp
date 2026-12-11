@@ -479,7 +479,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     requireBytes(rebuilt.keyNorm, uint64_t{plan.layout.headDimension} * sizeof(float), "rebuilt keys' norm");
     requireBytes(rebuilt.inverseFrequencies, uint64_t{kernel.rotaryPairs} * sizeof(float),
                  "rebuilt keys' RoPE frequencies");
-  } else if (rebuilt.keyNorm || rebuilt.inverseFrequencies) {
+  } else if (rebuilt.keyNorm || rebuilt.inverseFrequencies || rebuilt.keys) {
     throw std::invalid_argument("the attention kernels rebuild no keys");
   }
   // A dispatch's sequences read one layer, which SplashAttentionParams::kv
@@ -535,6 +535,18 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     // them, of which it reads nothing.
     split.insert(split.end(), {rows.tree ? rows.tree : partials, rows.layout});
     if (kernel.keysFromValues) split.insert(split.end(), {rebuilt.keyNorm, rebuilt.inverseFrequencies});
+    const bool rebuiltOnce = kernel.keysFromValues && rebuilt.keys && !rows.tree && dispatch.sequences == 1;
+    if (rebuiltOnce) {
+      const kv::ChunkedPrefillParams &sequence = sequences[dispatch.sequence[0]];
+      const uint32_t pages =
+          (sequence.committed_tokens + sequence.chunk_tokens + kv::kPageTokens - 1) / kv::kPageTokens;
+      requireBytes(rebuilt.keys,
+                   uint64_t{pages} * plan.layout.kvHeads * plan.layout.headDimension * kv::kPageTokens * 2,
+                   "rebuilt keys");
+      graph.add(kernelName(kernelFormat(plan.layout) + "_rebuild_keys", "_kv2_d512"),
+                {tables[0], rebuilt.keys, rebuilt.keyNorm, rebuilt.inverseFrequencies}, layer,
+                {pages, plan.layout.kvHeads, plan.layout.headDimension / 128});
+      split.push_back(rebuilt.keys);    }
     metal::BufferList reduce{partials, statistics, gates, output.hidden, tableInput, tableSums, rows.layout};
     if (plan.sparse) {
       // Without lists, or without tree rows for the row masks, a sparse
@@ -548,8 +560,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       reduce.push_back(counts);
     }
     if (plan.sinks) reduce.push_back(sinks);
-    graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
-              plan.splitGroups(dispatch));
+    graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))) + (rebuiltOnce ? "_keys" : ""),
+              std::move(split), params, plan.splitGroups(dispatch));
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
     return slot;
   };

@@ -31,7 +31,7 @@ for value in 0 2049 -1 1x '' '64,'; do
     reject '--rows requires integers' --rows "$value"
 done
 for value in typo '' '27b,' '27b,typo' ',35b' flint 'flint-window,' inkling 'inkling-full,'; do
-    reject '--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, inkling-window or inkling-full' --shapes "$value"
+    reject '--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, inkling-window, inkling-full, gemma4-full, gemma4-vonly or gemma4-vonly-keys' --shapes "$value"
 done
 for value in 0 16384 -1 1x ''; do
     reject '--extent-pages requires integers' --extent-pages "$value"
