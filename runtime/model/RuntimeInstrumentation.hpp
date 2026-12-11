@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <utility>
@@ -70,7 +71,8 @@ public:
   // those past an anchor estimated below `floor` (VerifyRowsParams), in
   // place of its cycles' choice (StepCosts::choose), which such steps do
   // not teach; none gives the choice back. A model loaded without a draft
-  // keeps its plain steps' row a lane, and none gives it that step back.
+  // takes a forced step of a row a lane, its anchors alone, which no host
+  // chain reaches: its cycles as they are without their lookup proposals.
   // For measuring steps' costs by their rows, and for steps whose lanes
   // take fewer rows than they hold.
   static void forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor = 0.0F);
@@ -84,7 +86,10 @@ public:
   // context and writes no state capture, so the draft's context falls
   // behind: a runtime that ran plain steps is not to draft again.
   // Unconstrained lanes only. None gives the step back to the cycles' choice,
-  // as forceStepRows(none) does. For measuring the target's verify alone
+  // as forceStepRows(none) does. A model loaded without a draft, whose every
+  // cycle is a plain step, takes the forced step alone: a lane's first rows
+  // past its anchor hold its host chain, the others its anchor
+  // (Runtime::Impl::layOutPlainRows). For measuring the target's verify alone
   // against another engine's (decode-profile --plain R).
   static void skipDraft(Runtime &runtime, std::optional<uint32_t> laneRows);
   // The next decode cycle of constrained request `requestId` gives each row
@@ -102,6 +107,14 @@ public:
   // greedy lane's most likely candidates. Its verify selects by its own
   // policy and uniforms. For checking what a cycle's own draft decides.
   static void redrawTree(Runtime &runtime, uint64_t requestId, float temperature, uint64_t noise);
+  // Every later decode cycle of a model loaded without a draft takes each
+  // lane's head chain from `head`, given the lane's tokens before its
+  // pending one and that token: the tokens it proposes past the pending one,
+  // in place of a proposal head's (Runtime::Impl::proposeHead); none gives
+  // the lanes no head chain. For checking that a head's proposals are laid,
+  // verified and accepted only where they are the target's own selections.
+  static void proposeHead(Runtime &runtime,
+                          std::function<std::vector<uint32_t>(std::span<const uint32_t>, uint32_t)> head);
   // Whether a streamed-expert target's later cycles each plan a draft's
   // block a lane within its store's round, at their floor, whatever class
   // their floor passes the lanes' last chances into (CostLine::choose): for
