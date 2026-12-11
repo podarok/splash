@@ -309,6 +309,7 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
   buffers.denseGateScratch = arena.get(PrefillTensor::GateIntermediate);
   buffers.ropeInverseFrequencies = arena.get(PrefillTensor::TargetInverseFrequencies);
   buffers.fullRopeInverseFrequencies = arena.get(PrefillTensor::FullTargetInverseFrequencies);
+  buffers.rebuiltKeys = arena.get(PrefillTensor::RebuiltKeys);
   buffers.laneRows = arena.get(PrefillTensor::LaneLayout, chunk);
   return buffers;
 }

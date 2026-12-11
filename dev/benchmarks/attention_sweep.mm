@@ -122,7 +122,7 @@ constexpr uint32_t kLayer = 1;
 // The memory plan's extents of the full models: 16, 10, 12, 12 and 49
 // attention layers.
 constexpr uint32_t kModelLayers27b = 16, kModelLayers35b = 10, kModelLayers122b = 12, kModelLayersFn = 12, kModelLayersQ4 = 10,
-                   kModelLayersFlint = 49, kModelLayersInkling = 48;
+                   kModelLayersFlint = 49, kModelLayersInkling = 48, kModelLayersGemma4 = 30;
 // Qwen3.8-Flash-Next's QSA: the indexer's top_k of 2048 tokens in blocks of 4.
 constexpr uint32_t kQsaTopBlocks = 512, kQsaBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 // --qsa overlapping: the blocks a tile's rows choose theirs from, three times
@@ -148,6 +148,11 @@ AttentionShape shapeOf(const std::string &shape, kv::Format format) {
                           format};
   if (shape == "flint-window") return AttentionShape{32, 4, 128, format, false, {.rotated = true, .windowTokens = 512}};
   if (shape == "flint-full") return AttentionShape{32, 4, 128, format, false, {.rotated = false, .windowTokens = 0}};
+  // Gemma 4 26B-A4B's full layers: 16 query heads over a view of 2 KV heads of 512 in pages of 8 x 256.
+  if (shape == "gemma4-full") return AttentionShape{16, 2, 512, format, false, {}, 8, 256};
+  // The same of values alone, keys rebuilt as the split reads them (kv::Layout::keysFromValues).
+  if (shape == "gemma4-vonly" || shape == "gemma4-vonly-keys")
+    return AttentionShape{16, 2, 512, format, false, {}, 8, 256, true};
   if (shape == "fn") return AttentionShape{24, 2, 256, format, true};
   if (shape == "q4") return AttentionShape{16, 2, 256, format, true};
   if (shape == "122b") return AttentionShape{32, 2, 256, format};
@@ -161,6 +166,7 @@ uint32_t modelLayers(const std::string &shape) {
          : shape == "122b" ? kModelLayers122b
          : isFlint(shape)  ? kModelLayersFlint
          : isInkling(shape) ? kModelLayersInkling
+         : shape.starts_with("gemma4-") ? kModelLayersGemma4
          : shape == "q4"   ? kModelLayersQ4
                            : kModelLayersFn;
 }
@@ -169,7 +175,7 @@ std::string modelName(const std::string &shape) {
   return shape == "27b"    ? "qwen3.8-27b"
          : shape == "35b"  ? "qwen3.6-35b-a3b"
          : shape == "122b" ? "qwen3.5-122b-a10b"
-         : isFlint(shape) || isInkling(shape) ? shape
+         : isFlint(shape) || isInkling(shape) || shape.starts_with("gemma4-") ? shape
          : shape == "q4"   ? "qwen4-35b-a3b"
                            : "qwen3.8-flash-next";
 }
@@ -624,6 +630,8 @@ double median(std::vector<double> values) {
 // a run also brings an idle GPU up to its clocks. A located case (a verify
 // with lists) runs on the lists alone first, then moves its blocks (locate)
 // and must give the same output reading them through their locations.
+// gemma4-vonly-keys' prompt cases rebuild their keys once (ops::RebuiltKeys::keys).
+bool rebuildOnce = false;
 std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
                           const AttentionFixturePlan &plan, bool prefill, uint32_t repeat,
                           double warmupSeconds, const std::string &qsa, bool located, const ExecutionPlans &plans,
@@ -643,6 +651,25 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
     fixtures.push_back(
         std::make_unique<AttentionFixture>(*backends[i], plan, "attention-sweep-fixture"));
     fixtures.back()->fill();
+    // A layer of values alone: unit k_norm weights and RoPE frequencies of theta 1e6 over its 64 rotated pairs.
+    if (plan.shape.keysFromValues) {
+      std::vector<float> norm(plan.shape.headDimension, 1.0f), frequencies(64);
+      for (uint32_t pair = 0; pair < frequencies.size(); ++pair)
+        frequencies[pair] = std::pow(1.0e6f, -2.0f * float(pair) / float(plan.shape.headDimension));
+      const auto upload = [&](const std::vector<float> &values) {
+        metal::MetalBuffer buffer = backends[i]->allocateBuffer(values.size() * sizeof(float),
+                                                                metal::BufferStorage::Shared, "rebuilt-keys");
+        std::memcpy(buffer.contents(), values.data(), values.size() * sizeof(float));
+        return buffer;
+      };
+      // gemma4-vonly-keys: a prompt's keys rebuilt once into keys of its pages (ops::RebuiltKeys::keys).
+      metal::MetalBuffer keys;
+      if (prefill && rebuildOnce)
+        keys = backends[i]->allocateBuffer(uint64_t{plan.pages[0]} * plan.shape.kvHeads * plan.shape.headDimension *
+                                               kv::kPageTokens * 2,
+                                           metal::BufferStorage::Private, "rebuilt-keys");
+      fixtures.back()->rebuildKeys({upload(norm), upload(frequencies), keys});
+    }
     blocks.push_back(qsaBlocks(*backends[i], plan, prefill, bitmaps, words, qsa == "indexer", located));
     if (relative) {
       relatives.push_back(relativeCase(*backends[i], *fixtures.back(), prefill, *relative, plans));
@@ -818,9 +845,10 @@ int main(int argc, const char *argv[]) {
           const std::string shape =
               value.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
           if (shape != "27b" && shape != "35b" && shape != "122b" && !isSparse(shape) && !isFlint(shape) &&
-              !isInkling(shape))
-            throw std::invalid_argument(
-                "--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, inkling-window or inkling-full");
+              !isInkling(shape) && shape != "gemma4-full" && shape != "gemma4-vonly" &&
+              shape != "gemma4-vonly-keys")
+            throw std::invalid_argument("--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, "
+                                        "inkling-window, inkling-full, gemma4-full, gemma4-vonly or gemma4-vonly-keys");
           shapes.push_back(shape);
           if (comma == std::string::npos) break;
           start = comma + 1;
@@ -855,6 +883,7 @@ int main(int argc, const char *argv[]) {
     for (const std::string &shape : shapes) {
       const AttentionShape geometry = shapeOf(shape, format);
       const std::string name = modelName(shape);
+      rebuildOnce = shape == "gemma4-vonly-keys";
       const uint32_t shapeExtentPages =
           extentPages ? extentPages
                       : kv::Layout{modelLayers(shape), geometry.kvHeads,

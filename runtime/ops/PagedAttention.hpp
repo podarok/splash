@@ -180,9 +180,14 @@ struct AttentionRows final {
 // rebuilds its keys with: the layer's k_norm weights, an F32 a dimension,
 // and the inverse frequencies of its RoPE's rotated pairs, an F32 a pair
 // (model::proportionalInverseFrequencies), the projection's.
+// With `keys`, a prompt sequence's keys are rebuilt once, a bf16 for each
+// dimension of each KV head of each token of its pages up to its chunk's end,
+// into `keys`, which its splits then read (_keys): a dispatch of one sequence
+// without tree rows; others rebuild their keys in the split.
 struct RebuiltKeys final {
   metal::MetalBuffer keyNorm;
   metal::MetalBuffer inverseFrequencies;
+  metal::MetalBuffer keys;
 };
 
 // Which of its sequences' attention rows a layer outputs: every row, or each

@@ -41,6 +41,11 @@ struct AttentionShape final {
   kv::Format format = kv::Format::Int8;
   bool valuesTokenMajor = false;
   ops::AttentionVariant variant{};
+  // A view's pages' KV heads and their width (kv::Layout::pageKvHeads), zero for pages of its own geometry.
+  uint32_t pageKvHeads = 0;
+  uint32_t pageHeadDimension = 0;
+  // A view of values alone, whose attention rebuilds its keys (kv::Layout::keysFromValues).
+  bool keysFromValues = false;
 };
 // The pages of `layers` attention layers of a shape.
 [[nodiscard]] inline kv::Layout attentionLayout(const AttentionShape &shape, uint32_t layers = 1) noexcept {
@@ -49,7 +54,10 @@ struct AttentionShape final {
           .headDimension = shape.headDimension,
           .format = shape.format,
           .valuesTokenMajor = shape.valuesTokenMajor,
-          .reads = shape.valuesTokenMajor ? kv::Reads::SelectedBlocks : kv::Reads::EveryPage};
+          .reads = shape.valuesTokenMajor ? kv::Reads::SelectedBlocks : kv::Reads::EveryPage,
+          .pageKvHeads = shape.pageKvHeads,
+          .pageHeadDimension = shape.pageHeadDimension,
+          .keysFromValues = shape.keysFromValues};
 }
 
 // Where a fixture's attention layer sits: layer `layer` of a pool of
@@ -347,8 +355,10 @@ public:
     (void)ops::PagedAttention::addAttention(graph, attention, buffer(Tensor::Queries), buffer(Tensor::Partials),
                                             buffer(Tensor::Statistics), lanes, std::span(histories).first(plan_.lanes),
                                             rows(), {buffer(Tensor::Packed), buffer(Tensor::Output)},
-                                            sinks(attention.sinks));
+                                            sinks(attention.sinks), rebuilt_);
   }
+  // The k_norm weights and RoPE frequencies a layer of values alone rebuilds its keys with.
+  void rebuildKeys(ops::RebuiltKeys rebuilt) { rebuilt_ = std::move(rebuilt); }
 
   [[nodiscard]] const AttentionFixturePlan &plan() const noexcept { return plan_; }
   [[nodiscard]] metal::MetalBuffer buffer(Tensor tensor) const {
@@ -398,6 +408,7 @@ private:
   std::array<metal::MetalBuffer, static_cast<size_t>(Tensor::Count)> buffers_{};
   std::array<std::vector<uint32_t>, AttentionFixturePlan::kMaximumLanes> pageIds_;
   std::array<metal::MetalBuffer, AttentionFixturePlan::kMaximumLanes> tables_{};
+  ops::RebuiltKeys rebuilt_{};
 };
 
 // Moves one block of SPLASH_ATTENTION_BLOCK_TOKENS tokens of layer `layer`,
