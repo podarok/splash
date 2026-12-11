@@ -27,7 +27,11 @@
 // - A constrained request (a parity grammar) takes only tokens its grammar
 //   admits, whatever rows its cycles take, beside an unconstrained lane.
 //
-//   gemma4-decode METALLIB
+//   gemma4-decode METALLIB [FORMAT [DUMP [AGAINST]]]
+// FORMAT: the pages' KV format, bf16 (the default) or int8. DUMP: a file each
+// case's plain decode (its anchors alone) is written to, its tokens and the
+// logits that selected them ("" for none). AGAINST: another build's DUMP of
+// the same FORMAT, which each plain decode is checked against (run).
 
 #include "TestCheckpoint.hpp"
 #include "engine/MemoryGovernor.hpp"
@@ -44,15 +48,19 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -187,12 +195,12 @@ std::vector<uint32_t> parityMasks(std::span<const uint32_t> rows, uint32_t vocab
 // A draftless model root of the small Gemma 4, its runtime's KV and states.
 class Harness final {
 public:
-  explicit Harness(const char *metallib)
+  explicit Harness(const char *metallib, kv::Format format)
       : root_(std::filesystem::temp_directory_path() / ("gemma4-decode-test-" + std::to_string(getpid()))),
         backend_(metallib), model_(load()), operators_(backend_.capabilities(), ops::Int8Activations::Off),
         governor_(backend_, backend_.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0),
         claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})) {
-    const kv::Layout layout = model_.targetKvLayout(kv::Format::BFloat16);
+    const kv::Layout layout = model_.targetKvLayout(format);
     const uint32_t extent = layout.maximumExtentPages();
     lanePages_ = kLaneTokens / kv::kPageTokens;
     // Each block's window unit lies past every lane's base pages, and the
@@ -436,8 +444,36 @@ void report(const char *name, const char *rows, const Decoded &decoded) {
               decoded.tokens.size(), decoded.cycles, decoded.proposed, decoded.accepted, decoded.mostRows);
 }
 
-int run(const char *metallib) {
-  Harness harness(metallib);
+// A DUMP file's decodes by case: each row's token and its logits.
+using Dumped = std::map<std::string, std::vector<std::pair<uint32_t, std::vector<float>>>>;
+Dumped readDump(const char *path) {
+  Dumped result;
+  std::ifstream in(path);
+  require(static_cast<bool>(in), std::string("cannot read ") + path);
+  std::string line, name;
+  while (std::getline(in, line)) {
+    if (line.starts_with("case ")) {
+      name = line.substr(5);
+      continue;
+    }
+    std::istringstream row(line);
+    auto &[token, logits] = result[name].emplace_back();
+    row >> token;
+    for (float logit; row >> logit;) logits.push_back(logit);
+  }
+  return result;
+}
+
+int run(const char *metallib, kv::Format format, const char *dump, const char *against) {
+  Harness harness(metallib, format);
+  std::ofstream written;
+  if (dump) written.open(dump);
+  // Another build's decodes of the same cases (its DUMP): this build's plain
+  // decode selects its tokens, but at that decode's near ties (kNearTie),
+  // and the logits of the rows both reach by the same tokens differ by at
+  // most what it reports.
+  const Dumped other = against ? readDump(against) : Dumped{};
+  float mostApart = 0.0F;
   const uint32_t vocabulary = harness.vocabulary();
   struct Case final {
     const char *name;
@@ -498,6 +534,39 @@ int run(const char *metallib) {
   for (const Case &each : cases) {
     const Decoded expected = harness.decode(*plain, each.request, Rows::Anchors);
     report(each.name, "anchors", expected);
+    if (written) {
+      written << "case " << each.name << '\n';
+      for (size_t at = 0; at < expected.tokens.size(); ++at) {
+        written << expected.tokens[at];
+        for (const float logit : expected.logits[at]) written << ' ' << logit;
+        written << '\n';
+      }
+    }
+    if (against) {
+      const auto found = other.find(each.name);
+      require(found != other.end(), std::string("the other build decoded no case ") + each.name);
+      const auto &rows = found->second;
+      float apart = 0.0F;
+      size_t at = 0;
+      for (; at < std::min(rows.size(), expected.tokens.size()); ++at) {
+        for (size_t token = 0; token < rows[at].second.size(); ++token)
+          apart = std::max(apart, std::abs(rows[at].second[token] - expected.logits[at][token]));
+        if (rows[at].first != expected.tokens[at]) break;
+      }
+      mostApart = std::max(mostApart, apart);
+      if (at < std::min(rows.size(), expected.tokens.size())) {
+        const float gap = rows[at].second[rows[at].first] - rows[at].second[expected.tokens[at]];
+        std::printf("against: %-22s rows %zu, parts at row %zu by %g of the other's logits, logits apart up to %g\n",
+                    each.name, rows.size(), at, gap, apart);
+        if (!(gap <= kNearTie)) {
+          std::printf("FAILED: %s: token %zu is %g below the other build's best\n", each.name, at, gap);
+          ++failures;
+        }
+      } else {
+        std::printf("against: %-22s rows %zu, the same tokens, logits apart up to %g\n", each.name, rows.size(),
+                    apart);
+      }
+    }
     require(expected.cycles >= expected.tokens.size() - 1 && !expected.proposed,
             "a decode of the anchors alone proposed a token");
     const Decoded chosen = harness.decode(*plain, each.request, Rows::Chosen);
@@ -656,6 +725,7 @@ int run(const char *metallib) {
   }
   std::printf("gemma4-decode: %d failures, %u lookup tokens accepted, %u near ties (the largest %g)\n", failures,
               accepted, ties, largest);
+  if (against) std::printf("against: logits apart up to %g\n", mostApart);
   return failures ? 1 : 0;
 }
 
@@ -664,11 +734,17 @@ int run(const char *metallib) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
-      if (argc != 2) {
-        std::cerr << "usage: gemma4-decode METALLIB\n";
+      if (argc < 2 || argc > 5) {
+        std::cerr << "usage: gemma4-decode METALLIB [FORMAT [DUMP [AGAINST]]]\n";
         return 2;
       }
-      return run(argv[1]);
+      const std::optional<kv::Format> format = kv::parseFormat(argc > 2 ? argv[2] : "bf16");
+      if (!format || *format == kv::Format::Nvfp4) {
+        std::cerr << "gemma4-decode: FORMAT is bf16 or int8\n";
+        return 2;
+      }
+      const auto given = [&](int index) { return argc > index && *argv[index] ? argv[index] : nullptr; };
+      return run(argv[1], *format, given(3), given(4));
     } catch (const std::exception &error) {
       std::cerr << "gemma4-decode: " << error.what() << '\n';
       return 1;

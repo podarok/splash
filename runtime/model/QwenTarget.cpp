@@ -95,6 +95,10 @@ void QwenTarget::requireSharedAttention() const {
         !ops::PagedAttention::compiles(full.queryHeads, geometry_.kvLayout.baseView(), geometry_.attentionGate,
                                        full.rotatedPairs, fullTraits))
       throw std::invalid_argument("no attention kernel for the target's full-attention geometry");
+    // Rebuilt keys rotate as a table of attention factor 1 does
+    // (splash_rebuilt_key_attention_tile).
+    if (geometry_.kvLayout.keysFromValues && geometry_.ropeScaling.attentionFactor() != 1.0F)
+      throw std::invalid_argument("rebuilt keys take no YaRN attention factor");
   }
 }
 
@@ -399,12 +403,19 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::LinearPlan outputPlan =
       linear.plan(mixer.outputProjection, step.outputRows(),
                   output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
+  // A layer of values alone rebuilds its keys from its own k_norm weights
+  // (F32: the family's norms) and its RoPE's frequencies.
+  ops::RebuiltKeys rebuilt;
+  if (layout.isView() && layout.keysFromValues) {
+    if (!mixer.keyNorm.float32) throw std::logic_error("rebuilt keys take F32 k_norm weights");
+    rebuilt = {mixer.keyNorm.buffer, b.fullRopeInverseFrequencies};
+  }
   const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
       b.attentionStatistics, sequences, std::span(histories).first(sequences.size()), rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
-      mixer.sinks);
+      mixer.sinks, rebuilt);
   // The read rows' residual rows, gathered into the normalized rows the
   // input projection has read.
   metal::MetalBuffer residual = std::move(output.residual);

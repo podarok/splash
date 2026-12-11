@@ -79,6 +79,9 @@ struct CompiledAttention final {
   float scoreScale = 0.0F;
   bool valueNorm = false;
   bool sharedKv = false;
+  // A view of values alone (kv::Layout::keysFromValues), whose split
+  // rebuilds the keys and takes no INT8 queries.
+  bool keysFromValues = false;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
@@ -100,6 +103,14 @@ constexpr std::array kCompiledAttention{
                       kv::kElementFormats, 0, 0, 1.0F, true, false},
     CompiledAttention{16, 2, 512, kv::Reads::EveryPage, false, false, 64, false, 0, "_kv2_g8_d512_view",
                       "_kv2_d512_view", kv::kElementFormats, 8, 256, 1.0F, true, true},
+    // The full layers' values alone in places of the same pages' slots
+    // (kv::Layout::keysFromValues), their keys rebuilt as the split reads
+    // them. Their base page commits as the pages' own (kv::Layout::
+    // pageLayout), so the view has no commit of its own: its name is of no
+    // kernel.
+    CompiledAttention{16, 2, 512, kv::Reads::EveryPage, false, false, 64, false, 0, "_kv2_g8_d512_vonly",
+                      "_kv2_d512_vonly",
+                      kv::kElementFormats, 8, 256, 1.0F, true, true, true},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
@@ -111,7 +122,8 @@ bool storesLayout(const CompiledAttention &compiled, kv::Layout layout) {
   return compiled.kvHeads == layout.kvHeads && compiled.headDimension == layout.headDimension &&
          kv::valuesTokenMajorFor(compiled.reads) == layout.valuesTokenMajor &&
          (compiled.formats & kv::formatBit(layout.format)) && compiled.pageKvHeads == layout.pageKvHeads &&
-         compiled.pageHeadDimension == layout.pageHeadDimension;
+         compiled.pageHeadDimension == layout.pageHeadDimension &&
+         compiled.keysFromValues == (layout.isView() && layout.keysFromValues);
 }
 
 // The KV path commit kernels' suffix of a layout's KV heads, head dimension
@@ -322,8 +334,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
   const std::string suffix = splitSuffix(kernel, variant);
-  const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
-                           splitReads >= calibration.int8QueriesFromPages;
+  const bool int8Queries = !sparse && !kernel.keysFromValues && int8Activations == Int8Activations::On &&
+                           layout.format == kv::Format::Int8 && splitReads >= calibration.int8QueriesFromPages;
   plan.splitPipeline_ =
       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
   if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
@@ -415,7 +427,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                            const metal::MetalBuffer &statistics,
                                            std::span<const kv::ChunkedPrefillParams> sequences,
                                            std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                           const AttentionOutputRows &output, metal::MetalBuffer sinks) {
+                                           const AttentionOutputRows &output, metal::MetalBuffer sinks,
+                                           const RebuiltKeys &rebuilt) {
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -462,6 +475,13 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   requireBytes(partials, workspace.partialsBytes, "attention partials");
   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");
   requireSinks(sinks, plan.sinks, plan.queryHeads);
+  if (kernel.keysFromValues) {
+    requireBytes(rebuilt.keyNorm, uint64_t{plan.layout.headDimension} * sizeof(float), "rebuilt keys' norm");
+    requireBytes(rebuilt.inverseFrequencies, uint64_t{kernel.rotaryPairs} * sizeof(float),
+                 "rebuilt keys' RoPE frequencies");
+  } else if (rebuilt.keyNorm || rebuilt.inverseFrequencies) {
+    throw std::invalid_argument("the attention kernels rebuild no keys");
+  }
   // A dispatch's sequences read one layer, which SplashAttentionParams::kv
   // places in their pages' extents: where a planned dispatch's sequences read
   // two placements (a spilled history staged apart from the pool), each run of
@@ -514,6 +534,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     // Without tree rows a split binds another buffer of the dispatch for
     // them, of which it reads nothing.
     split.insert(split.end(), {rows.tree ? rows.tree : partials, rows.layout});
+    if (kernel.keysFromValues) split.insert(split.end(), {rebuilt.keyNorm, rebuilt.inverseFrequencies});
     metal::BufferList reduce{partials, statistics, gates, output.hidden, tableInput, tableSums, rows.layout};
     if (plan.sparse) {
       // Without lists, or without tree rows for the row masks, a sparse

@@ -605,6 +605,10 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
   // A base view's arrangement in its slots (kv::Layout::baseKvHeads); a layout without one keeps its line.
   if (kv.hasBaseView()) canonical << " base-view " << kv.baseKvHeads << ' ' << kv.baseHeadDimension << " v1";
+  // Base layers of values alone in places of shared slots (kv::Layout::
+  // keysFromValues): other pages, slots and block sizes than a base view's
+  // keys and values, never read as those (staleKeysCacheNote).
+  if (kv.hasBaseView() && kv.keysFromValues) canonical << " values-only places " << kv.basePlaces();
   // How a slot holds a page; nothing for the spans' order, so the caches
   // written before slots had another order stay valid.
   canonical << KvPageTier::slotFormatToken(kv) << '\n'
@@ -635,6 +639,21 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
+}
+
+std::optional<std::string> staleKeysCacheNote(const RuntimeCacheIdentity &identity,
+                                              const model::CompositeStateLayout &states,
+                                              const std::filesystem::path &root) {
+  if (root.empty() || !identity.kvLayout.hasBaseView() || !identity.kvLayout.keysFromValues) return std::nullopt;
+  RuntimeCacheIdentity keys = identity;
+  keys.kvLayout.keysFromValues = false;
+  const std::filesystem::path stale = root / persistentCacheNamespace(keys, states);
+  std::error_code ignored;
+  if (!std::filesystem::is_directory(stale, ignored)) return std::nullopt;
+  return "Persistent cache " + stale.string() +
+         " holds the full-attention layers' keys and values, a format this build does not read: it keeps their "
+         "values alone and rebuilds the keys, in " +
+         (root / persistentCacheNamespace(identity, states)).string() + ". The old cache goes as an idle one does.";
 }
 
 RuntimeResourcesError::RuntimeResourcesError(RuntimeResourceStage stage,
@@ -1232,6 +1251,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // them whatever room the volume has, as the first engine's context it
     // keeps may rest on them.
     const std::string cacheNamespace = persistentCacheNamespace(cacheIdentity, states);
+    if (config.persistentCache)
+      if (const std::optional<std::string> note = staleKeysCacheNote(cacheIdentity, states, config.cacheRoot))
+        logLine(*note);
     // The KV files' slots hold a block's parts as the tier lays them out,
     // checksummed by segment when persistent, and the writes of every file
     // hold back while a step waits for reads.

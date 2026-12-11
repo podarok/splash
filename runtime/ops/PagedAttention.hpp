@@ -176,6 +176,15 @@ struct AttentionRows final {
   metal::MetalBuffer tree{};
 };
 
+// What the split of a layer of values alone (kv::Layout::keysFromValues)
+// rebuilds its keys with: the layer's k_norm weights, an F32 a dimension,
+// and the inverse frequencies of its RoPE's rotated pairs, an F32 a pair
+// (model::proportionalInverseFrequencies), the projection's.
+struct RebuiltKeys final {
+  metal::MetalBuffer keyNorm;
+  metal::MetalBuffer inverseFrequencies;
+};
+
 // Which of its sequences' attention rows a layer outputs: every row, or each
 // sequence's last row alone, sequence s's as output row s.
 enum class AttentionOutput : uint8_t { Every, Last };
@@ -354,13 +363,16 @@ public:
   // head, for a plan whose reduce adds them (its `sinks`). With rows' tree,
   // each sequence is a decode lane's block of at most 32 rows whose rows
   // attend their paths (SplashAttentionParams::trees). An output of each
-  // sequence's last row takes the plan of its last tiles (lastTiles).
+  // sequence's last row takes the plan of its last tiles (lastTiles). A plan
+  // of a layer of values alone takes what rebuilds its keys (`rebuilt`), and
+  // only it.
   static PreparedInput addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                     metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                     const metal::MetalBuffer &statistics,
                                     std::span<const kv::ChunkedPrefillParams> sequences,
                                     std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {});
+                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {},
+                                    const RebuiltKeys &rebuilt = {});
   // One dispatch of the block lists of up to a batch of sequences of a
   // command's rows (`rows`, whose tree it does not read), whose block masks
   // are rows of `mask`, one a packed row, `maskWords` words each

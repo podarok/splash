@@ -79,6 +79,14 @@ struct RuntimeCacheIdentity {
 // the cache's format instead.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                                    const model::CompositeStateLayout &states);
+// Where a layout keeps its base layers' values alone (kv::Layout::
+// keysFromValues), a line that says a persistent cache under `root` of the
+// same model whose pages hold those layers' keys and values (an earlier
+// build's) is not read, and where its own namespace is; none where the
+// layout keeps keys, or no such cache is there.
+[[nodiscard]] std::optional<std::string> staleKeysCacheNote(const RuntimeCacheIdentity &identity,
+                                                            const model::CompositeStateLayout &states,
+                                                            const std::filesystem::path &root);
 
 // A persistent cache tier's directory, and the files of its KV copies, one
 // for each component of a block (kv::Component), base first, and of its

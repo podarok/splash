@@ -202,6 +202,62 @@ GEMMA_SPLITS(q8, int8_t, false)
 GEMMA_SPLITS(q8q, int8_t, true)
 GEMMA_SPLITS(bf16, bfloat, false)
 #undef GEMMA_SPLITS
+
+// A split of a layer of values alone (kv::Layout::keysFromValues), which
+// rebuilds its keys from them (splash_rebuilt_key_attention_tile): Gemma 4's
+// full layers (_kv2_g8_d512_vonly), 16 query heads over 2 KV heads of 512 in
+// places of slots of 8 heads of 256, the first 64 of 256 pairs rotated, the
+// whole history, scores scaled by 1.0, two parts of 32 fused rows. Its
+// bindings are the page loop's, then the layer's k_norm weights (F32, a
+// dimension each) and the rotated pairs' RoPE inverse frequencies (F32).
+#define REBUILT_KEY_SPLIT(Name, Heads, Group, HeadDim, CacheElement, PageHeads, PageHeadDim, RotaryPairs,          \
+                          RotaryHalf)                                                                             \
+  kernel void Name(                                                                                               \
+      device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],                                 \
+      device float *statistics [[buffer(2)]], device const SplashKvPage *page_table0 [[buffer(3)]],               \
+      device const SplashKvPage *page_table1 [[buffer(4)]], device const SplashKvPage *page_table2 [[buffer(5)]], \
+      device const SplashKvPage *page_table3 [[buffer(6)]], device const SplashKvPage *page_table4 [[buffer(7)]], \
+      device const SplashKvPage *page_table5 [[buffer(8)]], device const SplashKvPage *page_table6 [[buffer(9)]], \
+      device const SplashKvPage *page_table7 [[buffer(10)]], device const SplashTreeRow *tree [[buffer(11)]],     \
+      device const SplashLaneRows *layout [[buffer(12)]], device const float *key_norm [[buffer(13)]],            \
+      device const float *inverse_frequencies [[buffer(14)]], constant SplashAttentionParams &params [[buffer(15)]], \
+      uint3 group [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]]) {           \
+    constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS_D(Group, HeadDim);                                         \
+    constexpr uint M = Group * SPLASH_ATTENTION_TILE_ROWS / Parts;                                                \
+    constexpr uint N = SplashKvPageTokens;                                                                        \
+    alignas(16) threadgroup float scores[M * N];                                                                  \
+    alignas(16) threadgroup bfloat probabilities[M * N];                                                          \
+    alignas(16) threadgroup bfloat keys[128 * N];                                                                 \
+    threadgroup float row_max[M];                                                                                 \
+    threadgroup float row_sum[M];                                                                                 \
+    threadgroup float previous_scale[M];                                                                          \
+    threadgroup atomic_uint rescale;                                                                              \
+    const uint split = group.z, kv_head = group.x / Parts;                                                        \
+    const uint s = splash_attention_sequence_of_tile(params, group.y);                                            \
+    constant SplashAttentionSequence &sequence = params.sequence[s];                                              \
+    const SplashAttentionRows rows = splash_attention_rows(layout, params, s);                                    \
+    const SplashAttentionTile tile =                                                                              \
+        splash_attention_tile_part<Group, SPLASH_ATTENTION_TILE_ROWS, Parts, HeadDim>(                             \
+            splash_attention_tile<Heads, Group, HeadDim>(params, sequence, rows, kv_head,                         \
+                                                         group.y - sequence.first_tile),                          \
+            group.x % Parts, sequence.split_count);                                                               \
+    if (!tile.active || split >= tile.splits)                                                                     \
+      return;                                                                                                     \
+    splash_rebuilt_key_attention_tile<Heads, Group, SPLASH_ATTENTION_TILE_ROWS / Parts, HeadDim, CacheElement,    \
+                                      SPLASH_ATTENTION_SCORE_SCALE_ONE, PageHeads, PageHeadDim, RotaryPairs,      \
+                                      RotaryHalf>(                                                                \
+        queries + tile.offset,                                                                                    \
+        SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5,      \
+                            page_table6, page_table7),                                                            \
+        params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,      \
+        tile.first_slot + split, scores, probabilities, keys, row_max, row_sum, previous_scale, &rescale,         \
+        splash_attention_tree(params, sequence, rows, tree, tile.first_position),                                 \
+        splash_attention_tree(params, sequence, rows, tree, sequence.committed_tokens), key_norm,                 \
+        inverse_frequencies, thread_index);                                                                       \
+  }
+REBUILT_KEY_SPLIT(attention_q8_split_kv2_g8_d512_vonly, 2, 8, 512, int8_t, 8, 256, 64, 256)
+REBUILT_KEY_SPLIT(attention_bf16_split_kv2_g8_d512_vonly, 2, 8, 512, bfloat, 8, 256, 64, 256)
+#undef REBUILT_KEY_SPLIT
 #undef PAGED_ATTENTION_SPLIT_PAGES
 #undef PAGED_ATTENTION_SPLIT
 #undef PAGED_ATTENTION_SPLIT_PARTS
@@ -280,6 +336,7 @@ PAGED_ATTENTION_REDUCE(attention_reduce_kv8_g2_w1023, 8, 2, 256, 1023, false)
 PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g8_d512_view, 2, 8, 512, 0, false)
 PAGED_ATTENTION_REDUCE_KERNEL_PARTS(attention_reduce_kv2_g8_d512_view_p4, 2, 8, 512, 0, false, false, 4u)
 PAGED_ATTENTION_REDUCE_KERNEL_PARTS(attention_reduce_kv2_g8_d512_view_p4_table16, 2, 8, 512, 0, false, true, 4u)
+PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g8_d512_vonly, 2, 8, 512, 0, false)
 #undef PAGED_ATTENTION_SINK_REDUCE
 #undef PAGED_ATTENTION_REDUCE
 #undef PAGED_ATTENTION_SINK_REDUCE_KERNEL

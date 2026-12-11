@@ -458,8 +458,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (RuntimeResourcesConfig::pleFileCache). 35,614 adds 3 for the SSD cache of a
 # model whose states hold no bytes (Gemma 4 without a draft): a state's slot
 # is a page there (model::CompositeStateLayout::slotPayloadBytes), which the
-# start opens the tier for and reports, where its quota opened nothing.
-ENGINE_LINE_BUDGET = 35_614
+# start opens the tier for and reports, where its quota opened nothing. 35,644
+# adds 30 for Gemma 4's full layers kept as values alone
+# (kv::Layout::keysFromValues): a persistent cache namespace of their own and
+# the start's line naming a cache of their keys and values that it no longer
+# reads (staleKeysCacheNote).
+ENGINE_LINE_BUDGET = 35_644
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

@@ -308,6 +308,7 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
   buffers.captured = arena.get(PrefillTensor::Captured, chunk);
   buffers.denseGateScratch = arena.get(PrefillTensor::GateIntermediate);
   buffers.ropeInverseFrequencies = arena.get(PrefillTensor::TargetInverseFrequencies);
+  buffers.fullRopeInverseFrequencies = arena.get(PrefillTensor::FullTargetInverseFrequencies);
   buffers.laneRows = arena.get(PrefillTensor::LaneLayout, chunk);
   return buffers;
 }
@@ -3151,6 +3152,7 @@ struct Runtime::Impl {
     buffers.linearScratch = decodeArena->linearScratch();
     buffers.denseGateScratch = decodeArena->gateScratch();
     buffers.ropeInverseFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
+    buffers.fullRopeInverseFrequencies = prefillArena->get(PrefillTensor::FullTargetInverseFrequencies);
     buffers.laneRows = decodeArena->batchSlice(DecodeTensor::LaneLayout, lanes);
     QwenTargetDecodeBuffers decode;
     decode.step = step;
