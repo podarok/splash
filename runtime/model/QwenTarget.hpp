@@ -337,6 +337,9 @@ struct QwenTargetPrefillBuffers final {
   // values alone rebuilds its keys (ops::RebuiltKeys).
   metal::MetalBuffer ropeInverseFrequencies;
   metal::MetalBuffer fullRopeInverseFrequencies;
+  // A prompt's rebuilt keys (PrefillTensor::RebuiltKeys); none in decode,
+  // whose splits rebuild their own.
+  metal::MetalBuffer rebuiltKeys;
   // Each sequence's rows of the chunk (SplashLaneRows), as the host writes
   // them, which the attention layers read (ops::AttentionRows).
   metal::MetalBuffer laneRows;

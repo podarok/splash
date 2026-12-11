@@ -408,7 +408,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   ops::RebuiltKeys rebuilt;
   if (layout.isView() && layout.keysFromValues) {
     if (!mixer.keyNorm.float32) throw std::logic_error("rebuilt keys take F32 k_norm weights");
-    rebuilt = {mixer.keyNorm.buffer, b.fullRopeInverseFrequencies};
+    rebuilt = {mixer.keyNorm.buffer, b.fullRopeInverseFrequencies, b.rebuiltKeys};
   }
   const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,

@@ -210,8 +210,10 @@ GEMMA_SPLITS(bf16, bfloat, false)
 // whole history, scores scaled by 1.0, two parts of 32 fused rows. Its
 // bindings are the page loop's, then the layer's k_norm weights (F32, a
 // dimension each) and the rotated pairs' RoPE inverse frequencies (F32).
+// Its _keys instance (Precomputed) reads a prompt's keys that
+// splash_rebuild_page_keys rebuilt once (KeysBinding, then its parameters).
 #define REBUILT_KEY_SPLIT(Name, Heads, Group, HeadDim, CacheElement, PageHeads, PageHeadDim, RotaryPairs,          \
-                          RotaryHalf)                                                                             \
+                          RotaryHalf, Precomputed, KeysBinding, KeysArgument, ParamsIndex)                        \
   kernel void Name(                                                                                               \
       device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],                                 \
       device float *statistics [[buffer(2)]], device const SplashKvPage *page_table0 [[buffer(3)]],               \
@@ -220,7 +222,8 @@ GEMMA_SPLITS(bf16, bfloat, false)
       device const SplashKvPage *page_table5 [[buffer(8)]], device const SplashKvPage *page_table6 [[buffer(9)]], \
       device const SplashKvPage *page_table7 [[buffer(10)]], device const SplashTreeRow *tree [[buffer(11)]],     \
       device const SplashLaneRows *layout [[buffer(12)]], device const float *key_norm [[buffer(13)]],            \
-      device const float *inverse_frequencies [[buffer(14)]], constant SplashAttentionParams &params [[buffer(15)]], \
+      device const float *inverse_frequencies [[buffer(14)]], KeysBinding                                         \
+      constant SplashAttentionParams &params [[buffer(ParamsIndex)]],                                             \
       uint3 group [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]]) {           \
     constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS_D(Group, HeadDim);                                         \
     constexpr uint M = Group * SPLASH_ATTENTION_TILE_ROWS / Parts;                                                \
@@ -245,7 +248,7 @@ GEMMA_SPLITS(bf16, bfloat, false)
       return;                                                                                                     \
     splash_rebuilt_key_attention_tile<Heads, Group, SPLASH_ATTENTION_TILE_ROWS / Parts, HeadDim, CacheElement,    \
                                       SPLASH_ATTENTION_SCORE_SCALE_ONE, PageHeads, PageHeadDim, RotaryPairs,      \
-                                      RotaryHalf>(                                                                \
+                                      RotaryHalf, Precomputed>(                                                   \
         queries + tile.offset,                                                                                    \
         SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5,      \
                             page_table6, page_table7),                                                            \
@@ -253,11 +256,36 @@ GEMMA_SPLITS(bf16, bfloat, false)
         tile.first_slot + split, scores, probabilities, keys, row_max, row_sum, previous_scale, &rescale,         \
         splash_attention_tree(params, sequence, rows, tree, tile.first_position),                                 \
         splash_attention_tree(params, sequence, rows, tree, sequence.committed_tokens), key_norm,                 \
-        inverse_frequencies, thread_index);                                                                       \
+        inverse_frequencies, thread_index, KeysArgument);                                                         \
   }
-REBUILT_KEY_SPLIT(attention_q8_split_kv2_g8_d512_vonly, 2, 8, 512, int8_t, 8, 256, 64, 256)
-REBUILT_KEY_SPLIT(attention_bf16_split_kv2_g8_d512_vonly, 2, 8, 512, bfloat, 8, 256, 64, 256)
+#define REBUILT_KEYS_IN_SPLIT
+#define REBUILT_KEYS_BOUND device const bfloat *precomputed [[buffer(15)]],
+REBUILT_KEY_SPLIT(attention_q8_split_kv2_g8_d512_vonly, 2, 8, 512, int8_t, 8, 256, 64, 256, false,
+                  REBUILT_KEYS_IN_SPLIT, nullptr, 15)
+REBUILT_KEY_SPLIT(attention_bf16_split_kv2_g8_d512_vonly, 2, 8, 512, bfloat, 8, 256, 64, 256, false,
+                  REBUILT_KEYS_IN_SPLIT, nullptr, 15)
+REBUILT_KEY_SPLIT(attention_q8_split_kv2_g8_d512_vonly_keys, 2, 8, 512, int8_t, 8, 256, 64, 256, true,
+                  REBUILT_KEYS_BOUND, precomputed, 16)
+REBUILT_KEY_SPLIT(attention_bf16_split_kv2_g8_d512_vonly_keys, 2, 8, 512, bfloat, 8, 256, 64, 256, true,
+                  REBUILT_KEYS_BOUND, precomputed, 16)
+#undef REBUILT_KEYS_IN_SPLIT
+#undef REBUILT_KEYS_BOUND
 #undef REBUILT_KEY_SPLIT
+
+// A prompt's keys of a layer of values alone, rebuilt once a page for every
+// split that reads them (splash_rebuild_page_keys): a threadgroup of 256 a
+// page (x, of the sequence's page table), KV head (y) and 128 dimensions (z).
+#define REBUILD_PAGE_KEYS(Name, Heads, HeadDim, CacheElement, PageHeads, PageHeadDim, RotaryPairs, RotaryHalf)     \
+  kernel void Name(device const SplashKvPage *page_table [[buffer(0)]], device bfloat *keys [[buffer(1)]],         \
+                   device const float *key_norm [[buffer(2)]], device const float *inverse_frequencies [[buffer(3)]], \
+                   constant SplashKvLayer &kv [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],        \
+                   uint thread_index [[thread_index_in_threadgroup]]) {                                          \
+    splash_rebuild_page_keys<Heads, HeadDim, CacheElement, PageHeads, PageHeadDim, RotaryPairs, RotaryHalf>(      \
+        page_table, kv, group.x, group.y, group.z, keys, key_norm, inverse_frequencies, thread_index);           \
+  }
+REBUILD_PAGE_KEYS(attention_q8_rebuild_keys_kv2_d512, 2, 512, int8_t, 8, 256, 64, 256)
+REBUILD_PAGE_KEYS(attention_bf16_rebuild_keys_kv2_d512, 2, 512, bfloat, 8, 256, 64, 256)
+#undef REBUILD_PAGE_KEYS
 #undef PAGED_ATTENTION_SPLIT_PAGES
 #undef PAGED_ATTENTION_SPLIT
 #undef PAGED_ATTENTION_SPLIT_PARTS

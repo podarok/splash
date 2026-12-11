@@ -539,6 +539,53 @@ inline uint splash_rebuilt_key_position(SplashAttentionTree block, uint slot, ui
                                                               : slot;
 }
 
+// Dimension `dimension` of the key a page's token rebuilds from its value
+// (splash_rebuilt_key_attention_tile): bf16(k_norm x value), rotated at
+// `position` where the dimension is of a rotated pair. One function for the
+// split's own rebuild and splash_rebuild_page_keys', whose keys must be its bits.
+template <typename CacheElement, uint RotaryPairs, uint RotaryHalf>
+inline bfloat splash_rebuilt_key(SplashKvValueSlab<CacheElement> slab, device const float *key_norm,
+                                 device const float *inverse_frequencies, float value_scale, uint token,
+                                 uint position, uint dimension) {
+  constexpr ushort N = SplashKvPageTokens;
+  const auto weighted = [&](uint d) {
+    return float(bfloat(key_norm[d] * float(bfloat(float(slab.values[d * N + token]) * value_scale))));
+  };
+  const uint pair = dimension < RotaryHalf ? dimension : dimension - RotaryHalf;
+  float key = weighted(dimension);
+  if (pair < RotaryPairs) {
+    const float partner = weighted(dimension < RotaryHalf ? dimension + RotaryHalf : dimension - RotaryHalf);
+    const float angle = float(position) * inverse_frequencies[pair];
+    const float cosine = cos(angle), sine = sin(angle);
+    key = dimension < RotaryHalf ? key * cosine - partner * sine : key * cosine + partner * sine;
+  }
+  return bfloat(key);
+}
+
+// A prompt's keys of a layer of values alone, rebuilt once for every split
+// that reads them: page `page` of the sequence (its table's), KV head
+// `kv_head`, dimensions [chunk x 128, chunk x 128 + 128), into `keys` at
+// ((page x KVHeads + kv_head) x HeadDim + dimension) x N + token, each at its
+// own position (a prompt's: no tree).
+template <uint KVHeads, uint HeadDim, typename CacheElement, uint PageKVHeads, uint PageHeadDim, uint RotaryPairs,
+          uint RotaryHalf>
+inline void splash_rebuild_page_keys(device const SplashKvPage *page_table, SplashKvLayer kv, uint page,
+                                     uint kv_head, uint chunk, device bfloat *keys, device const float *key_norm,
+                                     device const float *inverse_frequencies, uint thread_index) {
+  constexpr ushort N = SplashKvPageTokens;
+  constexpr ushort Chunk = 128;
+  constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
+  const SplashKvValueSlab<CacheElement> slab =
+      SplashKvValuesAddressing<KVHeads, HeadDim, CacheElement, PageKVHeads, PageHeadDim>(kv, kv_head)
+          .page(page_table[page]);
+  const uint token = thread_index % N;
+  const float value_scale = Quantized ? slab.scales[token] : 1.0f;
+  device bfloat *out = keys + ((ulong(page) * KVHeads + kv_head) * HeadDim + chunk * Chunk) * N;
+  for (uint element = thread_index; element < Chunk * N; element += 256)
+    out[element] = splash_rebuilt_key<CacheElement, RotaryPairs, RotaryHalf>(
+        slab, key_norm, inverse_frequencies, value_scale, token, page * N + token, chunk * Chunk + element / N);
+}
+
 // One tile over its split's pages of a layer of values alone
 // (kv::Layout::keysFromValues): splash_paged_attention_tile's page loop,
 // whose keys each page rebuilds from its values as the projection made them
@@ -552,8 +599,11 @@ inline uint splash_rebuilt_key_position(SplashAttentionTree block, uint slot, ui
 // into the page's scores; so the keys take no scale (KeyScales false) and the
 // values theirs as in the page loop. BF16 queries alone (no INT8 codes).
 // `block`: a decode lane's tree from its anchor (rows null for a prompt).
+// Precomputed: a prompt's keys rebuilt already (splash_rebuild_page_keys,
+// `precomputed`), which each chunk copies in place of rebuilding them.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, typename CacheElement,
-          uint ScoreScaleBits, uint PageKVHeads, uint PageHeadDim, uint RotaryPairs, uint RotaryHalf>
+          uint ScoreScaleBits, uint PageKVHeads, uint PageHeadDim, uint RotaryPairs, uint RotaryHalf,
+          bool Precomputed = false>
 inline void splash_rebuilt_key_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table, SplashKvLayer kv, uint kv_head,
     uint committed_tokens, uint active_rows, uint splits, uint split, device float *partials,
@@ -561,7 +611,7 @@ inline void splash_rebuilt_key_attention_tile(
     threadgroup bfloat *keys, threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale, SplashAttentionTree tree,
     SplashAttentionTree block, device const float *key_norm, device const float *inverse_frequencies,
-    uint thread_index) {
+    uint thread_index, device const bfloat *precomputed = nullptr) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   constexpr ushort N = SplashKvPageTokens;
@@ -626,9 +676,6 @@ inline void splash_rebuilt_key_attention_tile(
     const uint token_start = page * N;
     const float value_scale = Quantized ? slab.scales[token] : 1.0f;
     const uint position = splash_rebuilt_key_position(block, token_start + token, visible_tokens);
-    const auto weighted = [&](uint dimension) {
-      return float(bfloat(key_norm[dimension] * float(bfloat(float(slab.values[dimension * N + token]) * value_scale))));
-    };
     auto page_scores = qk.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
     const bool scores_full = uint(page_scores.get_capacity()) * (8u * 32u) == uint(M) * N;
 #pragma unroll
@@ -636,25 +683,35 @@ inline void splash_rebuilt_key_attention_tile(
       if (scores_full || page_scores.is_valid_element(index))
         page_scores[index] = 0.0f;
     }
-    for (uint chunk = 0; chunk < D / Chunk; ++chunk) {
-      for (uint element = thread_index; element < Chunk * N; element += 256) {
-        const uint dimension = chunk * Chunk + element / N;
-        const uint pair = dimension < RotaryHalf ? dimension : dimension - RotaryHalf;
-        float key = weighted(dimension);
-        if (pair < RotaryPairs) {
-          const float partner = weighted(dimension < RotaryHalf ? dimension + RotaryHalf : dimension - RotaryHalf);
-          const float angle = float(position) * inverse_frequencies[pair];
-          const float cosine = cos(angle), sine = sin(angle);
-          key = dimension < RotaryHalf ? key * cosine - partner * sine : key * cosine + partner * sine;
-        }
-        keys[element] = bfloat(key);
+    if constexpr (Precomputed) {
+      // The page's rebuilt keys in place, chunk by chunk in the rebuild's order.
+      auto kd = tensor(const_cast<device bfloat *>(precomputed) + (ulong(page) * KVHeads + kv_head) * D * N,
+                       dextents<int, 2>{N, D}, array<int, 2>{1, N});
+      auto kd0 = kd.template slice<N, Chunk>(0, 0);
+      auto device_scores = qk.template get_destination_cooperative_tensor<decltype(q0), decltype(kd0), float>();
+#pragma unroll
+      for (ushort index = 0; index < device_scores.get_capacity(); ++index) {
+        if (scores_full || device_scores.is_valid_element(index))
+          device_scores[index] = 0.0f;
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      auto qs = qt.template slice<Chunk, M>(chunk * Chunk, 0);
-      qk.run(qs, k0, page_scores);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint chunk = 0; chunk < D / Chunk; ++chunk) {
+        auto qs = qt.template slice<Chunk, M>(chunk * Chunk, 0);
+        auto ks = kd.template slice<N, Chunk>(0, chunk * Chunk);
+        qk.run(qs, ks, device_scores);
+      }
+      device_scores.store(st.template slice<N, M>(0, 0));
+    } else {
+      for (uint chunk = 0; chunk < D / Chunk; ++chunk) {
+        for (uint element = thread_index; element < Chunk * N; element += 256)
+          keys[element] = splash_rebuilt_key<CacheElement, RotaryPairs, RotaryHalf>(
+              slab, key_norm, inverse_frequencies, value_scale, token, position, chunk * Chunk + element / N);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto qs = qt.template slice<Chunk, M>(chunk * Chunk, 0);
+        qk.run(qs, k0, page_scores);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      page_scores.store(st.template slice<N, M>(0, 0));
     }
-    page_scores.store(st.template slice<N, M>(0, 0));
     if (thread_index == 0)
       atomic_store_explicit(rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
