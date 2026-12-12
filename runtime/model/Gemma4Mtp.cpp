@@ -249,7 +249,8 @@ uint32_t lastLayer(const QwenTargetGeometry &geometry, bool full) {
 } // namespace
 
 Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeights &weights,
-                               const QwenTargetGeometry &geometry, const ops::ExecutionPlans &operators)
+                               const QwenTargetGeometry &geometry, const ops::ExecutionPlans &operators,
+                               std::span<const Gemma4LayerWeights> layers)
     : weights_(weights), geometry_(geometry), linear_(operators.decodeLinear()),
       operators_(operators), slidingLayer_(lastLayer(geometry, false)), fullLayer_(lastLayer(geometry, true)) {
   // Each buffer holds the storage rows of every plan of one row.
@@ -310,6 +311,19 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
   scratch_ = {shared(scratch.input, "mtp scratch input"), shared(scratch.sums, "mtp scratch sums"),
               shared(scratch.partials, "mtp scratch partials"), shared(scratch.counters, "mtp scratch counters"),
               shared(scratch.rotated, "mtp scratch rotated")};
+  // A full layer of values alone: its keys are rebuilt as the target's
+  // attention rebuilds them, from its own k_norm weights (F32) and the
+  // frequencies the target's table of its RoPE is made of
+  // (PrefillTensor::FullTargetInverseFrequencies).
+  if (const kv::Layout view = geometry.kvLayout.baseView(); view.isView() && view.keysFromValues) {
+    if (fullLayer_ >= layers.size() || !layers[fullLayer_].mixer.keyNorm.float32)
+      throw std::invalid_argument("an MTP drafter's rebuilt keys take the target's F32 k_norm weights");
+    rebuilt_.keyNorm = layers[fullLayer_].mixer.keyNorm.buffer;
+    rebuilt_.inverseFrequencies = shared(uint64_t{full.rotatedPairs} * sizeof(float), "mtp full rope frequencies");
+    proportionalInverseFrequencies(
+        full.rotaryTheta, full.rotaryPairs, full.rotatedPairs, geometry.ropeScaling,
+        {static_cast<float *>(rebuilt_.inverseFrequencies.contents()), full.rotatedPairs});
+  }
 }
 
 void Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights &table, float embeddingScale,
@@ -376,7 +390,8 @@ void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWe
   const ops::AttentionHistory history{kv[attended], pageTables.front(), {}};
   static_cast<void>(ops::PagedAttention::addAttention(
       graph, plan, queries_, partials_, statistics_, sequences, std::span(&history, 1), rows,
-      {packed_, attention_, ops::AttentionOutput::Every, scratch_, ops::LinearInput::Plain}));
+      {packed_, attention_, ops::AttentionOutput::Every, scratch_, ops::LinearInput::Plain}, {},
+      full ? rebuilt_ : ops::RebuiltKeys{}));
   linear_.addProjection(graph, attention_, layer.output, output_, 1, scratch_);
   ops::Gemma4Ffn::addInputs(graph,
                             {.attention = output_,
