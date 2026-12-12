@@ -477,17 +477,15 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # of a conversation used before as many others as the runtime has lanes, its
 # chain with it (Cache::idleEnd), so that a loop of new conversations keeps
 # writing points at a full quota and live ones still take none in turn.
-# 35,975 adds 174 for a count that keeps what it found of the state a block's
-# release copies below (Cache::copiedBelow) across its releases, dropping only
-# what a release was read for (Cache::dropCopied, Cache::copiedStands), and
-# that walks no chain for a released state no search of history reads
-# (Cache::goneUnread), so that a host claim over a reply's states of each
-# page does not hold the engine's loop past the server's status wait.
-# 36,039 adds 64 for a reply's states of no bytes kept as a tail of 4
-# (Engine::kReplyTailStates), which retires down to the reply's last state
-# once a start goes on from it (Engine::retireReplyTail), so that the states
-# such a claim counts do not grow with each page of each reply.
-ENGINE_LINE_BUDGET = 36_039
+# 35,835 adds 34 for a count that walks no chain for a released state no
+# search of history reads (Cache::goneUnread), so that a host claim over a
+# reply's states of no bytes does not hold the engine's loop past the
+# server's status wait. 35,899 adds 64 for a reply's states of no bytes kept
+# as a tail of 4 (Engine::kReplyTailStates), which retires down to the
+# reply's last state once a start goes on from it (Engine::retireReplyTail),
+# so that the states such a claim counts do not grow with each page of each
+# reply.
+ENGINE_LINE_BUDGET = 35_899
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
