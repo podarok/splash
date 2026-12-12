@@ -200,8 +200,17 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
+  result.cacheFingerprintSha256 = cacheFingerprint(result.descriptor, std::move(records));
   requireCompatibleModel(result);
   return result;
+}
+
+std::string cacheFingerprint(const ModelDescriptor &descriptor, std::vector<WeightFileRecord> records) {
+  if (std::holds_alternative<Gemma4Layout>(descriptor.target) && descriptor.targetSource == TargetSource::Safetensors)
+    std::erase_if(records, [](const WeightFileRecord &record) {
+      return record.relativePath == "target/head.bin" || record.relativePath == "target/mtp.bin";
+    });
+  return weightManifestFingerprint(records);
 }
 
 std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPages,
