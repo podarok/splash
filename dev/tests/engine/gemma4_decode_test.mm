@@ -242,6 +242,7 @@ public:
   [[nodiscard]] metal::MetalBackend &backend() { return backend_; }
   [[nodiscard]] const ops::ExecutionPlans &operators() const { return operators_; }
   [[nodiscard]] const kv::PageStorage &pages() const { return *pages_; }
+  [[nodiscard]] std::span<const float> fullKeyNorm() const { return fullKeyNorm_; }
   [[nodiscard]] uint32_t lanePages() const { return lanePages_; }
   // The value of the target's token table at (token, column): its 4-bit code
   // times the seeded scale 1/60 plus the bias -1/8, each a bf16.
@@ -412,6 +413,13 @@ private:
     std::vector<test::SyntheticTensor> tensors = seeded(test::gemma4MlxTensors(layout_, bits));
     for (const test::SyntheticTensor &tensor : tensors)
       if (tensor.name == "language_model.model.embed_tokens.weight") embeddingCodes_ = tensor.data;
+    const std::string keyNorm =
+        "language_model.model.layers." + std::to_string(layout_.layers - 1) + ".self_attn.k_norm.weight";
+    for (const test::SyntheticTensor &tensor : tensors)
+      if (tensor.name == keyNorm)
+        for (size_t at = 0; at + 1 < tensor.data.size(); at += 2)
+          fullKeyNorm_.push_back(
+              std::bit_cast<float>((uint32_t{tensor.data[at + 1]} << 8 | tensor.data[at]) << 16));
     // A drafter's shard holds the drafter's tensors in place of the target's unread ones.
     if (!drafter_.empty())
       std::erase_if(tensors, [](const test::SyntheticTensor &tensor) {
@@ -467,6 +475,8 @@ private:
   std::filesystem::path keepList_;
   // The target's token table's 4-bit codes (seeded), eight a U32.
   std::vector<uint8_t> embeddingCodes_;
+  // The k_norm weights of the target's full layer, as its checkpoint holds them.
+  std::vector<float> fullKeyNorm_;
   model::Gemma4Layout layout_ = layout();
   std::filesystem::path root_;
   metal::MetalBackend backend_;
@@ -665,10 +675,45 @@ std::vector<std::vector<double>> referenceChain(const Harness &harness, const Dr
           const uint32_t pageHead = full ? 0 : kvHead;
           double score = 0.0;
           std::vector<double> v(g.headDimension);
-          for (uint32_t dim = 0; dim < g.headDimension; ++dim) {
-            const auto widen = [](uint16_t bits) { return static_cast<double>(std::bit_cast<float>(uint32_t{bits} << 16)); };
-            score += qh[dim] * widen(keys[slab + splash_kv_key_element(pageHead, slot, dim, g.headDimension)]);
-            v[dim] = widen(vals[slab + splash_kv_value_element(pageHead, slot, dim, g.headDimension)]);
+          const auto widen = [](uint16_t bits) { return static_cast<double>(std::bit_cast<float>(uint32_t{bits} << 16)); };
+          if (const kv::Layout pool = harness.pages().layout(); full && pool.keysFromValues) {
+            // A full layer of values alone: its values in its place of the
+            // slot (SplashKvValuesAddressing), dimension-major, and its keys
+            // rebuilt from them as the split rebuilds them
+            // (splash_rebuilt_key): bf16(k_norm x value), a rotated pair's
+            // rotated at the key's position, each a bf16.
+            const uint32_t planePlaces = pool.basePlaces() / 2, place = pool.place(layer);
+            const auto *plane = place / planePlaces ? vals : keys;
+            const uint64_t placed = splash_kv_view_slab(0, target.attentionKvHeads, target.attentionHeadDimension,
+                                                        place % planePlaces * g.kvHeads + kvHead, g.headDimension);
+            const auto nearest = [](float value) {
+              uint32_t bits = std::bit_cast<uint32_t>(value);
+              bits += 0x7fffU + (bits >> 16 & 1U);
+              return std::bit_cast<float>(bits & 0xffff0000U);
+            };
+            const std::span<const float> norm = harness.fullKeyNorm();
+            require(norm.size() == g.headDimension, "the full layer's k_norm weights are not its head's");
+            const auto weighted = [&](uint32_t dim) {
+              v[dim] = widen(plane[placed + uint64_t{dim} * kv::kPageTokens + slot]);
+              return nearest(norm[dim] * static_cast<float>(v[dim]));
+            };
+            for (uint32_t dim = 0; dim < g.headDimension; ++dim) {
+              const uint32_t pair = dim < half ? dim : dim - half;
+              float key = weighted(dim);
+              if (pair < g.rotatedPairs) {
+                const float partner = weighted(dim < half ? dim + half : dim - half);
+                const float angle =
+                    static_cast<float>(p) * std::pow(g.rotaryTheta, -static_cast<float>(pair) / g.rotaryPairs);
+                key = dim < half ? key * std::cos(angle) - partner * std::sin(angle)
+                                 : key * std::cos(angle) + partner * std::sin(angle);
+              }
+              score += qh[dim] * nearest(key);
+            }
+          } else {
+            for (uint32_t dim = 0; dim < g.headDimension; ++dim) {
+              score += qh[dim] * widen(keys[slab + splash_kv_key_element(pageHead, slot, dim, g.headDimension)]);
+              v[dim] = widen(vals[slab + splash_kv_value_element(pageHead, slot, dim, g.headDimension)]);
+            }
           }
           scores.push_back(score);
           rows.push_back(std::move(v));
@@ -737,8 +782,8 @@ int runMtp(const char *metallib) {
     const std::unique_ptr<model::Runtime> runtime = harness.runtime();
     model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
     geometry.kvLayout = harness.pages().layout();
-    const model::Gemma4MtpChain chain(harness.backend(), *gemma.mtp, geometry, harness.operators());
-    const auto check = [&](uint64_t id, uint64_t position, const Decoded &) {
+    const model::Gemma4MtpChain chain(harness.backend(), *gemma.mtp, geometry, harness.operators(), gemma.layers);
+    const auto check =[&](uint64_t id, uint64_t position, const Decoded &) {
       std::vector<uint16_t> hidden(target.hiddenSize);
       std::vector<double> hiddenValues(target.hiddenSize);
       for (uint32_t i = 0; i < target.hiddenSize; ++i) {
@@ -785,7 +830,7 @@ int runMtp(const char *metallib) {
         // A chain `step` + 1 deep: its last logits are this step's.
         model::Gemma4MtpWeights shorter = *gemma.mtp;
         shorter.depth = step + 1;
-        const model::Gemma4MtpChain prefix(harness.backend(), shorter, geometry, harness.operators());
+        const model::Gemma4MtpChain prefix(harness.backend(), shorter, geometry, harness.operators(), gemma.layers);
         if (draft(prefix) != std::vector(drafted.begin(), drafted.begin() + step + 1))
           fail("a shorter chain drafts other tokens");
         // Off the reference by no more than its bf16 rows move it (exact), a
@@ -984,7 +1029,7 @@ int runMtp(const char *metallib) {
     const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
     model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
     geometry.kvLayout = harness.pages().layout();
-    const model::Gemma4MtpChain chain(harness.backend(), *gemma.mtp, geometry, harness.operators());
+    const model::Gemma4MtpChain chain(harness.backend(), *gemma.mtp, geometry, harness.operators(), gemma.layers);
     const std::unique_ptr<model::Runtime> own = harness.runtime();
     const std::vector<uint16_t> hidden(target.hiddenSize, 0);
     std::vector<std::vector<uint32_t>> chains;

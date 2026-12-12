@@ -167,7 +167,7 @@ public:
       throw std::invalid_argument("Gemma 4's target runs a MoE block beside a dense FFN in every layer");
     gateUps_.reserve(weights.layers.size());
     for (const Gemma4LayerWeights &layer : weights.layers) gateUps_.push_back(denseGateUp(layer));
-    if (weights.mtp) mtp_.emplace(backend, *weights.mtp, geometry_, operators);
+    if (weights.mtp) mtp_.emplace(backend, *weights.mtp, geometry_, operators, weights.layers);
   }
 
   [[nodiscard]] uint32_t headDraftDepth() const noexcept override { return mtp_ ? weights_.mtp->depth : 0; }

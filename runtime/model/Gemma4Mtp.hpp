@@ -51,8 +51,11 @@ inline constexpr std::string_view kGemma4MtpMarker = "language_model.mtp.pre_pro
 // buffers of its own, which no other command may use while one runs.
 class Gemma4MtpChain final {
 public:
+  // `layers`: the target's, whose full layer the drafter attends gives the
+  // k_norm weights its keys are rebuilt with where its pages hold its values
+  // alone (kv::Layout::keysFromValues).
   Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeights &weights, const QwenTargetGeometry &geometry,
-                 const ops::ExecutionPlans &operators);
+                 const ops::ExecutionPlans &operators, std::span<const Gemma4LayerWeights> layers);
 
   // The chain's steps for `lane` into `graph`, its inputs written now: each
   // step's token from the target's `table` times `embeddingScale`, its
@@ -85,6 +88,11 @@ private:
       groupIndices_, laneRows_, slidingCos_, slidingSin_, fullCos_, fullSin_;
   std::vector<metal::MetalBuffer> tokens_;
   ops::LinearScratch scratch_;
+  // What the attention over the target's full layer rebuilds its keys with,
+  // as the target's own does (QwenTarget::addPrefillMixer): that layer's
+  // k_norm weights and its RoPE's inverse frequencies; none where its pages
+  // hold its keys.
+  ops::RebuiltKeys rebuilt_;
 };
 
 } // namespace splash::model
