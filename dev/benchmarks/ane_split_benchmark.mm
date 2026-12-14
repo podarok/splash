@@ -51,7 +51,7 @@
 
 namespace {
 
-constexpr uint32_t kSplitToolRev = 8;
+constexpr uint32_t kSplitToolRev = 9;
 constexpr uint32_t kHidden = 2816;
 constexpr double kGpuBytesPerWeight = 4.5 / 8.0;
 constexpr uint32_t kAloneRows[] = {1, 4, 16, 512}, kSplitRows[] = {1, 4, 16};
@@ -61,7 +61,7 @@ constexpr uint32_t kRounds = 6;
 uint32_t r64(double value) { return std::max<uint32_t>(kRowUnit, uint32_t(std::lround(value / kRowUnit)) * kRowUnit); }
 
 struct Op final {
-  enum Kind { Project, GeluMul, SiluMul, Add } kind;
+  enum Kind { Project, GeluMul, SiluMul, Add, Tile4 } kind;
   std::string out, a, b;
   size_t matrix = 0;
 };
@@ -129,11 +129,16 @@ Spec candidate(const std::string &name, double fraction) {
     project("v", "wv", kv, kHidden, "x");
     project("o", "wo", kHidden, q, "q");
     s.outputs = {"o", "k", "v"};
-  } else if (name.rfind("d2stack-", 0) == 0) {
+  } else if (name.rfind("d2stack-", 0) == 0 || name.rfind("d2naive-", 0) == 0) {
+    // d2naive: tool_rev 8's chain (o reads q, gate and up read o, no norms), which overflowed fp16 (run
+    // 1797287330_96578); kept for the CPU ranges that show where.
     // H-ANE-D2: the dense parts of N of the DFlash2 draft's sliding layers (hidden 2816, 32 query heads and 8 KV heads
     // of 128, SwiGLU 5632, two conv kernel projections of 704), named wl<i><q|k|v|o|a|m|g|u|d> for real weights. Each
-    // layer reads x (no norms here); o reads q, the MLP reads o; the outputs are the downs' sum and, per layer,
-    // k + v and the two kernel projections' sum, so none is pruned.
+    // projection reads what it reads in DFlashDraft::addLayers (DFlashDraft.cpp:310-391) at RMS 1: x stands for the
+    // normalized rows (the norms' multipliers are folded into the weights' columns by d2draft), o reads the attention
+    // output as its value rows (v tiled over the 4 query heads of each KV head: one key's attention), down reads
+    // silu(gate) * up. The draft's depthwise conv between norm and projection is left out. Outputs: o + down summed
+    // over the layers, and per layer k + v and the two kernel projections' sum, so none is pruned.
     const uint32_t count = uint32_t(std::stoul(name.substr(8)));
     std::string sum;
     for (uint32_t l = 0; l < count; ++l) {
@@ -143,18 +148,21 @@ Spec candidate(const std::string &name, double fraction) {
       project(p + "v", "w" + p + "v", 1024, kHidden, "x");
       project(p + "a", "w" + p + "a", 704, kHidden, "x");
       project(p + "m", "w" + p + "m", 704, kHidden, "x");
-      project(p + "o", "w" + p + "o", kHidden, 4096, p + "q");
-      project(p + "g", "w" + p + "g", 5632, kHidden, p + "o");
-      project(p + "u", "w" + p + "u", 5632, kHidden, p + "o");
+      s.ops.push_back({Op::Tile4, p + "t", p + "v", ""});
+      const bool naive = name[2] == 'n';
+      project(p + "o", "w" + p + "o", kHidden, 4096, naive ? p + "q" : p + "t");
+      project(p + "g", "w" + p + "g", 5632, kHidden, naive ? p + "o" : "x");
+      project(p + "u", "w" + p + "u", 5632, kHidden, naive ? p + "o" : "x");
       s.ops.push_back({Op::SiluMul, p + "s", p + "g", p + "u"});
       project(p + "d", "w" + p + "d", kHidden, 5632, p + "s");
       s.ops.push_back({Op::Add, p + "kv", p + "k", p + "v"});
       s.ops.push_back({Op::Add, p + "c", p + "a", p + "m"});
+      s.ops.push_back({Op::Add, p + "od", p + "o", p + "d"});
       if (l) {
-        s.ops.push_back({Op::Add, "sum" + std::to_string(l), sum, p + "d"});
+        s.ops.push_back({Op::Add, "sum" + std::to_string(l), sum, p + "od"});
         sum = "sum" + std::to_string(l);
       } else {
-        sum = p + "d";
+        sum = p + "od";
       }
     }
     s.outputs = {sum};
@@ -229,7 +237,9 @@ Layer build(metal::MetalBackend &backend, Spec spec, const Mode &mode, uint32_t 
   L.blob = blob.finish();
   L.size["x"] = kHidden;
   for (const Op &op : L.spec.ops)
-    L.size[op.out] = op.kind == Op::Project ? L.matrices[op.matrix].n : L.size.at(op.a);
+    L.size[op.out] = op.kind == Op::Project ? L.matrices[op.matrix].n
+                     : op.kind == Op::Tile4 ? 4 * L.size.at(op.a)
+                                            : L.size.at(op.a);
   uint32_t total = 0;
   for (const std::string &o : L.spec.outputs) total += L.size.at(o);
   L.widthConcat = L.spec.outputs.size() > 1 && total > kMostRows;
@@ -286,6 +296,9 @@ Layer build(metal::MetalBackend &backend, Spec spec, const Mode &mode, uint32_t 
       int step = 0;
       if (mode.rowScaled()) line(T + name(step + 1) + " = mul(x = " + name(step) + ", y = " + m.name + "_s)"), ++step;
       if (mode.a8) line(T + name(step + 1) + " = mul(x = " + name(step) + ", y = " + ref(op.a) + "_as)"), ++step;
+    } else if (op.kind == Op::Tile4) {
+      line(T + op.out + " = concat(axis = int32(2), interleave = bool(false), values = (" + op.a + ", " + op.a + ", " +
+           op.a + ", " + op.a + "))");
     } else if (op.kind == Op::Add) {
       line(T + op.out + " = add(x = " + ref(op.a) + ", y = " + ref(op.b) + ")");
     } else if (op.kind == Op::SiluMul) {
@@ -327,10 +340,16 @@ Layer build(metal::MetalBackend &backend, Spec spec, const Mode &mode, uint32_t 
 
 // Relative RMS error and NaN count of the output against the CPU fp32 reference on up to 4 of the rows; a8: each
 // projection's input rounded to its int8 grid as the program does.
-std::pair<double, uint64_t> control(const Layer &L, bool a8) {
+// `ranges`: each op's largest |value| in the reference (op_max) and the first op past fp16's 65504 (first_over_fp16).
+std::pair<double, uint64_t> control(const Layer &L, bool a8, std::string *ranges = nullptr, bool everyRow = false) {
+  std::string opMax, firstOver = "none";
   std::vector<uint32_t> rows{0};
   for (const uint32_t r : {L.rows - 1, L.rows / 2, 1u})
     if (r < L.rows && std::ranges::find(rows, r) == rows.end()) rows.push_back(r);
+  if (everyRow) {
+    rows.clear();
+    for (uint32_t r = 0; r < L.rows; ++r) rows.push_back(r);
+  }
   const size_t S = rows.size();
   std::map<std::string, std::vector<float>> value;
   std::vector<float> &x = value["x"];
@@ -356,6 +375,8 @@ std::pair<double, uint64_t> control(const Layer &L, bool a8) {
           out[n * S + s] = sum;
         }
       }
+    } else if (op.kind == Op::Tile4) {
+      for (int t = 0; t < 4; ++t) out.insert(out.end(), a.begin(), a.end());
     } else {
       const std::vector<float> &b = value.at(op.b);
       out.resize(a.size());
@@ -366,8 +387,15 @@ std::pair<double, uint64_t> control(const Layer &L, bool a8) {
                                           : 0.5f * v * (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v))) * b[i];
       }
     }
+    if (ranges) {
+      float peak = 0;
+      for (const float v : out) peak = std::max(peak, std::fabs(v));
+      opMax += (opMax.empty() ? "" : ",") + op.out + ":" + fmt(peak, 1);
+      if (firstOver == "none" && !(peak <= 65504.0f)) firstOver = op.out;
+    }
     value[op.out] = std::move(out);
   }
+  if (ranges) *ranges = " op_max=" + opMax + " first_over_fp16=" + firstOver;
   double err = 0, ref = 0;
   uint64_t nans = 0;
   uint32_t base = 0;
@@ -446,12 +474,13 @@ std::optional<Ready> prepare(metal::MetalBackend &backend, Layer &L, const std::
                                           ready.program->bind(procedure, inputs, L.output));
   std::memset(L.output.buffer.contents(), 0x7e, L.output.buffer.sizeBytes()); // fp16 NaN pattern
   ready.runner->run(1);
-  const auto [relRms, nans] = control(L, L.mode.a8);
+  std::string ranges;
+  const auto [relRms, nans] = control(L, L.mode.a8, &ranges);
   const bool ok = nans == 0 && relRms <= kControlTolerance;
   // a8: the program against the fp32 reference, the int8 activations' extra error included.
   const std::string a8Error = L.mode.a8 ? " ane_rel_rms_vs_fp=" + fmt(control(L, false).first, 5) : "";
   emit("event=control " + tag + " " + head + " compile_load_ms=" + fmt(ready.compileMs, 0) + " nan=" +
-       std::to_string(nans) + " rel_rms=" + fmt(relRms, 5) + " tolerance=" + fmt(kControlTolerance, 2) + a8Error +
+       std::to_string(nans) + " rel_rms=" + fmt(relRms, 5) + " tolerance=" + fmt(kControlTolerance, 2) + a8Error + ranges +
        " verdict=" + (ok ? "ok" : "INVALID(control)"));
   if (!ok) {
     purge(*ready.program);
@@ -1468,9 +1497,59 @@ int main(int argc, char **argv) {
         emit("event=d2_read " + tag + " bundle=" + dir.string() + " layers=" + std::to_string(kSliding) +
              " read_mib=" + fmt(double(readBytes) / 1048576.0, 1) + " read_ms=" + fmt(millisecondsSince(readStart), 0) +
              " " + memoryFields() + " " + resources() + " verdict=ok");
-        const uint32_t maxRows = *std::ranges::max_element(aloneRows);
-        DraftGpu gpu(backend, kSliding, maxRows);
         const Mode &mode = aloneModes[0];
+        // CPU ranges (no GPU, no ANE run): each op's largest |value| in the fp32 reference at 16 rows, tool_rev 8's
+        // chain on its uniform input (d2naive, which gave NaN), then the data flow of addLayers (d2stack) on rows of
+        // RMS 1 with the norms' multipliers folded into the columns they scale. Control: d2naive must pass 65504
+        // where the ANE gave NaN.
+        const auto normalInput = [&](Layer &L) {
+          std::mt19937 rng(29);
+          std::normal_distribution<float> unit;
+          auto *in = static_cast<uint8_t *>(L.input.buffer.contents());
+          for (uint32_t c = 0; c < kHidden; ++c)
+            for (uint32_t r = 0; r < L.rows; ++r)
+              reinterpret_cast<_Float16 *>(in + uint64_t{c} * L.input.strideBytes)[r] = _Float16(unit(rng));
+        };
+        const auto ranges = [&](const char *name, bool gaussian) {
+          Layer L = build(backend, candidate(name, 1.0), mode, 16, 0x5eedD200ull + 16, "d2_ranges");
+          if (gaussian) normalInput(L);
+          std::string text;
+          static_cast<void>(control(L, false, &text));
+          emit("event=d2_ranges " + tag + " program=" + name + " input=" + (gaussian ? "normal" : "uniform") + text +
+               " fp16_max=65504 verdict=ok");
+          return L;
+        };
+        static_cast<void>(ranges("d2naive-4", false));
+        for (uint32_t l = 0; l < kSliding; ++l) {
+          const auto norm = [&](const char *which) {
+            const model::SourceTensor &t =
+                checkpoint.require("layers." + std::to_string(l) + "." + which + ".weight");
+            std::vector<uint8_t> bytes(t.bytes);
+            t.read(0, bytes);
+            std::vector<float> w(bytes.size() / 2);
+            for (size_t i = 0; i < w.size(); ++i) {
+              const uint32_t bits = uint32_t(bytes[2 * i] | bytes[2 * i + 1] << 8) << 16;
+              std::memcpy(&w[i], &bits, 4);
+            }
+            return w;
+          };
+          const std::vector<float> input = norm("input_layernorm"), post = norm("post_attention_layernorm");
+          for (const char key : {'q', 'k', 'v', 'a', 'm', 'g', 'u'}) {
+            const std::vector<float> &w = key == 'm' || key == 'g' || key == 'u' ? post : input;
+            std::vector<float> &values = realWeightValues["wl" + std::to_string(l) + key];
+            for (size_t i = 0; i < values.size(); ++i) values[i] *= w[i % kHidden];
+          }
+        }
+        static_cast<void>(ranges("d2stack-4", true));
+        if (GpuLayer::env("SPLIT_D2_CPU_ONLY", "0") == std::string("1")) {
+          realWeightValues.clear();
+          candidates.clear();
+          aloneRows.clear();
+        }
+        const uint32_t maxRows = aloneRows.empty() ? 16 : *std::ranges::max_element(aloneRows);
+        std::optional<DraftGpu> gpuArm;
+        if (!aloneRows.empty()) gpuArm.emplace(backend, kSliding, maxRows);
+        DraftGpu *gpuPtr = gpuArm ? &*gpuArm : nullptr;
         for (const uint32_t rows : aloneRows) {
           const std::string base = "phase=d2draft mode=" + mode.name() + " rows=" + std::to_string(rows) +
                                    " lanes=" + fmt(rows / 16.0, 1) + " gpu_format=af4g64";
@@ -1485,13 +1564,14 @@ int main(int argc, char **argv) {
             layers.push_back(build(backend, candidate(name, 1.0), mode, rows, 0x5eedD200ull + rows,
                                    "d2_" + ident(name) + "_" + ident(mode.name()) + "_r" + std::to_string(rows) +
                                        "_rev" + std::to_string(kSplitToolRev)));
+            normalInput(layers.back());
             programs.push_back(prepare(backend, layers.back(), tag, head, invalid));
             emit("event=d2_program " + tag + " " + head + " weight_mib=" +
                  fmt(double(layers.back().weightBytes()) / 1048576.0, 1) + " " + memoryFields() + " verdict=" +
                  (programs.back() ? "ok" : "INVALID"));
           }
-          static_cast<void>(gpu.run(rows));
-          const bool gpuOk = gpu.finite(rows);
+          static_cast<void>(gpuPtr->run(rows));
+          const bool gpuOk = gpuPtr->finite(rows);
           emit("event=gpu_control " + tag + " " + base + " finite=" + (gpuOk ? "1" : "0") +
                " verdict=" + (gpuOk ? "ok" : "INVALID(gpu_control)"));
           if (!programs[0] || !programs[1] || !gpuOk) {
@@ -1510,7 +1590,7 @@ int main(int argc, char **argv) {
           };
           const std::vector<std::string> arms{"gpu4", "ane_stack4", "ane_layer_x4"};
           const auto arm = [&](size_t i) -> std::function<double()> {
-            if (i == 0) return [&] { return gpu.run(rows); };
+            if (i == 0) return [&] { return gpuPtr->run(rows); };
             if (i == 1) return [&] { return programs[0]->runner->run(1); };
             return [&] { return programs[1]->runner->run(kSliding); };
           };
@@ -1626,6 +1706,13 @@ int main(int argc, char **argv) {
             "SPLIT_REAL_TARGET", "/var/www/splash-gemma4-next7-snap/install/models/.resolved/"
                                  "eddc38e398f4dea052361b45ef54c024cce043bc1cd97b3a8b6cf3cbc131e857/target");
         const uint32_t realRounds = uint32_t(std::stoul(GpuLayer::env("SPLIT_REAL_ROUNDS", "1")));
+        // Variant B (SPLIT_REAL_UP_SCALE s): the ANE's up weights at 1/s, so gelu(gate) * up and the output are the
+        // FFN's at 1/s (up enters linearly; folding into down would leave gelu(gate) * up, which passes 65504 first in
+        // 13 layers, run 1797287725_2024). The dense output's own RMS norm (denseOutputNorm, Gemma4Ffn.cpp:141-142)
+        // cancels the scale; the ANE is compared with the GPU's output at 1/s. SPLIT_REAL_CPU_ONLY=1: no GPU or ANE run, each layer's fp32 reference on every row of the
+        // largest rows (op_max per op: fg, fu, fa = gelu(gate) * up, fd = the ANE's output; fa and fd after 1/s).
+        const double upScale = std::stod(GpuLayer::env("SPLIT_REAL_UP_SCALE", "1"));
+        const bool realCpuOnly = GpuLayer::env("SPLIT_REAL_CPU_ONLY", "0") == std::string("1");
         model::SafetensorsCheckpoint checkpoint(dir);
         const auto bytesOf = [&](const std::string &name) {
           const model::SourceTensor &t = checkpoint.require(name);
@@ -1647,6 +1734,7 @@ int main(int argc, char **argv) {
           for (const uint32_t rows : aloneRows) {
             const std::string key = mode.name() + ":" + std::to_string(rows),
                               head = "phase=realffn arm=ane_random mode=" + mode.name() + " rows=" + std::to_string(rows);
+            if (realCpuOnly) continue;
             guard(head);
             auto &[layer, ready] = randomArms[key];
             layer = build(backend, candidate("ffn", 1.0), mode, rows, 0x5eed9000ull + rows,
@@ -1704,13 +1792,28 @@ int main(int argc, char **argv) {
                " weight_abs_max=" + fmt(peak, 5) + " weight_abs_mean=" +
                fmt(sum / double(3ull * GpuLayer::kFfn * kHidden), 6) + " " + memoryFields() + " verdict=ok");
           realWeightValues = {{"wfg", gpuLayer.values[0]}, {"wfu", gpuLayer.values[1]}, {"wfd", gpuLayer.values[2]}};
+          for (float &v : realWeightValues["wfu"]) v = float(v / upScale);
+          if (realCpuOnly) {
+            Layer layer = build(backend, candidate("ffn", 1.0), aloneModes[0], maxRows, 0x5eedA000ull + l, "rw4_ranges");
+            auto *in = static_cast<uint8_t *>(layer.input.buffer.contents());
+            for (uint32_t c = 0; c < kHidden; ++c)
+              for (uint32_t r = 0; r < maxRows; ++r)
+                reinterpret_cast<_Float16 *>(in + uint64_t{c} * layer.input.strideBytes)[r] =
+                    _Float16(float(x[uint64_t{r} * kHidden + c]));
+            std::string text;
+            static_cast<void>(control(layer, false, &text, true));
+            emit("event=realffn_ranges " + tag + " " + base + " rows=" + std::to_string(maxRows) + " up_scale=" +
+                 fmt(upScale, 1) + text + " fp16_max=65504 verdict=ok");
+            realWeightValues.clear();
+            continue;
+          }
           for (const uint32_t rows : aloneRows) {
             static_cast<void>(gpuLayer.submit(rows, 0).wait());
             const auto [gpuErr, gpuNans] = gpuLayer.control(rows);
             const auto *y = static_cast<const __bf16 *>(gpuLayer.output.contents());
             for (const Mode &mode : aloneModes) {
               const std::string head = base + " mode=" + mode.name() + " rows=" + std::to_string(rows) +
-                                       " formats=" + gpuLayer.denseFormats;
+                                       " formats=" + gpuLayer.denseFormats + " up_scale=" + fmt(upScale, 1);
               guard(head);
               emit("event=progress " + tag + " " + head + " step=" + std::to_string(++step) + " " + resources());
               Layer layer = build(backend, candidate("ffn", 1.0), mode, rows, 0x5eedA000ull + l,
@@ -1730,7 +1833,7 @@ int main(int argc, char **argv) {
                 for (uint32_t r = 0; r < rows; ++r) {
                   const double a = double(
                                    reinterpret_cast<const _Float16 *>(out + uint64_t{c} * layer.output.strideBytes)[r]),
-                               g = double(y[uint64_t{r} * kHidden + c]);
+                               g = double(y[uint64_t{r} * kHidden + c]) / upScale;
                   err += (a - g) * (a - g), ref += g * g, outPeak = std::max(outPeak, std::fabs(g));
                 }
               const double vsGpu = std::sqrt(err / std::max(ref, 1e-30));
