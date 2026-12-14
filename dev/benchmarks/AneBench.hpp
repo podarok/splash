@@ -170,15 +170,17 @@ struct Blob final {
 };
 
 struct Mode final {
-  enum Kind { Surf, ConstFp16, Shift, Lut } kind;
+  enum Kind { Surf, ConstFp16, Shift, Lut, Sparse } kind;
   uint32_t bits = 16;
-  bool isSigned = false, grouped = false;
+  bool isSigned = false, grouped = false; // Sparse: grouped = 2:4 structured mask
+  uint32_t zeroPercent = 0;               // Sparse: the share of zero weights
   std::string name() const {
     switch (kind) {
     case Surf: return bits == 8 ? "surf-int8" : "surf-fp16";
     case ConstFp16: return "const-fp16";
     case Shift: return std::string("shift-") + (isSigned ? "int" : "uint") + std::to_string(bits);
     case Lut: return "lut" + std::to_string(bits) + (grouped ? "-g64" : "-t");
+    case Sparse: return "sparse" + std::to_string(zeroPercent) + (grouped ? "-s24" : "");
     }
     return "";
   }
@@ -189,6 +191,8 @@ std::vector<Mode> allModes() {
     for (const bool isSigned : {true, false}) modes.push_back({Mode::Shift, bits, isSigned});
   for (const uint32_t bits : {8u, 6u, 4u, 3u, 2u, 1u})
     for (const bool grouped : {false, true}) modes.push_back({Mode::Lut, bits, false, grouped});
+  for (const uint32_t zeros : {0u, 50u, 75u}) modes.push_back({Mode::Sparse, 16, false, false, zeros});
+  modes.push_back({Mode::Sparse, 16, false, true, 50});
   return modes;
 }
 // The blob type of `bits`-wide data; int2 and int1 have none in MILBlob, so they take the unsigned one of their width
@@ -338,6 +342,40 @@ Matrix makeMatrix(metal::MetalBackend &backend, std::string name, uint32_t n, ui
     m.definition.push_back(f16t(n, k) + " " + w + " = constexpr_lut_to_dense(indices = " + w + "i, lut = " + w +
                            "l)");
     m.bytes = (count * bits + 7) / 8 + 2ull * lut.size();
+    break;
+  }
+  case Mode::Sparse: {
+    // A uint1 mask over the weights and the fp16 values of its ones in row-major order; zeros drawn per weight
+    // (random) or two of each four inputs (2:4 structured). The values are scaled up by 1/sqrt(kept) so that the
+    // outputs keep their magnitude.
+    const double kept = 1.0 - mode.zeroPercent / 100.0;
+    const float scale = base / float(std::sqrt(kept));
+    std::vector<uint8_t> mask(count);
+    std::vector<_Float16> values;
+    values.reserve(uint64_t(double(count) * kept) + 64);
+    m.dense.assign(count, _Float16(0));
+    for (uint64_t i = 0; i < count; i += 4) {
+      uint8_t pattern = 0;
+      if (mode.grouped) {
+        const uint32_t a = uint32_t(splitmix(seed) % 4), b = (a + 1 + uint32_t(splitmix(seed) % 3)) % 4;
+        pattern = uint8_t((1u << a) | (1u << b));
+      } else {
+        for (uint32_t j = 0; j < 4; ++j)
+          if (double(splitmix(seed) >> 11) / double(1ull << 53) < kept) pattern |= uint8_t(1u << j);
+      }
+      for (uint32_t j = 0; j < 4 && i + j < count; ++j)
+        if ((pattern >> j) & 1) {
+          mask[i + j] = 1;
+          values.push_back(_Float16(uniform(seed) * scale));
+          m.dense[i + j] = values.back();
+        }
+    }
+    if (values.empty()) values.push_back(_Float16(0)); // never at these shares; MIL takes no empty tensor
+    m.definition.push_back(blobConst("uint1", shape, w + "m", blob.addPacked(mask, 1, kUInt1)));
+    m.definition.push_back(blobConst("fp16", "[" + std::to_string(values.size()) + "]", w + "v", blob.add(values)));
+    m.definition.push_back(f16t(n, k) + " " + w + " = constexpr_sparse_to_dense(nonzero_data = " + w + "v, mask = " +
+                           w + "m)");
+    m.bytes = (count + 7) / 8 + 2ull * values.size();
     break;
   }
   }

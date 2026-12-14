@@ -48,9 +48,11 @@ struct Case final {
   Head head;
   uint32_t rows;
   uint64_t seed;
+  uint32_t repeat = 0; // a later run of the same case in one sweep (the A/A of rows=1+1): its own program
   const Dims &dims() const { return tiny ? kTiny : kDrafter; }
   std::string name() const {
-    return std::string(tiny ? "tiny-" : "") + mode.name() + "-" + headName(head) + "-r" + std::to_string(rows);
+    return std::string(tiny ? "tiny-" : "") + mode.name() + "-" + headName(head) + "-r" + std::to_string(rows) +
+           (repeat ? "-aa" + std::to_string(repeat + 1) : "");
   }
 };
 
@@ -268,6 +270,15 @@ int main(int argc, char **argv) {
       for (std::string item; std::getline(list, item, ',');)
         if (!item.empty()) filters.push_back(item);
     }
+    // rows=A+B+... in the filter list: the rows of every case (1 and 4 otherwise); a value repeated runs again.
+    std::vector<uint32_t> rowList{1, 4};
+    if (const auto at = std::ranges::find_if(filters, [](const std::string &f) { return f.rfind("rows=", 0) == 0; });
+        at != filters.end()) {
+      rowList.clear();
+      std::stringstream list(at->substr(5));
+      for (std::string item; std::getline(list, item, '+');) rowList.push_back(uint32_t(std::stoul(item)));
+      filters.erase(at);
+    }
     if (const char *home = std::getenv("HOME")) {
       const std::filesystem::path dir = std::filesystem::path(home) / ".omlx" / "logs";
       std::filesystem::create_directories(dir);
@@ -287,15 +298,27 @@ int main(int argc, char **argv) {
         for (const Mode &mode : allModes())
           for (const Head head : tiny ? std::vector<Head>{Head::None, Head::Tiny}
                                       : std::vector<Head>{Head::None, Head::Narrow, Head::Full})
-            for (const uint32_t rows : {1u, 4u}) {
+            for (size_t r = 0; r < rowList.size(); ++r) {
+              const uint32_t rows = rowList[r];
               // A case's weights follow from its place in the filtered list, as in the runs before the reorder below,
               // so that a run with the same filter compiles (and purges) the same programs.
-              const Case c{mode, tiny, head, rows, 0x5eed0000ull + cases.size()};
+              Case c{mode, tiny, head, rows, 0x5eed0000ull + cases.size()};
+              c.repeat = uint32_t(std::count(rowList.begin(), rowList.begin() + long(r), rows));
               const std::string name = c.name();
-              if (filters.empty() || std::ranges::any_of(filters, [&](const std::string &f) {
-                    return name.find(f) != std::string::npos;
-                  }))
-                cases.push_back(c);
+              // A filter starting with '!' excludes the cases it matches; the others select.
+              const auto matches = [&](const std::string &f) { return name.find(f) != std::string::npos; };
+              bool selected = true, anySelector = false, excluded = false;
+              for (const std::string &f : filters) {
+                if (f[0] == '!') {
+                  excluded |= matches(f.substr(1));
+                } else {
+                  anySelector = true;
+                  selected = false;
+                }
+              }
+              for (const std::string &f : filters)
+                if (f[0] != '!' && matches(f)) selected = true;
+              if ((selected || !anySelector) && !excluded) cases.push_back(c);
             }
       if (cases.size() > maxCases) cases.resize(maxCases);
       // The largest programs, the full head's fp16 constants, last: the resource guard skips them first.
