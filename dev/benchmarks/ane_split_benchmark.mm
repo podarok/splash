@@ -553,16 +553,21 @@ struct GpuLayer final {
   // wait() on the ticket.
   metal::CommandTicket submit(uint32_t denseRows, uint32_t moeRows) {
     metal::CommandGraph graph;
-    if (denseRows)
+    addDense(graph, denseRows);
+    addMoe(graph, moeRows);
+    return backend.submitCommandAsync(graph.dispatches());
+  }
+  void addDense(metal::CommandGraph &graph, uint32_t rows) {
+    if (rows)
       ops::Gemma4Ffn::addDense(graph, linear, dense(),
                                {.input = input, .gate = gate, .up = gateUp ? metal::MetalBuffer{} : up,
                                 .intermediate = intermediate, .output = output, .scratch = scratch},
-                               denseRows);
-    if (moeRows) {
-      MoeRun &run = moeRun(moeRows);
-      test::addMoeStep(graph, run.buffers, moe, run.plan);
-    }
-    return backend.submitCommandAsync(graph.dispatches());
+                               rows);
+  }
+  void addMoe(metal::CommandGraph &graph, uint32_t rows) {
+    if (!rows) return;
+    MoeRun &run = moeRun(rows);
+    test::addMoeStep(graph, run.buffers, moe, run.plan);
   }
 
   // Whether the MoE block's output rows are finite (its control: Splash's tests check its values).
@@ -623,11 +628,15 @@ int main(int argc, char **argv) {
       for (std::string item; std::getline(list, item, '+');) aloneRows.push_back(uint32_t(std::stoul(item)));
     }
     const bool rounds = std::string(argv[3]) == "rounds", recheck = std::string(argv[3]) == "recheck",
-               prefillSplit = std::string(argv[3]) == "prefill";
+               prefillSplit = std::string(argv[3]) == "prefill", pipe = std::string(argv[3]) == "pipe";
+    // resident<N>: N programs of the first candidate compiled and kept loaded (PF-R4 / S4).
+    const uint32_t residentCount = std::string(argv[3]).rfind("resident", 0) == 0
+                                       ? uint32_t(std::stoul(std::string(argv[3]).substr(8)))
+                                       : 0;
     // chain<N>: the alone phase also times N calls chained by the shared event (no split).
     const uint32_t chainDepth =
         std::string(argv[3]).rfind("chain", 0) == 0 ? uint32_t(std::stoul(std::string(argv[3]).substr(5))) : 0;
-    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !prefillSplit && !chainDepth;
+    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !prefillSplit && !pipe && !residentCount && !chainDepth;
     std::vector<Mode> aloneModes;
     for (const std::string &name : split(argv[2])) {
       const auto mode = modeNamed(name);
@@ -970,6 +979,273 @@ int main(int argc, char **argv) {
           for (auto &[a, program] : programs)
             if (program) purge(*program->program);
           std::this_thread::sleep_for(std::chrono::seconds(3)); // the live engine's GPU between cells
+        }
+        candidates.clear();
+      }
+      if (residentCount) {
+        // resident<N>, PF-R4 / S4: per alone-mode, N programs of the first candidate at the first alone-row count
+        // compiled and kept loaded (a surf- mode: one program, its weights N sets of surfaces bound to it), each
+        // logged with its compile time, the data volume's free space (the service keeps each compilation there),
+        // wired memory, this process's footprint, aned's resident size, free memory and swap; it stops at the
+        // guard's floors. Then one pass through all N (single calls in turn, the median of 5 passes), and the
+        // memory once every program is purged.
+        const std::string name = candidates.at(0);
+        const uint32_t rows = aloneRows.at(0);
+        for (const Mode &mode : aloneModes) {
+          const bool shared = mode.kind == Mode::Surf;
+          const std::string base = "phase=resident candidate=" + name + " mode=" + mode.name() + " rows=" +
+                                   std::to_string(rows) + " programs_wanted=" + std::to_string(residentCount) +
+                                   " shared_program=" + (shared ? "1" : "0");
+          const double diskBefore = diskFreeGib(), wiredBefore = wiredMib();
+          emit("event=resident_start " + tag + " " + base + " " + resources() + " " + memoryFields());
+          std::vector<Layer> layers;
+          layers.reserve(residentCount);
+          std::vector<std::optional<Ready>> programs;
+          std::vector<std::unique_ptr<Runner>> runners;
+          bool stopped = false;
+          double compileTotal = 0;
+          for (uint32_t i = 0; i < residentCount; ++i) {
+            if (!resourcesOk()) {
+              emit("event=guard " + tag + " " + base + " loaded=" + std::to_string(i) + " " + resources() + " " +
+                   kResourceFloors + " verdict=stopped_at_guard");
+              stopped = true;
+              break;
+            }
+            const std::string head = base + " index=" + std::to_string(i);
+            // A shared program's layers keep its function's name; each other program its own.
+            layers.push_back(build(backend, candidate(name, 1.0), mode, rows, 0x5eed9000ull + i,
+                                   "resident_" + ident(name) + "_" + ident(mode.name()) + "_r" + std::to_string(rows) +
+                                       (shared ? std::string() : "_i" + std::to_string(i)) + "_rev" +
+                                       std::to_string(kSplitToolRev)));
+            const auto start = AwakeClock::now();
+            if (!shared || i == 0) {
+              programs.push_back(prepare(backend, layers.back(), tag, head, invalid));
+              if (!programs.back()) break;
+              compileTotal += programs.back()->compileMs;
+            } else {
+              ane::Program &program = *programs[0]->program;
+              const uint32_t procedure = program.procedure(layers.back().function);
+              std::vector<ane::Surface> inputs;
+              for (const std::string &input : program.inputs(procedure)) {
+                if (input == "x") {
+                  inputs.push_back(layers.back().input);
+                  continue;
+                }
+                const auto mat = std::ranges::find(layers.back().matrices, input, &Matrix::name);
+                inputs.push_back(*mat->weights);
+              }
+              runners.push_back(
+                  std::make_unique<Runner>(backend, program, program.bind(procedure, inputs, layers.back().output)));
+            }
+            emit("event=resident_loaded " + tag + " " + head + " load_ms=" + fmt(millisecondsSince(start), 0) +
+                 " disk_used_gib=" + fmt(diskBefore - diskFreeGib(), 3) + " wired_delta_mib=" +
+                 fmt(wiredMib() - wiredBefore, 0) + " " + resources() + " " + memoryFields());
+          }
+          std::vector<Runner *> all;
+          for (auto &p : programs)
+            if (p) all.push_back(p->runner.get());
+          for (auto &r : runners) all.push_back(r.get());
+          if (!all.empty()) {
+            std::vector<double> passes;
+            for (uint32_t pass = 0; pass < 6; ++pass) {
+              const auto start = AwakeClock::now();
+              for (Runner *r : all) r->run(1);
+              if (pass) passes.push_back(millisecondsSince(start)); // the first pass wakes them
+            }
+            const Stats s = stats(passes);
+            emit("event=resident_summary " + tag + " " + base + " loaded=" + std::to_string(all.size()) +
+                 " compile_total_ms=" + fmt(compileTotal, 0) + " disk_used_gib=" + fmt(diskBefore - diskFreeGib(), 3) +
+                 " wired_delta_mib=" + fmt(wiredMib() - wiredBefore, 0) + " " + statFields("pass", s) +
+                 " per_program_ms=" + fmt(s.median / double(all.size()), 4) + " " + resources() + " " +
+                 memoryFields() + " verdict=" + (stopped ? "stopped_at_guard" : "ok"));
+          }
+          runners.clear();
+          for (auto &p : programs)
+            if (p) purge(*p->program);
+          programs.clear();
+          emit("event=resident_purged " + tag + " " + base + " disk_used_gib=" + fmt(diskBefore - diskFreeGib(), 3) +
+               " wired_delta_mib=" + fmt(wiredMib() - wiredBefore, 0) + " " + resources() + " " + memoryFields());
+          if (stopped) break;
+        }
+        candidates.clear();
+      }
+      if (pipe) {
+        // Cells "layer:rows:layers" (the filter argument), PF-R2 / S2: a synthetic prefill chunk of `layers` layers
+        // in one GPU command, each layer a mixer (stand-in: the GPU's dense FFN kernels over the same rows, compute
+        // like attention's), the dense FFN and the MoE experts (GpuLayer). Arms:
+        //   gpu_only        the GPU runs all three
+        //   gpu_parts       the GPU runs the mixer and the experts, no dense FFN (the floor)
+        //   ane_chain       the ANE's dense FFN alone, `layers` evaluations chained
+        //   handoff_serial  per layer: mixer, signal, the ANE's dense FFN, the GPU waits, experts (no overlap): the
+        //                   hand-off's cost is its wall less gpu_parts' and ane_chain's
+        //   overlap_layer   per layer: mixer, signal, the experts beside the ANE's dense FFN; the next mixer waits
+        //   pipelined2      the rows' halves A and B (an event each): the ANE runs one half's dense FFN while the
+        //                   GPU runs the other's mixer and experts (AneFfn's two steps)
+        // kPrefillRounds interleaved rounds, each opened by an A/A pair of gpu_only; each window at least 3 steps,
+        // until 0.45 s; 3 s between rounds for the live engine.
+        constexpr uint32_t kPrefillRounds = 5;
+        uint32_t maxRows = 0;
+        for (const std::string &cell : filters)
+          maxRows = std::max(maxRows, uint32_t(std::stoul(cell.substr(cell.find(':') + 1))));
+        if (maxRows > SPLASH_PREFILL_TOKEN_BUDGET) throw std::invalid_argument("rows past the prefill token budget");
+        GpuLayer gpuLayer(backend, maxRows);
+        const metal::SharedEvent eventA = backend.newSharedEvent(), eventB = backend.newSharedEvent();
+        uint64_t valueA = 0, valueB = 0;
+        for (const std::string &cell : filters) {
+          const auto first = cell.find(':'), second = cell.find(':', first + 1);
+          if (cell.substr(0, first) != "layer" || second == std::string::npos)
+            throw std::invalid_argument("pipe cells are layer:rows:layers");
+          const uint32_t rows = uint32_t(std::stoul(cell.substr(first + 1, second - first - 1))),
+                         depth = uint32_t(std::stoul(cell.substr(second + 1))), half = rows / 2;
+          if (depth > 60 || half % 16) throw std::invalid_argument("pipe: at most 60 layers, rows a multiple of 32");
+          const std::string base = "phase=pipe mode=" + aloneModes[0].name() + " rows=" + std::to_string(rows) +
+                                   " layers=" + std::to_string(depth) + " gpu_dense=" + gpuLayer.denseFormats +
+                                   " gpu_experts_top=" + std::to_string(gpuLayer.shape.expertsPerToken) +
+                                   " mixer=gpu_dense_ffn_stand_in";
+          guard(base);
+          std::vector<Layer> layers;
+          layers.reserve(3);
+          std::vector<std::optional<Ready>> programs; // the whole rows, half A, half B
+          for (const uint32_t a : {rows, half, half}) {
+            const std::string head = base + " ane_rows=" + std::to_string(a);
+            guard(head);
+            emit("event=progress " + tag + " " + head + " step=" + std::to_string(++step) + " " + resources());
+            layers.push_back(build(backend, candidate("ffn", 1.0), aloneModes[0], a, 0x5eed8000ull + step,
+                                   "pipe_ffn_" + ident(aloneModes[0].name()) + "_r" + std::to_string(a) + "_p" +
+                                       std::to_string(programs.size()) + "_rev" + std::to_string(kSplitToolRev)));
+            programs.push_back(prepare(backend, layers.back(), tag, head, invalid));
+          }
+          if (!programs[0] || !programs[1] || !programs[2]) {
+            emit("event=pipe_summary " + tag + " " + base + " verdict=INVALID(prepare)");
+            for (auto &p : programs)
+              if (p) purge(*p->program);
+            continue;
+          }
+          const std::vector<std::string> arms{"gpu_only",      "gpu_parts",     "ane_chain",
+                                              "handoff_serial", "overlap_layer", "pipelined2"};
+          // One step of an arm: its ANE jobs queued, then its command; the wall until both have finished.
+          const auto once = [&](const std::string &arm) {
+            const auto start = AwakeClock::now();
+            if (arm == "ane_chain") {
+              programs[0]->runner->run(depth);
+              return millisecondsSince(start);
+            }
+            struct Reports final {
+              std::mutex mutex;
+              std::condition_variable changed;
+              uint32_t done = 0;
+              bool failed = false;
+            };
+            auto reports = std::make_shared<Reports>();
+            const auto report = [reports](bool ok) {
+              std::lock_guard lock(reports->mutex);
+              ++reports->done;
+              reports->failed |= !ok;
+              reports->changed.notify_all();
+            };
+            uint32_t jobs = 0;
+            metal::CommandGraph graph;
+            std::vector<metal::EventStep> events;
+            const auto mark = [&](const metal::SharedEvent &event, uint64_t value, metal::EventStep::Kind kind) {
+              events.push_back({.before = graph.dispatches().size(), .event = event, .value = value, .kind = kind});
+            };
+            using K = metal::EventStep::Kind;
+            for (uint32_t l = 0; l < depth; ++l) {
+              if (arm == "gpu_only" || arm == "gpu_parts") {
+                gpuLayer.addDense(graph, rows); // the mixer
+                if (arm == "gpu_only") gpuLayer.addDense(graph, rows);
+                gpuLayer.addMoe(graph, rows);
+              } else if (arm == "handoff_serial" || arm == "overlap_layer") {
+                const bool overlap = arm == "overlap_layer";
+                if (overlap && l) mark(eventA, valueA, K::Wait); // the previous layer's dense FFN
+                gpuLayer.addDense(graph, rows);                    // the mixer
+                const uint64_t ready = ++valueA, done = ++valueA;
+                mark(eventA, ready, K::Signal);
+                programs[0]->runner->enqueue(eventA, ready, done, report), ++jobs;
+                if (!overlap) mark(eventA, done, K::Wait);
+                gpuLayer.addMoe(graph, rows);
+              } else { // pipelined2
+                for (const bool second : {false, true}) {
+                  const metal::SharedEvent &event = second ? eventB : eventA;
+                  uint64_t &value = second ? valueB : valueA;
+                  if (l) mark(event, value, K::Wait); // this half's previous dense FFN
+                  gpuLayer.addDense(graph, half);     // the mixer
+                  const uint64_t ready = ++value, done = ++value;
+                  mark(event, ready, K::Signal);
+                  programs[second ? 2 : 1]->runner->enqueue(event, ready, done, report), ++jobs;
+                  gpuLayer.addMoe(graph, half);
+                }
+              }
+            }
+            if (arm == "overlap_layer") mark(eventA, valueA, K::Wait);
+            if (arm == "pipelined2") mark(eventA, valueA, K::Wait), mark(eventB, valueB, K::Wait);
+            metal::CommandTicket ticket =
+                backend.submitCommandAsync(metal::Command{.dispatches = graph.dispatches(), .events = events});
+            {
+              std::unique_lock lock(reports->mutex);
+              if (!reports->changed.wait_for(lock, std::chrono::seconds(20), [&] { return reports->done == jobs; })) {
+                eventA.signal(valueA), eventB.signal(valueB); // release the command's waits
+                lock.unlock();
+                static_cast<void>(ticket.wait());
+                throw std::runtime_error("pipe: ANE jobs did not report within 20 s");
+              }
+              if (reports->failed) {
+                eventA.signal(valueA), eventB.signal(valueB);
+                lock.unlock();
+                static_cast<void>(ticket.wait());
+                throw std::runtime_error("pipe: an ANE job failed");
+              }
+            }
+            static_cast<void>(ticket.wait());
+            return millisecondsSince(start);
+          };
+          const auto stepWindow = [&](const std::string &arm) {
+            once(arm); // warm-up
+            std::vector<double> walls;
+            const auto start = AwakeClock::now();
+            while (walls.size() < 3 || (walls.size() < evaluations && millisecondsSince(start) < 450))
+              walls.push_back(once(arm));
+            return stats(walls);
+          };
+          const size_t m = arms.size();
+          std::vector<std::vector<double>> medians(m), ratios(m);
+          double aaMax = 0;
+          for (uint32_t r = 0; r < kPrefillRounds; ++r) {
+            const Stats a1 = stepWindow(arms[0]), a2 = stepWindow(arms[0]);
+            const double aa = std::fabs(a1.median - a2.median) / ((a1.median + a2.median) / 2);
+            aaMax = std::max(aaMax, aa);
+            emit("event=pipe_aa " + tag + " " + base + " round=" + std::to_string(r + 1) + " " +
+                 statFields("a1", a1) + " " + statFields("a2", a2) + " aa_spread=" + fmt(aa, 4) + " verdict=ok");
+            std::vector<size_t> order(m);
+            std::iota(order.begin(), order.end(), size_t{0});
+            if (r % 2) std::reverse(order.begin(), order.end());
+            std::vector<double> got(m, 0);
+            for (const size_t i : order) {
+              const Stats s = stepWindow(arms[i]);
+              got[i] = s.median;
+              emit("event=pipe_window " + tag + " " + base + " round=" + std::to_string(r + 1) + " arm=" + arms[i] +
+                   " " + statFields("wall", s) + " verdict=ok");
+            }
+            for (size_t i = 0; i < m; ++i) medians[i].push_back(got[i]), ratios[i].push_back(got[i] / got[0]);
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+          }
+          std::vector<double> medianOf(m);
+          for (size_t i = 0; i < m; ++i) {
+            const Stats per = stats(medians[i]), ratio = stats(ratios[i]);
+            medianOf[i] = per.median;
+            const std::string result = i == 0                                      ? "reference"
+                                       : ratio.max < 1.0 && 1.0 - ratio.max > aaMax   ? "gain"
+                                       : ratio.min > 1.0 && ratio.min - 1.0 > aaMax ? "slower"
+                                                                                    : "within_noise";
+            emit("event=pipe_summary " + tag + " " + base + " arm=" + arms[i] + " rounds=" +
+                 std::to_string(kPrefillRounds) + " " + statFields("wall_round_median", per) + " per_layer_ms=" +
+                 fmt(per.median / depth, 4) + " " + statFields("ratio_to_gpu_only", ratio) + " aa_spread_max=" +
+                 fmt(aaMax, 4) + " result=" + result + " verdict=ok");
+          }
+          // handoff_serial less gpu_parts and ane_chain, per layer: one hand-off's round trip.
+          emit("event=handoff_cost " + tag + " " + base + " handoff_ms_per_layer=" +
+               fmt((medianOf[3] - medianOf[1] - medianOf[2]) / depth, 4) + " verdict=ok");
+          for (auto &p : programs) purge(*p->program);
         }
         candidates.clear();
       }

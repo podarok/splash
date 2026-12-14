@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -104,6 +105,40 @@ inline double swapFreeGib() {
 inline std::string resources() {
   return "disk_free_gib=" + fmt(diskFreeGib(), 2) + " memory_free_pct=" + fmt(memoryFreePercent(), 0) +
          " swap_free_gib=" + fmt(swapFreeGib(), 2) + " engine_kv_cache_gib=" + fmt(engineCacheGib(), 2);
+}
+// Wired memory system-wide (the ANE service's buffers among it), this process's footprint, and the resident size
+// of the processes named `name` (aned, ANECompilerService), in MiB.
+inline double wiredMib() {
+  vm_statistics64_data_t stats{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count) !=
+      KERN_SUCCESS)
+    return -1;
+  return double(stats.wire_count) * double(vm_page_size) / double(1 << 20);
+}
+inline double footprintMib() {
+  task_vm_info_data_t info{};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
+    return -1;
+  return double(info.phys_footprint) / double(1 << 20);
+}
+inline double processRssMib(const std::string &name) {
+  FILE *pipe = popen("/bin/ps -Ac -o rss=,comm=", "r");
+  if (!pipe) return -1;
+  double kib = 0;
+  char buffer[512];
+  while (std::fgets(buffer, sizeof buffer, pipe)) {
+    char comm[400] = {};
+    double rss = 0;
+    if (std::sscanf(buffer, "%lf %399s", &rss, comm) == 2 && name == comm) kib += rss;
+  }
+  pclose(pipe);
+  return kib / 1024.0;
+}
+inline std::string memoryFields() {
+  return "wired_mib=" + fmt(wiredMib(), 0) + " footprint_mib=" + fmt(footprintMib(), 0) + " aned_rss_mib=" +
+         fmt(processRssMib("aned"), 0) + " compiler_rss_mib=" + fmt(processRssMib("ANECompilerService"), 0);
 }
 constexpr const char *kResourceFloors = "min_disk_free_gib=12 min_memory_free_pct=12 min_swap_free_gib=0.3";
 inline bool resourcesOk() { return diskFreeGib() >= 12.0 && memoryFreePercent() >= 12.0 && swapFreeGib() >= 0.3; }
@@ -575,6 +610,11 @@ public:
       throw std::runtime_error("ANE evaluation reported nothing within 20 s");
     if (report->failed) throw std::runtime_error("ANE evaluation failed");
     return millisecondsSince(start);
+  }
+
+  // One evaluation that starts once `event` reaches `wait` and raises it to `signal` (a GPU command's hand-off).
+  void enqueue(const metal::SharedEvent &event, uint64_t wait, uint64_t signal, std::function<void(bool)> report) {
+    program_.enqueue(binding_, event, wait, signal, std::move(report));
   }
 
 private:
