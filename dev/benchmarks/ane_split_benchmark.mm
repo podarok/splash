@@ -789,7 +789,8 @@ int main(int argc, char **argv) {
             for (uint32_t i = 0; i < 3; ++i) once();
             std::vector<double> walls;
             const auto start = AwakeClock::now();
-            while (walls.size() < evaluations && (walls.size() < 10 || millisecondsSince(start) < 4000))
+            // At most 0.45 s a window past its first 10 steps, so a round's GPU load stays a few seconds.
+            while (walls.size() < evaluations && (walls.size() < 10 || millisecondsSince(start) < 450))
               walls.push_back(once());
             return stats(walls);
           };
@@ -820,6 +821,7 @@ int main(int argc, char **argv) {
             gpuMedians.push_back(gpuAlone);
             for (size_t i = 0; i < m; ++i)
               if (got[i] > 0) medians[i].push_back(got[i]), ratios[i].push_back(got[i] / gpuAlone);
+            std::this_thread::sleep_for(std::chrono::seconds(3)); // the live engine's GPU between rounds
           }
           const Stats gpuStats = stats(gpuMedians);
           for (size_t i = 0; i < m; ++i) {
