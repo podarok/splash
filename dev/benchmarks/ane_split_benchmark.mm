@@ -745,7 +745,7 @@ int main(int argc, char **argv) {
       for (const Mode &mode : aloneModes) modeList += (modeList.empty() ? "" : ",") + mode.name();
       emit("event=start " + tag + " candidates=" + std::to_string(candidates.size()) + " alone_modes=" + modeList +
            " split_mode=" + splitMode->name() + " evaluations=" + std::to_string(evaluations) +
-           " gpu_part=stream_kernel_4.5bit_bytes gpu_shared_with_live_engine=1 " + resources());
+           " gpu_part=stream_kernel_4.5bit_bytes gpu_shared_with_live_engine=1 queues=" + GpuLayer::env("SPLIT_QUEUES", "running") + " " + resources());
       uint32_t invalid = 0, step = 0;
       // Before each program: every earlier one is purged, so stopping here leaves nothing behind.
       const auto guard = [&](const std::string &next) {
