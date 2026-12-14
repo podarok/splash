@@ -8,6 +8,8 @@
 //   attn-full  q 2816->8192, k and v 2816->1024, o 8192->2816; out o, k, v
 //   experts-N  N experts of gate/up 2816->704 and down 704->2816, their outputs summed (N = 1, 4, 8, 16)
 //   head-keep, head-full  181,557 or 262,144 rows over 2816, in chunks of at most 16,384
+//   expert-part-W  one expert's part: gate/up 2816->W, down W->2816 (W = 704, 352, 176, 88); only when a filter
+//                  names it (the alone phase's step is one unchained call: the per-call cost)
 // Alone: every alone-mode at rows 1, 4, 16 and 512, the median of `evaluations` (60) after 10 warm-up, min and max.
 // Split, at rows 1, 4 and 16 in the split-mode: the GPU's part is the stream kernel of AneBench.hpp reading the
 // GPU's share of the candidate's weights as MLX 4-bit bytes (4.5 bits a weight), the ANE's part the candidate with
@@ -21,7 +23,7 @@
 
 namespace {
 
-constexpr uint32_t kSplitToolRev = 2;
+constexpr uint32_t kSplitToolRev = 3;
 constexpr uint32_t kHidden = 2816;
 constexpr double kGpuBytesPerWeight = 4.5 / 8.0;
 constexpr uint32_t kAloneRows[] = {1, 4, 16, 512}, kSplitRows[] = {1, 4, 16};
@@ -73,6 +75,10 @@ Spec candidate(const std::string &name, double fraction) {
     project("v", "wv", kv, kHidden, "x");
     project("o", "wo", kHidden, q, "q");
     s.outputs = {"o", "k", "v"};
+  } else if (name.rfind("expert-part-", 0) == 0) {
+    // One expert's part: gate/up 2816->inter, down inter->2816, the given intermediate width exactly (P54).
+    ffn("p", uint32_t(std::max(1.0, std::stoul(name.substr(12)) * fraction)));
+    s.outputs = {"pd"};
   } else if (name.rfind("experts-", 0) == 0) {
     const uint32_t count = uint32_t(std::stoul(name.substr(8))), inter = r64(704 * fraction);
     std::string sum;
@@ -398,8 +404,11 @@ int main(int argc, char **argv) {
       GpuStream gpu;
       std::vector<std::string> candidates;
       for (const char *name : {"ffn", "attn-swa", "attn-full", "experts-1", "experts-4", "experts-8", "experts-16",
-                               "head-keep", "head-full"})
-        if (filters.empty() || std::ranges::any_of(filters, [&](const std::string &f) {
+                               "head-keep", "head-full", "expert-part-704", "expert-part-352", "expert-part-176",
+                               "expert-part-88"})
+        // The expert parts run only when a filter names them.
+        if ((filters.empty() && std::string(name).rfind("expert-part-", 0) != 0) ||
+            std::ranges::any_of(filters, [&](const std::string &f) {
               return std::string(name).find(f) != std::string::npos;
             }))
           candidates.push_back(name);
