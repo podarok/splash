@@ -369,11 +369,47 @@ struct Matrix final {
   }
 };
 
+// Real weights (P56): a matrix named here takes these n x k values instead of random ones (const-fp16 and
+// const-int8 modes, row-scaled int8 from each row's largest magnitude).
+inline std::map<std::string, std::vector<float>> realWeightValues;
+
 inline Matrix makeMatrix(metal::MetalBackend &backend, std::string name, uint32_t n, uint32_t k, const Mode &mode,
                          uint64_t &seed,
                   Blob &blob) {
   Matrix m;
   m.name = std::move(name), m.n = n, m.k = k;
+  if (const auto real = realWeightValues.find(m.name); real != realWeightValues.end()) {
+    const std::vector<float> &values = real->second;
+    if (values.size() != uint64_t{n} * k) throw std::invalid_argument("real weights of another shape: " + m.name);
+    const std::string shape = dims(n, k), w = m.name + "_w";
+    m.dense.resize(values.size());
+    if (mode.kind == Mode::ConstFp16) {
+      for (uint64_t i = 0; i < values.size(); ++i) m.dense[i] = _Float16(values[i]);
+      m.definition.push_back(blobConst("fp16", shape, w, blob.add(m.dense)));
+      m.bytes = 2 * values.size();
+      return m;
+    }
+    if (mode.kind != Mode::ConstInt8) throw std::invalid_argument("real weights take const-fp16 or const-int8");
+    std::vector<_Float16> halves(n);
+    std::vector<int8_t> codes(values.size());
+    for (uint32_t row = 0; row < n; ++row) {
+      float peak = 0;
+      for (uint32_t column = 0; column < k; ++column) peak = std::max(peak, std::fabs(values[uint64_t{row} * k + column]));
+      halves[row] = _Float16(std::max(peak, 1e-8f) * 128.0f / 127.0f);
+      const float step = float(halves[row]) / 128.0f;
+      for (uint32_t column = 0; column < k; ++column) {
+        const uint64_t i = uint64_t{row} * k + column;
+        codes[i] = int8_t(std::clamp(int(std::lround(values[i] / step)), -127, 127));
+        m.dense[i] = _Float16(float(codes[i]) * step);
+      }
+    }
+    m.definition.push_back(blobConst("int8", shape, w + "q", blob.add(codes.data(), codes.size(), kInt8)));
+    m.definition.push_back(f16t(n, k) + " " + w + " = dequantize(input = " + w + "q, scale = " + fp16(1.0 / 128.0) +
+                           ")");
+    m.definition.push_back(blobConst("fp16", dims(n, 1), m.name + "_s", blob.add(halves)));
+    m.bytes = values.size() + 2ull * n;
+    return m;
+  }
   const float base = 1.7f / std::sqrt(float(k));
   const uint64_t count = uint64_t{n} * k;
   const std::string shape = dims(n, k), w = m.name + "_w";

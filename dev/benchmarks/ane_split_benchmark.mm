@@ -40,6 +40,7 @@
 #include "../tests/engine/MoeStep.hpp"
 #include "metal/CommandGraph.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/Gemma4Ffn.hpp"
 #include "ops/Linear.hpp"
@@ -50,7 +51,7 @@
 
 namespace {
 
-constexpr uint32_t kSplitToolRev = 5;
+constexpr uint32_t kSplitToolRev = 6;
 constexpr uint32_t kHidden = 2816;
 constexpr double kGpuBytesPerWeight = 4.5 / 8.0;
 constexpr uint32_t kAloneRows[] = {1, 4, 16, 512}, kSplitRows[] = {1, 4, 16};
@@ -454,21 +455,35 @@ struct GpuLayer final {
     return value && *value ? value : fallback;
   }
 
-  GpuLayer(metal::MetalBackend &b, uint32_t maxRows)
+  // Real weights (P56 RW4): a layer's gate, up and down in their formats, as native rows (mlxNative); no MoE block.
+  struct RealDense final {
+    std::array<gguf_reference::Fmt, 3> formats;
+    std::array<std::vector<uint8_t>, 3> natives;
+    std::string label; // "<gate>|<up>,<down>"
+  };
+
+  GpuLayer(metal::MetalBackend &b, uint32_t maxRows, const RealDense *real = nullptr)
       : backend(b), linear(b.capabilities(), ops::Int8Activations::On, ops::StepKind::Prefill),
         plans(b.capabilities(), ops::Int8Activations::On), denseFormats(env("SPLIT_GPU_DENSE", "af8g64,af8g64")) {
     std::mt19937 rng(11);
     const auto comma = denseFormats.find(',');
-    const gguf_reference::Fmt gateUpFormat = gguf_reference::fmtNamed(denseFormats.substr(0, comma)),
-                              downFormat = gguf_reference::fmtNamed(denseFormats.substr(comma + 1));
+    gguf_reference::Fmt gateUpFormat = gguf_reference::fmtNamed(denseFormats.substr(0, comma)),
+                        downFormat = gguf_reference::fmtNamed(denseFormats.substr(comma + 1));
     if (comma == std::string::npos || gateUpFormat == gguf_reference::FMT_COUNT ||
         downFormat == gguf_reference::FMT_COUNT)
       throw std::invalid_argument("SPLIT_GPU_DENSE takes <gate/up format>,<down format>");
-    for (const auto &[n, k, f] : {std::tuple{kFfn, kHidden, gateUpFormat}, {kFfn, kHidden, gateUpFormat},
-                                  {kHidden, kFfn, downFormat}}) {
+    if (real) {
+      gateUpFormat = real->formats[0], downFormat = real->formats[2];
+      denseFormats = real->label;
+    }
+    uint32_t which = 0;
+    for (const auto &[n, k, f0] : {std::tuple{kFfn, kHidden, gateUpFormat}, {kFfn, kHidden, gateUpFormat},
+                                   {kHidden, kFfn, downFormat}}) {
+      const gguf_reference::Fmt f = real ? real->formats[which] : f0;
       values.emplace_back();
-      const gguf_reference::Packed p =
-          gguf_reference::repack(f, gguf_reference::makeNative(f, n, k, rng), n, k, &values.back());
+      const gguf_reference::Packed p = gguf_reference::repack(
+          f, real ? real->natives[which] : gguf_reference::makeNative(f, n, k, rng), n, k, &values.back());
+      ++which;
       ops::BlockWeights weights;
       weights.segments.push_back(moe_fixture::planeSegment(backend, f, p, n, k));
       projections.emplace_back(n, k, std::move(weights));
@@ -490,6 +505,7 @@ struct GpuLayer final {
     auto *x = static_cast<__bf16 *>(input.contents());
     for (uint64_t i = 0; i < uint64_t{maxRows} * kHidden; ++i) x[i] = __bf16(unit(rng));
 
+    if (real) return; // the dense FFN alone
     shape = {kHidden, kExperts, uint32_t(std::stoul(env("SPLIT_GPU_TOPK", "8"))), kExpert};
     shape.sharedSlices = 0; // Gemma 4's routing (kCompiledMoeRoutings): no shared expert, GELU-tanh experts
     shape.sharedGate = false;
@@ -658,7 +674,8 @@ int main(int argc, char **argv) {
       for (std::string item; std::getline(list, item, '+');) aloneRows.push_back(uint32_t(std::stoul(item)));
     }
     const bool rounds = std::string(argv[3]) == "rounds", recheck = std::string(argv[3]) == "recheck",
-               prefillSplit = std::string(argv[3]) == "prefill", pipe = std::string(argv[3]) == "pipe";
+               prefillSplit = std::string(argv[3]) == "prefill", pipe = std::string(argv[3]) == "pipe",
+               realFfn = std::string(argv[3]) == "realffn";
     // resident<N>: N programs of the first candidate compiled and kept loaded (PF-R4 / S4).
     const uint32_t residentCount = std::string(argv[3]).rfind("resident", 0) == 0
                                        ? uint32_t(std::stoul(std::string(argv[3]).substr(8)))
@@ -666,7 +683,7 @@ int main(int argc, char **argv) {
     // chain<N>: the alone phase also times N calls chained by the shared event (no split).
     const uint32_t chainDepth =
         std::string(argv[3]).rfind("chain", 0) == 0 ? uint32_t(std::stoul(std::string(argv[3]).substr(5))) : 0;
-    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !prefillSplit && !pipe && !residentCount && !chainDepth;
+    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !prefillSplit && !pipe && !realFfn && !residentCount && !chainDepth;
     std::vector<Mode> aloneModes;
     for (const std::string &name : split(argv[2])) {
       const auto mode = modeNamed(name);
@@ -1310,6 +1327,187 @@ int main(int argc, char **argv) {
                  " verdict=ok");
           for (auto &p : programs) purge(*p->program);
         }
+        candidates.clear();
+      }
+      if (realFfn) {
+        // P56 RW4 (level 1, owner 2026-12-14: read-only weight files, no engine, no inference): the live checkpoint's
+        // dense FFN layer by layer (filters: layers "0-29" or "5"), read from its safetensors (SPLIT_REAL_TARGET).
+        // Each projection's MLX affine codes go to Splash's GPU kernels as the engine stages them (mlxNative) and,
+        // dequantized, to the ANE as fp16 or row-scaled int8 constants of the same values. Inputs: N(0, 1) times the
+        // layer's pre-FFN norm multipliers (real activations are level 2), bf16 values that fp16 holds exactly, the
+        // same rows for both. Per layer, mode and rows: the GPU's control (vs CPU fp32), the ANE's (prepare's, vs CPU
+        // fp32) and the ANE against the GPU on every row; then SPLIT_REAL_ROUNDS rounds (1), each an A/A pair of the
+        // ANE's FFN on random weights, then ane_real and gpu_real windows (the ANE's wall, the GPU's gpuSeconds).
+        const std::filesystem::path dir = GpuLayer::env(
+            "SPLIT_REAL_TARGET", "/var/www/splash-gemma4-next7-snap/install/models/.resolved/"
+                                 "eddc38e398f4dea052361b45ef54c024cce043bc1cd97b3a8b6cf3cbc131e857/target");
+        const uint32_t realRounds = uint32_t(std::stoul(GpuLayer::env("SPLIT_REAL_ROUNDS", "1")));
+        model::SafetensorsCheckpoint checkpoint(dir);
+        const auto bytesOf = [&](const std::string &name) {
+          const model::SourceTensor &t = checkpoint.require(name);
+          std::vector<uint8_t> bytes(t.bytes);
+          t.read(0, bytes);
+          return bytes;
+        };
+        std::vector<uint32_t> layerList;
+        for (const std::string &f : filters) {
+          const auto dash = f.find('-');
+          const uint32_t first = uint32_t(std::stoul(f.substr(0, dash))),
+                         last = dash == std::string::npos ? first : uint32_t(std::stoul(f.substr(dash + 1)));
+          for (uint32_t l = first; l <= last; ++l) layerList.push_back(l);
+        }
+        const uint32_t maxRows = *std::ranges::max_element(aloneRows);
+        // The ANE's FFN on random weights per mode and rows: the speed reference.
+        std::map<std::string, std::pair<Layer, std::optional<Ready>>> randomArms;
+        for (const Mode &mode : aloneModes)
+          for (const uint32_t rows : aloneRows) {
+            const std::string key = mode.name() + ":" + std::to_string(rows),
+                              head = "phase=realffn arm=ane_random mode=" + mode.name() + " rows=" + std::to_string(rows);
+            guard(head);
+            auto &[layer, ready] = randomArms[key];
+            layer = build(backend, candidate("ffn", 1.0), mode, rows, 0x5eed9000ull + rows,
+                          "rw4_random_" + ident(mode.name()) + "_r" + std::to_string(rows) + "_rev" +
+                              std::to_string(kSplitToolRev));
+            ready = prepare(backend, layer, tag, head, invalid);
+          }
+        for (const uint32_t l : layerList) {
+          const std::string prefix = "language_model.model.layers." + std::to_string(l) + ".";
+          const std::string base = "phase=realffn layer=" + std::to_string(l);
+          guard(base);
+          const auto readStart = AwakeClock::now();
+          GpuLayer::RealDense real;
+          const std::array<std::tuple<const char *, uint32_t, uint32_t>, 3> projections{
+              {{"gate", GpuLayer::kFfn, kHidden}, {"up", GpuLayer::kFfn, kHidden}, {"down", kHidden, GpuLayer::kFfn}}};
+          uint64_t fileBytes = 0;
+          for (size_t i = 0; i < 3; ++i) {
+            const auto &[proj, n, k] = projections[i];
+            const std::string p = prefix + "mlp." + proj + "_proj.";
+            const std::vector<uint8_t> w = bytesOf(p + "weight"), s = bytesOf(p + "scales"), z = bytesOf(p + "biases");
+            fileBytes += w.size() + s.size() + z.size();
+            const uint32_t bits = uint32_t(w.size() * 8 / (uint64_t{n} * k));
+            const std::string format = "af" + std::to_string(bits) + "g64";
+            real.formats[i] = gguf_reference::fmtNamed(format);
+            if (real.formats[i] == gguf_reference::FMT_COUNT || s.size() != uint64_t{n} * (k / 64) * 2)
+              throw std::runtime_error("unexpected format of " + p + "weight: " + format);
+            real.natives[i] = gguf_reference::mlxNative(real.formats[i], n, k, w, s, z);
+            real.label += std::string(i == 1 ? "|" : i == 2 ? "," : "") + format;
+          }
+          const std::vector<uint8_t> normBytes = bytesOf(prefix + "pre_feedforward_layernorm.weight");
+          std::vector<float> norm(kHidden);
+          for (uint32_t c = 0; c < kHidden; ++c) {
+            const uint32_t bits = uint32_t(normBytes[2 * c] | normBytes[2 * c + 1] << 8) << 16;
+            std::memcpy(&norm[c], &bits, 4);
+          }
+          // Gemma's norms may be stored as the multipliers or 1 below them: the median tells.
+          std::vector<float> sorted = norm;
+          std::ranges::nth_element(sorted, sorted.begin() + kHidden / 2);
+          const bool below = sorted[kHidden / 2] < 0.5f;
+          if (below)
+            for (float &v : norm) v += 1.0f;
+          GpuLayer gpuLayer(backend, maxRows, &real);
+          real.natives = {};
+          double peak = 0, sum = 0;
+          for (const std::vector<float> &v : gpuLayer.values)
+            for (const float w : v) peak = std::max(peak, double(std::fabs(w))), sum += std::fabs(w);
+          std::mt19937 rng(0x5eedu + l);
+          std::normal_distribution<float> normal;
+          auto *x = static_cast<__bf16 *>(gpuLayer.input.contents());
+          for (uint32_t r = 0; r < maxRows; ++r)
+            for (uint32_t c = 0; c < kHidden; ++c) x[uint64_t{r} * kHidden + c] = __bf16(normal(rng) * norm[c]);
+          emit("event=realffn_read " + tag + " " + base + " formats=" + gpuLayer.denseFormats + " file_mib=" +
+               fmt(double(fileBytes) / 1048576.0, 1) + " read_ms=" + fmt(millisecondsSince(readStart), 0) +
+               " norm_median=" + fmt(sorted[kHidden / 2], 4) + " norm_stored_below=" + (below ? "1" : "0") +
+               " weight_abs_max=" + fmt(peak, 5) + " weight_abs_mean=" +
+               fmt(sum / double(3ull * GpuLayer::kFfn * kHidden), 6) + " " + memoryFields() + " verdict=ok");
+          realWeightValues = {{"wfg", gpuLayer.values[0]}, {"wfu", gpuLayer.values[1]}, {"wfd", gpuLayer.values[2]}};
+          for (const uint32_t rows : aloneRows) {
+            static_cast<void>(gpuLayer.submit(rows, 0).wait());
+            const auto [gpuErr, gpuNans] = gpuLayer.control(rows);
+            const auto *y = static_cast<const __bf16 *>(gpuLayer.output.contents());
+            for (const Mode &mode : aloneModes) {
+              const std::string head = base + " mode=" + mode.name() + " rows=" + std::to_string(rows) +
+                                       " formats=" + gpuLayer.denseFormats;
+              guard(head);
+              emit("event=progress " + tag + " " + head + " step=" + std::to_string(++step) + " " + resources());
+              Layer layer = build(backend, candidate("ffn", 1.0), mode, rows, 0x5eedA000ull + l,
+                                  "rw4_l" + std::to_string(l) + "_" + ident(mode.name()) + "_r" +
+                                      std::to_string(rows) + "_rev" + std::to_string(kSplitToolRev));
+              auto *in = static_cast<uint8_t *>(layer.input.buffer.contents());
+              for (uint32_t c = 0; c < kHidden; ++c)
+                for (uint32_t r = 0; r < rows; ++r)
+                  reinterpret_cast<_Float16 *>(in + uint64_t{c} * layer.input.strideBytes)[r] =
+                      _Float16(float(x[uint64_t{r} * kHidden + c]));
+              std::optional<Ready> ready = prepare(backend, layer, tag, head, invalid);
+              if (!ready) continue;
+              // The ANE against the GPU on every row.
+              double err = 0, ref = 0, outPeak = 0;
+              const auto *out = static_cast<const uint8_t *>(layer.output.buffer.contents());
+              for (uint32_t c = 0; c < kHidden; ++c)
+                for (uint32_t r = 0; r < rows; ++r) {
+                  const double a = double(
+                                   reinterpret_cast<const _Float16 *>(out + uint64_t{c} * layer.output.strideBytes)[r]),
+                               g = double(y[uint64_t{r} * kHidden + c]);
+                  err += (a - g) * (a - g), ref += g * g, outPeak = std::max(outPeak, std::fabs(g));
+                }
+              const double vsGpu = std::sqrt(err / std::max(ref, 1e-30));
+              const bool ok = gpuNans == 0 && gpuErr <= kControlTolerance && std::isfinite(vsGpu);
+              emit("event=realffn_control " + tag + " " + head + " gpu_rel_rms_vs_cpu=" + fmt(gpuErr, 5) +
+                   " gpu_nan=" + std::to_string(gpuNans) + " ane_rel_rms_vs_gpu=" + fmt(vsGpu, 5) +
+                   " output_abs_max=" + fmt(outPeak, 3) + " compile_load_ms=" + fmt(ready->compileMs, 0) +
+                   " weight_mib=" + fmt(double(layer.weightBytes()) / 1048576.0, 1) + " " + memoryFields() +
+                   " verdict=" + (ok ? "ok" : "INVALID(gpu_control)"));
+              if (!ok) {
+                ++invalid;
+                purge(*ready->program);
+                continue;
+              }
+              auto &randomArm = randomArms.at(mode.name() + ":" + std::to_string(rows)).second;
+              const auto gpuWindow = [&] {
+                static_cast<void>(gpuLayer.submit(rows, 0).wait());
+                std::vector<double> times;
+                const auto start = AwakeClock::now();
+                while (times.size() < evaluations && (times.size() < 10 || millisecondsSince(start) < 4000))
+                  times.push_back(gpuLayer.submit(rows, 0).wait().gpuSeconds * 1000);
+                return times;
+              };
+              std::vector<double> realMedians, randomMedians, gpuMedians, realToRandom, realToGpu;
+              double aaMax = 0;
+              for (uint32_t round = 0; round < realRounds && randomArm; ++round) {
+                const Stats a1 = stats(window(*randomArm)), a2 = stats(window(*randomArm));
+                const double aa = std::fabs(a1.median - a2.median) / ((a1.median + a2.median) / 2);
+                aaMax = std::max(aaMax, aa);
+                Stats realStats, gpuStats;
+                if (round % 2) gpuStats = stats(gpuWindow()), realStats = stats(window(*ready));
+                else realStats = stats(window(*ready)), gpuStats = stats(gpuWindow());
+                const double random = (a1.median + a2.median) / 2;
+                realMedians.push_back(realStats.median), randomMedians.push_back(random);
+                gpuMedians.push_back(gpuStats.median);
+                realToRandom.push_back(realStats.median / random), realToGpu.push_back(realStats.median / gpuStats.median);
+                emit("event=realffn_window " + tag + " " + head + " round=" + std::to_string(round + 1) + " " +
+                     statFields("ane_random", a1) + " aa_spread=" + fmt(aa, 4) + " " + statFields("ane_real", realStats) +
+                     " " + statFields("gpu_real_gpu", gpuStats) + " verdict=ok");
+                if (realRounds > 1) std::this_thread::sleep_for(std::chrono::seconds(3));
+              }
+              if (!realMedians.empty()) {
+                const Stats r = stats(realToRandom), g = stats(realToGpu);
+                const std::string speed = realRounds < 5                                   ? "too_few_rounds"
+                                          : r.max < 1.0 && 1.0 - r.max > aaMax             ? "real_faster"
+                                          : r.min > 1.0 && r.min - 1.0 > aaMax             ? "real_slower"
+                                                                                           : "within_noise";
+                emit("event=realffn_summary " + tag + " " + head + " rounds=" + std::to_string(realRounds) + " " +
+                     statFields("ane_real_ms", stats(realMedians)) + " " +
+                     statFields("ane_random_ms", stats(randomMedians)) + " " +
+                     statFields("gpu_real_gpu_ms", stats(gpuMedians)) + " " +
+                     statFields("ratio_real_to_random", r) + " " + statFields("ratio_ane_to_gpu", g) +
+                     " aa_spread_max=" + fmt(aaMax, 4) + " real_vs_random=" + speed + " verdict=ok");
+              }
+              purge(*ready->program);
+            }
+          }
+          realWeightValues.clear();
+        }
+        for (auto &[key, arm] : randomArms)
+          if (arm.second) purge(*arm.second->program);
         candidates.clear();
       }
       for (const std::string &name : candidates) {
