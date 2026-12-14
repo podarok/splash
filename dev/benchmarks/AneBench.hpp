@@ -187,6 +187,9 @@ struct Mode final {
   // output and group) stored as constexpr_sparse_to_dense.
   uint32_t group = 4;
   bool oneHot = false;
+  // conv: activations channels-first [1, C, 1, rows] and each projection a 1x1 conv (Apple's ANE transformer
+  // layout) instead of a matmul over [1, 1, C, rows]; fp16 constants only.
+  bool conv = false;
   std::string base() const {
     switch (kind) {
     case LowRank: return "lowrank" + std::to_string(rank);
@@ -209,7 +212,7 @@ struct Mode final {
     }
     return "";
   }
-  std::string name() const { return base() + (a8 ? "-a8" : ""); }
+  std::string name() const { return base() + (a8 ? "-a8" : "") + (conv ? "-conv" : ""); }
   // Whether the matmul's rows take per-row scales after it.
   bool rowScaled() const { return (kind == Surf && bits == 8) || kind == ConstInt8; }
 };
@@ -226,6 +229,11 @@ inline std::vector<Mode> allModes() {
   modes.push_back({Mode::ConstInt8, 8, true, false, 0, true});
   modes.push_back({Mode::Surf, 8, true, false, 0, true});
   modes.push_back({Mode::ConstFp16, 16, false, false, 0, true});
+  {
+    Mode conv{Mode::ConstFp16};
+    conv.conv = true;
+    modes.push_back(conv);
+  }
   for (const uint32_t rank : {2u, 4u, 8u}) modes.push_back({Mode::LowRank, 16, false, false, 0, false, rank});
   for (const uint32_t bits : {1u, 2u})
     for (const uint32_t group : {4u, 3u, 2u})
@@ -289,6 +297,23 @@ inline void quantizeActivations(std::vector<float> &x, uint64_t channels, uint64
     for (uint64_t c = 0; c < channels; ++c)
       x[c * R + r] = std::clamp(std::nearbyint(x[c * R + r] * 127.0f / floor), -128.0f, 127.0f) * floor / 127.0f;
   }
+}
+
+// An activation's type: [1, 1, channels, rows], or channels-first [1, channels, 1, rows] (conv).
+inline std::string actType(bool conv, uint64_t channels, uint64_t rows) {
+  return conv ? "tensor<fp16, [1, " + std::to_string(channels) + ", 1, " + std::to_string(rows) + "]>"
+              : f16t(channels, rows);
+}
+// A 1x1 conv of channels-first `x` by `weight` [out, in, 1, 1].
+inline std::string conv1x1(const std::string &weight, const std::string &x) {
+  return "conv(dilations = tensor<int32, [2]>([1, 1]), groups = int32(1), pad = tensor<int32, [4]>([0, 0, 0, 0]), "
+         "pad_type = string(\"valid\"), strides = tensor<int32, [2]>([1, 1]), weight = " + weight + ", x = " + x + ")";
+}
+// `name`_c: the [1, 1, n, k] weight `name`_w as a 1x1 conv's [n, k, 1, 1].
+inline std::string convWeight(const std::string &name, uint64_t n, uint64_t k) {
+  const std::string N = std::to_string(n), K = std::to_string(k);
+  return "tensor<fp16, [" + N + ", " + K + ", 1, 1]> " + name + "_c = reshape(x = " + name +
+         "_w, shape = tensor<int32, [4]>([" + N + ", " + K + ", 1, 1]))";
 }
 
 struct Matrix final {

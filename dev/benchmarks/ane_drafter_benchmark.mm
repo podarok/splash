@@ -37,7 +37,7 @@
 
 namespace {
 
-constexpr uint32_t kToolRev = 4;
+constexpr uint32_t kToolRev = 5;
 
 struct Dims final {
   uint32_t input, hidden, q, ffn, post, blocks;
@@ -191,11 +191,18 @@ Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
   std::string params = d.input.bufferType(D.input, R) + " x", body;
   const auto line = [&](const std::string &text) { body += "        " + text + ";\n"; };
   line(f16t(D.input, R) + " x_t = tensor_buffer_to_tensor<ios17>(input = x)");
+  const bool conv = mode.conv;
+  if (conv && mode.kind != Mode::ConstFp16) throw std::invalid_argument("conv takes fp16 constants only");
+  const auto act = [&](uint64_t channels) { return actType(conv, channels, R); };
+  if (conv)
+    line(act(D.input) + " x_c = reshape(x = x_t, shape = tensor<int32, [4]>([1, " + std::to_string(D.input) + ", 1, " +
+         std::to_string(R) + "]))");
   std::map<std::string, const Matrix *> byName;
   const std::string unit = fp16(1.0 / 128.0);
   for (const Matrix &m : d.matrices) {
     byName[m.name] = &m;
     for (const std::string &text : m.definition) line(text);
+    if (conv) line(convWeight(m.name, m.n, m.k));
     if (!m.weights) continue;
     params += ", " + m.weights->bufferType(m.n, m.k) + " " + m.name;
     line(std::string("tensor<") + ane::Surface::milType(m.weights->element) + ", " + dims(m.n, m.k) + "> " + m.name +
@@ -270,6 +277,10 @@ Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
            "g, axes = tensor<int32, [1]>([1]), keep_dims = bool(true))");
       return;
     }
+    if (conv) {
+      line(act(m.n) + " " + out + " = " + conv1x1(weights + "_c", x));
+      return;
+    }
     if (mode.a8 && !quantized[x]) {
       quantizeActivationsMil(line, x, m.k, R);
       quantized[x] = true;
@@ -285,25 +296,25 @@ Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
     if (mode.a8) line(f16t(m.n, R) + " " + name(step + 1) + " = mul(x = " + name(step) + ", y = " + x + "_as)"), ++step;
   };
   const auto norm = [&](const std::string &out, const std::string &x) {
-    line(f16t(D.hidden, R) + " " + out + "_sq = mul(x = " + x + ", y = " + x + ")");
-    line(f16t(1, R) + " " + out + "_ms = reduce_mean(x = " + out +
-         "_sq, axes = tensor<int32, [1]>([2]), keep_dims = bool(true))");
-    line(f16t(1, R) + " " + out + "_r = rsqrt(x = " + out + "_ms, epsilon = " + fp16(0x1p-14) + ")");
-    line(f16t(D.hidden, R) + " " + out + " = mul(x = " + x + ", y = " + out + "_r)");
+    line(act(D.hidden) + " " + out + "_sq = mul(x = " + x + ", y = " + x + ")");
+    line(act(1) + " " + out + "_ms = reduce_mean(x = " + out + "_sq, axes = tensor<int32, [1]>([" +
+         (conv ? "1" : "2") + "]), keep_dims = bool(true))");
+    line(act(1) + " " + out + "_r = rsqrt(x = " + out + "_ms, epsilon = " + fp16(0x1p-14) + ")");
+    line(act(D.hidden) + " " + out + " = mul(x = " + x + ", y = " + out + "_r)");
   };
-  project("h0", "wpre", "x_t");
+  project("h0", "wpre", conv ? "x_c" : "x_t");
   std::string h = "h0";
   for (uint32_t b = 0; b < D.blocks; ++b) {
     const std::string i = std::to_string(b), p = "b" + i + "_";
     norm(p + "n1", h);
     project(p + "q", "wq" + i, p + "n1");
     project(p + "o", "wo" + i, p + "q");
-    line(f16t(D.hidden, R) + " " + p + "h1 = add(x = " + h + ", y = " + p + "o)");
+    line(act(D.hidden) + " " + p + "h1 = add(x = " + h + ", y = " + p + "o)");
     norm(p + "n2", p + "h1");
     project(p + "g", "wg" + i, p + "n2");
     project(p + "u", "wu" + i, p + "n2");
     // gelu_tanh(g) = g/2 (1 + tanh(sqrt(2/pi) (g + 0.044715 g^3)))
-    const std::string F = f16t(D.ffn, R) + " " + p;
+    const std::string F = act(D.ffn) + " " + p;
     line(F + "g2 = mul(x = " + p + "g, y = " + p + "g)");
     line(F + "g3 = mul(x = " + p + "g2, y = " + fp16(0.044715) + ")");
     line(F + "g4 = add(x = " + p + "g3, y = " + fp16(1.0) + ")");
@@ -315,7 +326,7 @@ Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
     line(F + "ge = mul(x = " + p + "g9, y = " + p + "g8)");
     line(F + "a = mul(x = " + p + "ge, y = " + p + "u)");
     project(p + "d", "wd" + i, p + "a");
-    line(f16t(D.hidden, R) + " " + p + "h2 = add(x = " + p + "h1, y = " + p + "d)");
+    line(act(D.hidden) + " " + p + "h2 = add(x = " + p + "h1, y = " + p + "d)");
     h = p + "h2";
   }
   norm("nf", h);
@@ -325,11 +336,17 @@ Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
     project(name, "wh" + std::to_string(c), "nf");
     logits += (logits.empty() ? "" : ", ") + name;
   }
+  // conv: the chunks [1, chunkRows, 1, R] side by side on the last axis, then back to [1, 1, chunkRows, chunks R].
+  const std::string joined = conv ? "yc" : "yt";
+  const std::string joinedType = conv ? actType(true, d.chunkRows, uint64_t{d.chunks} * R)
+                                      : f16t(d.chunkRows, uint64_t{d.chunks} * R);
   if (d.chunks > 1)
-    line(f16t(d.chunkRows, d.chunks * R) + " yt = concat(axis = int32(3), interleave = bool(false), values = (" +
-         logits + "))");
+    line(joinedType + " " + joined + " = concat(axis = int32(3), interleave = bool(false), values = (" + logits + "))");
   else
-    line(f16t(d.chunkRows, R) + " yt = identity(x = l0)");
+    line(joinedType + " " + joined + " = identity(x = l0)");
+  if (conv)
+    line(f16t(d.chunkRows, uint64_t{d.chunks} * R) + " yt = reshape(x = yc, shape = tensor<int32, [4]>([1, 1, " +
+         std::to_string(d.chunkRows) + ", " + std::to_string(uint64_t{d.chunks} * R) + "]))");
   line(d.output.bufferType(d.chunkRows, d.chunks * R) +
        " y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), "
        "strides = tensor<int64, [4]>(" + d.output.strides(d.chunkRows) + "))");

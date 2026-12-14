@@ -16,6 +16,11 @@
 // of the first mode (the reference); per mode the median, min and max of the round medians and of its ratio to the
 // reference (result=gain only when the largest ratio is below 1 by more than the largest A/A spread); then the
 // reference and the first -a8 mode at that mode's best row count, alternated A, C, C, A under the GPU load.
+// split-mode "chain<N>": the alone phase also times N calls chained by the shared event (per-call cost in a chain).
+// proj-<W> filters name projections of any width (past 16,384 outputs in equal chunks). Mode const-fp16-conv runs
+// the program channels-first with 1x1 convs (one-output candidates).
+// split-mode "recheck": the filter argument lists cells candidate:rows:share+share (e.g. attn-swa:1:5+7.5+10), each
+// split in the first alone-mode and timed against the GPU alone in 6 interleaved rounds with an A/A pair per round.
 // Alone: every alone-mode at rows 1, 4, 16 and 512, the median of `evaluations` (60) after 10 warm-up, min and max.
 // Split, at rows 1, 4 and 16 in the split-mode: the GPU's part is the stream kernel of AneBench.hpp reading the
 // GPU's share of the candidate's weights as MLX 4-bit bytes (4.5 bits a weight), the ANE's part the candidate with
@@ -29,7 +34,7 @@
 
 namespace {
 
-constexpr uint32_t kSplitToolRev = 4;
+constexpr uint32_t kSplitToolRev = 5;
 constexpr uint32_t kHidden = 2816;
 constexpr double kGpuBytesPerWeight = 4.5 / 8.0;
 constexpr uint32_t kAloneRows[] = {1, 4, 16, 512}, kSplitRows[] = {1, 4, 16};
@@ -75,9 +80,16 @@ Spec candidate(const std::string &name, double fraction) {
     ffn("f", r64(2112 * fraction));
     s.outputs = {"fd"};
   } else if (name.rfind("proj-", 0) == 0) {
-    // One projection 2816 -> W (the per-call cost fit's sizes).
-    project("pj", "wp", uint32_t(std::stoul(name.substr(5)) * fraction), kHidden, "x"); // "y" is the program's output
-    s.outputs = {"pj"};
+    // One projection 2816 -> W (the per-call cost fit's and the size sweep's): past kMostRows outputs, in chunks of
+    // equal width (W rounded up to a multiple of the chunk count) as the head's ("y" is the program's output, so
+    // the parts are pj<c>).
+    const uint32_t width = std::max(1u, uint32_t(std::stoul(name.substr(5)) * fraction)),
+                   chunks = (width + kMostRows - 1) / kMostRows, chunk = (width + chunks - 1) / chunks;
+    for (uint32_t c = 0; c < chunks; ++c) {
+      const std::string part = "pj" + std::to_string(c);
+      project(part, "wp" + std::to_string(c), chunk, kHidden, "x");
+      s.outputs.push_back(part);
+    }
   } else if (name.rfind("ffn-stack-", 0) == 0) {
     // N dense FFN layers in one program, each with its residual: h' = h + ffn(h).
     const uint32_t layers = uint32_t(std::stoul(name.substr(10)));
@@ -184,8 +196,15 @@ Layer build(metal::MetalBackend &backend, Spec spec, const Mode &mode, uint32_t 
   const auto line = [&](const std::string &text) { body += "        " + text + ";\n"; };
   line(f16t(kHidden, R) + " x_t = tensor_buffer_to_tensor<ios17>(input = x)");
   const bool surfInt8 = mode.kind == Mode::Surf && mode.bits == 8, surfFp16 = mode.kind == Mode::Surf && mode.bits == 16;
+  const bool conv = mode.conv;
+  if (conv && (mode.kind != Mode::ConstFp16 || L.spec.outputs.size() != 1))
+    throw std::invalid_argument("conv takes fp16 constants and one output");
+  if (conv)
+    line(actType(true, kHidden, R) + " x_c = reshape(x = x_t, shape = tensor<int32, [4]>([1, " +
+         std::to_string(kHidden) + ", 1, " + std::to_string(R) + "]))");
   for (const Matrix &m : L.matrices) {
     for (const std::string &text : m.definition) line(text);
+    if (conv) line(convWeight(m.name, m.n, m.k));
     if (!m.weights) continue;
     params += ", " + m.weights->bufferType(m.n, m.k) + " " + m.name;
     line(std::string("tensor<") + ane::Surface::milType(m.weights->element) + ", " + dims(m.n, m.k) + "> " + m.name +
@@ -196,12 +215,16 @@ Layer build(metal::MetalBackend &backend, Spec spec, const Mode &mode, uint32_t 
       line(blobConst("fp16", dims(m.n, 1), m.name + "_s", m.scaleOffset));
     }
   }
-  const auto ref = [&](const std::string &name) { return name == "x" ? std::string("x_t") : name; };
+  const auto ref = [&](const std::string &name) { return name == "x" ? std::string(conv ? "x_c" : "x_t") : name; };
   std::map<std::string, bool> quantized; // a8: the inputs already quantized
   for (const Op &op : L.spec.ops) {
-    const std::string T = f16t(L.size.at(op.out), R) + " ";
+    const std::string T = actType(conv, L.size.at(op.out), R) + " ";
     if (op.kind == Op::Project) {
       const Matrix &m = L.matrices[op.matrix];
+      if (conv) {
+        line(T + op.out + " = " + conv1x1(m.name + "_c", ref(op.a)));
+        continue;
+      }
       if (mode.a8 && !quantized[op.a]) {
         quantizeActivationsMil(line, ref(op.a), m.k, R);
         quantized[op.a] = true;
@@ -231,7 +254,10 @@ Layer build(metal::MetalBackend &backend, Spec spec, const Mode &mode, uint32_t 
   }
   std::string list;
   for (const std::string &o : L.spec.outputs) list += (list.empty() ? "" : ", ") + o;
-  if (L.spec.outputs.size() == 1)
+  if (conv)
+    line(f16t(L.outputRows, outputWidth) + " yt = reshape(x = " + list + ", shape = tensor<int32, [4]>([1, 1, " +
+         std::to_string(L.outputRows) + ", " + std::to_string(outputWidth) + "]))");
+  else if (L.spec.outputs.size() == 1)
     line(f16t(L.outputRows, outputWidth) + " yt = identity(x = " + list + ")");
   else
     line(f16t(L.outputRows, outputWidth) + " yt = concat(axis = int32(" + (L.widthConcat ? "3" : "2") +
@@ -394,8 +420,11 @@ int main(int argc, char **argv) {
       std::stringstream list(argv[6]);
       for (std::string item; std::getline(list, item, '+');) aloneRows.push_back(uint32_t(std::stoul(item)));
     }
-    const bool rounds = std::string(argv[3]) == "rounds";
-    const bool splitting = std::string(argv[3]) != "none" && !rounds;
+    const bool rounds = std::string(argv[3]) == "rounds", recheck = std::string(argv[3]) == "recheck";
+    // chain<N>: the alone phase also times N calls chained by the shared event (no split).
+    const uint32_t chainDepth =
+        std::string(argv[3]).rfind("chain", 0) == 0 ? uint32_t(std::stoul(std::string(argv[3]).substr(5))) : 0;
+    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !chainDepth;
     std::vector<Mode> aloneModes;
     for (const std::string &name : split(argv[2])) {
       const auto mode = modeNamed(name);
@@ -405,7 +434,8 @@ int main(int argc, char **argv) {
       }
       aloneModes.push_back(*mode);
     }
-    const auto splitMode = modeNamed(splitting ? argv[3] : "const-fp16");
+    // recheck: the split runs in the first alone-mode.
+    const auto splitMode = recheck ? std::optional<Mode>(aloneModes.at(0)) : modeNamed(splitting ? argv[3] : "const-fp16");
     if (!splitMode) {
       std::fprintf(stderr, "unknown mode %s\n", argv[3]);
       return 2;
@@ -431,13 +461,27 @@ int main(int argc, char **argv) {
                                "head-keep", "head-full", "expert-part-704", "expert-part-352", "expert-part-176",
                                "expert-part-88", "ffn-stack-30", "proj-36", "proj-178", "proj-355", "proj-710",
                                "proj-1776", "proj-3551", "proj-7102"})
-        // The expert parts, the FFN stack and the projections run only when a filter names them.
-        if ((filters.empty() && std::string(name).rfind("expert-part-", 0) != 0 &&
-             std::string(name).rfind("ffn-stack-", 0) != 0 && std::string(name).rfind("proj-", 0) != 0) ||
-            std::ranges::any_of(filters, [&](const std::string &f) {
-              return std::string(name).find(f) != std::string::npos;
-            }))
-          candidates.push_back(name);
+      {
+        // The expert parts, the FFN stack and the projections run only when a filter starting with their group's
+        // prefix names them ("ffn" does not select ffn-stack-30).
+        const std::string n = name;
+        std::string group;
+        for (const char *prefix : {"expert-part-", "ffn-stack-", "proj-"})
+          if (n.rfind(prefix, 0) == 0) group = prefix;
+        const bool selected =
+            group.empty() ? filters.empty() || std::ranges::any_of(filters, [&](const std::string &f) {
+              return n.find(f) != std::string::npos;
+            })
+                          : std::ranges::any_of(filters, [&](const std::string &f) {
+                              return n.find(f) != std::string::npos && f.rfind(group, 0) == 0;
+                            });
+        if (selected) candidates.push_back(name);
+      }
+      // A filter proj-<W> names a projection of any width.
+      for (const std::string &f : filters)
+        if (f.rfind("proj-", 0) == 0 && f.size() > 5 && std::isdigit(static_cast<unsigned char>(f[5])) &&
+            std::ranges::find(candidates, f) == candidates.end())
+          candidates.push_back(f);
       std::string modeList;
       for (const Mode &mode : aloneModes) modeList += (modeList.empty() ? "" : ",") + mode.name();
       emit("event=start " + tag + " candidates=" + std::to_string(candidates.size()) + " alone_modes=" + modeList +
@@ -485,6 +529,103 @@ int main(int argc, char **argv) {
       // The first alone-mode's single-call medians at the first alone-row count, per weight count: the fit
       // step = intercept + slope x weights over every case (the per-call fixed cost is the intercept).
       std::vector<std::pair<double, double>> fitPoints;
+      if (recheck) {
+        // Cells "candidate:rows:share+share+..." (the filter argument): per cell, the GPU alone and the split at
+        // every share in kRounds interleaved rounds (order forward, then reversed), each opened by an A/A pair of
+        // the GPU alone; per share the median, min and max of the round medians and of its ratio to the round's GPU
+        // alone (result=gain only when every round's ratio is below 1 by more than the largest A/A spread).
+        for (const std::string &cell : filters) {
+          const auto first = cell.find(':'), second = cell.find(':', first + 1);
+          const std::string name = cell.substr(0, first);
+          const uint32_t rows = uint32_t(std::stoul(cell.substr(first + 1, second - first - 1)));
+          std::vector<double> shares;
+          std::stringstream list(cell.substr(second + 1));
+          for (std::string item; std::getline(list, item, '+');) shares.push_back(std::stod(item));
+          const uint64_t params = candidate(name, 1.0).params(),
+                         gpuBytes = uint64_t(double(params) * kGpuBytesPerWeight);
+          const std::string base = "phase=recheck candidate=" + name + " mode=" + splitMode->name() + " rows=" +
+                                   std::to_string(rows);
+          std::vector<Layer> layers;
+          layers.reserve(shares.size()); // the runners bind the layers' surfaces: no reallocation
+          std::vector<std::optional<Ready>> arms;
+          std::vector<uint64_t> gpuShares;
+          for (const double share : shares) {
+            const std::string head = base + " share_pct=" + fmt(share, 1);
+            guard(head);
+            emit("event=progress " + tag + " " + head + " step=" + std::to_string(++step) + " " + resources());
+            std::string percent = fmt(share, 1);
+            std::replace(percent.begin(), percent.end(), '.', 'p');
+            layers.push_back(build(backend, candidate(name, share / 100.0), *splitMode, rows, 0x5eed5000ull + step,
+                                   "recheck_" + ident(name) + "_r" + std::to_string(rows) + "_p" + percent + "_rev" +
+                                       std::to_string(kSplitToolRev)));
+            arms.push_back(prepare(backend, layers.back(), tag, head, invalid));
+            const double aneFraction = double(layers.back().spec.params()) / double(params);
+            gpuShares.push_back(uint64_t(double(gpuBytes) * std::max(0.0, 1.0 - aneFraction)));
+            emit("event=recheck_arm " + tag + " " + head + " ane_fraction=" + fmt(aneFraction, 4) + " gpu_share_mib=" +
+                 mib(gpuShares.back()) + " verdict=" + (arms.back() ? "ok" : "INVALID(prepare)"));
+          }
+          // One window: warm-up, then steps until `evaluations` are done or 4 s have passed with at least 10. Arm
+          // -1 is the GPU alone reading every byte.
+          const auto stepWindow = [&](int arm) {
+            const auto once = [&] {
+              const auto start = AwakeClock::now();
+              id<MTLCommandBuffer> command = gpu.read(arm < 0 ? gpuBytes : gpuShares[size_t(arm)]);
+              if (arm >= 0) arms[size_t(arm)]->runner->run(1);
+              [command waitUntilCompleted];
+              return millisecondsSince(start);
+            };
+            for (uint32_t i = 0; i < 3; ++i) once();
+            std::vector<double> walls;
+            const auto start = AwakeClock::now();
+            while (walls.size() < evaluations && (walls.size() < 10 || millisecondsSince(start) < 4000))
+              walls.push_back(once());
+            return stats(walls);
+          };
+          const size_t m = shares.size();
+          std::vector<double> gpuMedians;
+          std::vector<std::vector<double>> ratios(m), medians(m);
+          double aaMax = 0;
+          for (uint32_t r = 0; r < kRounds; ++r) {
+            const Stats a1 = stepWindow(-1), a2 = stepWindow(-1);
+            const double aa = std::fabs(a1.median - a2.median) / ((a1.median + a2.median) / 2);
+            aaMax = std::max(aaMax, aa);
+            emit("event=recheck_aa " + tag + " " + base + " round=" + std::to_string(r + 1) + " " +
+                 statFields("a1", a1) + " " + statFields("a2", a2) + " aa_spread=" + fmt(aa, 4) + " verdict=ok");
+            // The GPU alone, then the shares, forward in odd rounds; the shares reversed, then the GPU alone, in even.
+            std::vector<int> order{-1};
+            for (size_t i = 0; i < m; ++i) order.push_back(int(i));
+            if (r % 2) std::reverse(order.begin(), order.end());
+            double gpuAlone = 0;
+            std::vector<double> got(m, 0);
+            for (const int arm : order) {
+              if (arm >= 0 && !arms[size_t(arm)]) continue;
+              const Stats s = stepWindow(arm);
+              (arm < 0 ? gpuAlone : got[size_t(arm)]) = s.median;
+              emit("event=recheck_window " + tag + " " + base + " round=" + std::to_string(r + 1) + " arm=" +
+                   (arm < 0 ? std::string("gpu_alone") : "share_" + fmt(shares[size_t(arm)], 1)) + " " +
+                   statFields("wall", s) + " verdict=ok");
+            }
+            gpuMedians.push_back(gpuAlone);
+            for (size_t i = 0; i < m; ++i)
+              if (got[i] > 0) medians[i].push_back(got[i]), ratios[i].push_back(got[i] / gpuAlone);
+          }
+          const Stats gpuStats = stats(gpuMedians);
+          for (size_t i = 0; i < m; ++i) {
+            if (ratios[i].size() != kRounds) continue;
+            const Stats per = stats(medians[i]), ratio = stats(ratios[i]);
+            const std::string result = ratio.max < 1.0 && 1.0 - ratio.max > aaMax   ? "gain"
+                                       : ratio.min > 1.0 && ratio.min - 1.0 > aaMax ? "slower"
+                                                                                    : "within_noise";
+            emit("event=recheck_summary " + tag + " " + base + " share_pct=" + fmt(shares[i], 1) + " rounds=" +
+                 std::to_string(kRounds) + " " + statFields("gpu_alone_round_median", gpuStats) + " " +
+                 statFields("split_round_median", per) + " " + statFields("ratio", ratio) + " aa_spread_max=" +
+                 fmt(aaMax, 4) + " result=" + result + " verdict=ok");
+          }
+          for (auto &arm : arms)
+            if (arm) purge(*arm->program);
+        }
+        candidates.clear();
+      }
       for (const std::string &name : candidates) {
         const uint64_t params = candidate(name, 1.0).params();
         if (rounds) {
@@ -592,6 +733,16 @@ int main(int argc, char **argv) {
             for (uint32_t i = 0; i < evaluations; ++i) times.push_back(ready->runner->run(1));
             const Stats s = stats(times);
             if (&mode == &aloneModes[0] && rows == aloneRows[0]) fitPoints.push_back({double(params), s.median});
+            if (chainDepth) {
+              std::vector<double> chained;
+              const auto start = AwakeClock::now();
+              while (chained.size() < evaluations && (chained.size() < 10 || millisecondsSince(start) < 8000))
+                chained.push_back(ready->runner->run(chainDepth));
+              const Stats c = stats(chained);
+              emit("event=chain " + tag + " " + head + " depth=" + std::to_string(chainDepth) + " params=" +
+                   std::to_string(params) + " " + statFields("chain_total", c) + " per_call_ms=" +
+                   fmt(c.median / chainDepth, 4) + " single_call_ms=" + fmt(s.median, 4) + " verdict=ok");
+            }
             emit("event=alone " + tag + " " + head + " params=" + std::to_string(params) + " weight_mib=" +
                  mib(L.weightBytes()) + " compile_load_ms=" + fmt(ready->compileMs, 0) + " " + statFields("step", s) +
                  " weight_gbps_at_median=" + fmt(double(L.weightBytes()) / 1e6 / s.median, 1) + " verdict=ok");
