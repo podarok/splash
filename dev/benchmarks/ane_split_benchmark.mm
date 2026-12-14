@@ -34,6 +34,7 @@
 // (dequantized) weights on up to 4 of its rows (the control); a failed control makes the case INVALID. logfmt lines
 // go to stdout and ~/.omlx/logs/ec_ane_drafter_bench.log (tool=ane-split).
 #include "AneBench.hpp"
+#include "../tests/engine/AttentionFixture.hpp"
 #include "../tests/engine/GgufFormatReference.hpp"
 #include "../tests/engine/MoeFixture.hpp"
 #include "../tests/engine/MoeStep.hpp"
@@ -563,6 +564,35 @@ struct GpuLayer final {
                                {.input = input, .gate = gate, .up = gateUp ? metal::MetalBuffer{} : up,
                                 .intermediate = intermediate, .output = output, .scratch = scratch},
                                rows);
+  }
+  // The pipe mode's mixer: SPLIT_GPU_MIXER=dense (the dense FFN's kernels as a compute stand-in), sliding (Gemma's
+  // sliding layers: 16 query heads over 8 KV heads of 256, a window of 1,024) or full (16 over 2 of 512), Splash's
+  // paged attention over int8 KV after SPLIT_GPU_HISTORY tokens (0), through the attention tests' fixture (the
+  // family's default kernels: Gemma's shared K/V and value norm left out).
+  std::string mixer = env("SPLIT_GPU_MIXER", "dense");
+  uint32_t history = uint32_t(std::stoul(env("SPLIT_GPU_HISTORY", "0")));
+  std::map<uint32_t, std::unique_ptr<test::AttentionFixture>> fixtures;
+  void addMixer(metal::CommandGraph &graph, uint32_t rows) {
+    if (mixer == "dense") return addDense(graph, rows);
+    auto &fixture = fixtures[rows];
+    if (!fixture) {
+      if (mixer != "sliding" && mixer != "full") throw std::invalid_argument("SPLIT_GPU_MIXER: dense, sliding or full");
+      const bool sliding = mixer == "sliding";
+      const test::AttentionShape shape{16, sliding ? 8u : 2u, sliding ? 256u : 512u, kv::Format::Int8, false,
+                                       {.rotated = true, .windowTokens = sliding ? 1024u : 0u}};
+      const kv::Layout layout = test::attentionLayout(shape);
+      test::AttentionFixturePlan::Histories histories{};
+      histories[0] = history;
+      fixture = std::make_unique<test::AttentionFixture>(
+          backend,
+          test::AttentionFixturePlan::make(shape, 1, rows, histories,
+                                           plans.sequenceAttentionWorkspace(shape.queryHeads, layout),
+                                           {2, 1, kv::Layout{30, shape.kvHeads, shape.headDimension,
+                                                             kv::Format::Int8}.maximumExtentPages()}),
+          "pipe-attention");
+      fixture->fill();
+    }
+    fixture->addGraph(graph, fixture->attentionPlan(plans));
   }
   void addMoe(metal::CommandGraph &graph, uint32_t rows) {
     if (!rows) return;
@@ -1103,7 +1133,7 @@ int main(int argc, char **argv) {
           const std::string base = "phase=pipe mode=" + aloneModes[0].name() + " rows=" + std::to_string(rows) +
                                    " layers=" + std::to_string(depth) + " gpu_dense=" + gpuLayer.denseFormats +
                                    " gpu_experts_top=" + std::to_string(gpuLayer.shape.expertsPerToken) +
-                                   " mixer=gpu_dense_ffn_stand_in";
+                                   " mixer=" + gpuLayer.mixer + " history=" + std::to_string(gpuLayer.history);
           guard(base);
           std::vector<Layer> layers;
           layers.reserve(3);
@@ -1154,13 +1184,13 @@ int main(int argc, char **argv) {
             using K = metal::EventStep::Kind;
             for (uint32_t l = 0; l < depth; ++l) {
               if (arm == "gpu_only" || arm == "gpu_parts") {
-                gpuLayer.addDense(graph, rows); // the mixer
+                gpuLayer.addMixer(graph, rows); // the mixer
                 if (arm == "gpu_only") gpuLayer.addDense(graph, rows);
                 gpuLayer.addMoe(graph, rows);
               } else if (arm == "handoff_serial" || arm == "overlap_layer") {
                 const bool overlap = arm == "overlap_layer";
                 if (overlap && l) mark(eventA, valueA, K::Wait); // the previous layer's dense FFN
-                gpuLayer.addDense(graph, rows);                    // the mixer
+                gpuLayer.addMixer(graph, rows);                    // the mixer
                 const uint64_t ready = ++valueA, done = ++valueA;
                 mark(eventA, ready, K::Signal);
                 programs[0]->runner->enqueue(eventA, ready, done, report), ++jobs;
@@ -1171,7 +1201,7 @@ int main(int argc, char **argv) {
                   const metal::SharedEvent &event = second ? eventB : eventA;
                   uint64_t &value = second ? valueB : valueA;
                   if (l) mark(event, value, K::Wait); // this half's previous dense FFN
-                  gpuLayer.addDense(graph, half);     // the mixer
+                  gpuLayer.addMixer(graph, half);     // the mixer
                   const uint64_t ready = ++value, done = ++value;
                   mark(event, ready, K::Signal);
                   programs[second ? 2 : 1]->runner->enqueue(event, ready, done, report), ++jobs;
