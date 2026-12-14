@@ -1,5 +1,7 @@
 #include "model/Gemma4Mtp.hpp"
 
+#include "StderrLine.hpp"
+#include "metal/abi/ActStats.h"
 #include "metal/abi/QuantFormat.h"
 #include "metal/abi/Sampling.h"
 #include "model/DFlashDraft.hpp"
@@ -17,6 +19,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -250,6 +253,110 @@ std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, Weig
   return result;
 }
 
+std::unique_ptr<Gemma4MtpActStats> Gemma4MtpActStats::fromEnvironment(metal::MetalBackend &backend) {
+  const char *directory = std::getenv("SPLASH_MTP_ACTSTATS");
+  if (!directory || !*directory) return nullptr;
+  const char *language = std::getenv("SPLASH_MTP_ACTSTATS_LANG");
+  const std::string tag = language && *language ? language : "all";
+  if (tag.find_first_of("/\\") != std::string::npos || tag.starts_with("."))
+    throw std::invalid_argument("SPLASH_MTP_ACTSTATS_LANG is no file name tag: " + tag);
+  std::filesystem::create_directories(directory);
+  return std::make_unique<Gemma4MtpActStats>(backend, std::filesystem::path(directory) / ("stats-" + tag + ".safetensors"));
+}
+
+Gemma4MtpActStats::Gemma4MtpActStats(metal::MetalBackend &backend, std::filesystem::path file)
+    : backend_(backend), file_(std::move(file)) {}
+
+Gemma4MtpActStats::~Gemma4MtpActStats() {
+  try {
+    write();
+  } catch (const std::exception &error) {
+    writeStderrLine(std::string("error: MTP activation statistics not written: ") + error.what());
+  }
+}
+
+uint32_t Gemma4MtpActStats::entry(std::vector<std::string> names, uint32_t width) {
+  const uint64_t bytes = uint64_t{width} * width * sizeof(float) + sizeof(uint32_t);
+  metal::MetalBuffer sums = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, "mtp activation statistics");
+  std::memset(sums.contents(), 0, bytes);
+  entries_.push_back({std::move(names), width, std::move(sums)});
+  return static_cast<uint32_t>(entries_.size() - 1);
+}
+
+void Gemma4MtpActStats::add(metal::CommandGraph &graph, uint32_t index, const metal::MetalBuffer &input) const {
+  const Entry &entry = entries_.at(index);
+  if (input.sizeBytes() < uint64_t{entry.width} * 2) throw std::invalid_argument("activation statistics input too short");
+  constexpr uint32_t kSide = 16;
+  const uint64_t groups = (entry.width + kSide - 1) / kSide;
+  graph.add("act_stats_bf16", {input, entry.sums}, ActStatsParams{entry.width, {}}, {groups, groups, 1},
+            {kSide, kSide, 1});
+}
+
+void Gemma4MtpActStats::chainAdded() {
+  if (++chains_ % kWriteEvery == 0) write();
+}
+
+std::vector<float> Gemma4MtpActStats::products(uint32_t index) const {
+  const Entry &entry = entries_.at(index);
+  const uint32_t w = entry.width;
+  const auto *sums = static_cast<const float *>(entry.sums.contents());
+  std::vector<float> full(uint64_t{w} * w);
+  for (uint32_t i = 0; i < w; ++i)
+    for (uint32_t j = i; j < w; ++j) full[uint64_t{i} * w + j] = full[uint64_t{j} * w + i] = sums[uint64_t{i} * w + j];
+  return full;
+}
+
+uint64_t Gemma4MtpActStats::rows(uint32_t index) const {
+  const Entry &entry = entries_.at(index);
+  return static_cast<const uint32_t *>(entry.sums.contents())[uint64_t{entry.width} * entry.width];
+}
+
+void Gemma4MtpActStats::write() const {
+  struct Tensor final {
+    std::string name, dtype, shape;
+    uint64_t bytes;
+  };
+  std::vector<Tensor> tensors;
+  for (const Entry &entry : entries_)
+    for (const std::string &name : entry.names) {
+      const uint64_t w = entry.width;
+      tensors.push_back({name + ".x2", "F32", std::to_string(w), w * 4});
+      tensors.push_back({name + ".xtx", "F32", std::to_string(w) + "," + std::to_string(w), w * w * 4});
+      tensors.push_back({name + ".n", "I64", "1", 8});
+    }
+  std::string header = R"({"__metadata__":{"tool":"splash-mtp-actstats"})";
+  uint64_t offset = 0;
+  for (const Tensor &t : tensors) {
+    header += ",\"" + t.name + R"(":{"dtype":")" + t.dtype + R"(","shape":[)" + t.shape + R"(],"data_offsets":[)" +
+              std::to_string(offset) + "," + std::to_string(offset + t.bytes) + "]}";
+    offset += t.bytes;
+  }
+  header += "}";
+  header.resize((header.size() + 7) / 8 * 8, ' ');
+  const std::filesystem::path temporary = file_.string() + ".tmp";
+  std::filesystem::create_directories(file_.parent_path());
+  {
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    const uint64_t length = header.size();
+    out.write(reinterpret_cast<const char *>(&length), sizeof length);
+    out << header;
+    for (uint32_t index = 0; index < entries_.size(); ++index) {
+      const Entry &entry = entries_[index];
+      const std::vector<float> xtx = products(index);
+      std::vector<float> x2(entry.width);
+      for (uint32_t i = 0; i < entry.width; ++i) x2[i] = xtx[uint64_t{i} * entry.width + i];
+      const int64_t n = static_cast<int64_t>(rows(index));
+      for (size_t copy = 0; copy < entry.names.size(); ++copy) {
+        out.write(reinterpret_cast<const char *>(x2.data()), std::streamsize(x2.size() * 4));
+        out.write(reinterpret_cast<const char *>(xtx.data()), std::streamsize(xtx.size() * 4));
+        out.write(reinterpret_cast<const char *>(&n), sizeof n);
+      }
+    }
+    if (!out) throw std::runtime_error("cannot write " + temporary.string());
+  }
+  std::filesystem::rename(temporary, file_);
+}
+
 namespace {
 
 // The last of the target's layers whose geometry is `full`'s.
@@ -327,6 +434,21 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
   scratch_ = {shared(scratch.input, "mtp scratch input"), shared(scratch.sums, "mtp scratch sums"),
               shared(scratch.partials, "mtp scratch partials"), shared(scratch.counters, "mtp scratch counters"),
               shared(scratch.rotated, "mtp scratch rotated")};
+  stats_ = Gemma4MtpActStats::fromEnvironment(backend);
+  if (stats_) {
+    const std::string prefix(kPrefix);
+    stats_->entry({prefix + "pre_projection.weight"}, weights.preProjection.shape().inputSize);
+    stats_->entry({prefix + "post_projection.weight"}, weights.postProjection.shape().inputSize);
+    for (uint32_t index = 0; index < weights.layers.size(); ++index) {
+      const Gemma4MtpLayerWeights &layer = weights.layers[index];
+      const std::string p = prefix + "model.layers." + std::to_string(index) + ".";
+      stats_->entry({p + "self_attn.q_proj.weight"}, layer.query.shape().inputSize);
+      stats_->entry({p + "self_attn.o_proj.weight"}, layer.output.shape().inputSize);
+      stats_->entry({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, layer.mlp.gate.shape().inputSize);
+      stats_->entry({p + "mlp.down_proj.weight"}, layer.mlp.down.shape().inputSize);
+    }
+    writeStderrLine("MTP activation statistics on: " + stats_->file().string());
+  }
 }
 
 bool Gemma4MtpChain::narrow(const QwenHeadDraftLane &lane) const {
@@ -380,18 +502,26 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
   // The slot's hidden row into the input's second half, which each step
   // after the first overwrites with its own.
   ops::RowCopy::add(graph, slot.hidden, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
+  if (stats_) stats_->chainAdded();
   for (uint32_t step = 0; step < steps; ++step) {
     ops::Gemma4Ffn::addScaledEmbedding(graph, token(step), table, input_, 1, embeddingScale);
+    if (stats_) stats_->add(graph, 0, input_);
     linear_.addProjection(graph, input_, weights_.preProjection, residual_, 1, scratch_);
     for (uint32_t index = 0; index < weights_.layers.size(); ++index) {
       const bool isFull = gemma4MtpFullLayer(index);
       addLayer(graph, weights_.layers[index], isFull, kv, lane, slot, isFull ? full : sliding);
+      // The layer's inputs, which only its next layer's overwrite.
+      if (stats_) {
+        stats_->add(graph, 2 + 4 * index + 2, denseInput_);
+        stats_->add(graph, 2 + 4 * index + 3, intermediate_);
+      }
     }
     ops::Normalization::addRms(graph, residual_, weights_.finalNorm, normalized_, hidden, 1);
     linear_.addProjection(graph, normalized_, head, logits_, 1, scratch_);
     ops::Gemma4Ffn::addArgmax(graph, logits_, logitRows_, groupValues_, groupIndices_, token(step + 1),
                               narrowed ? weights_.narrowTokens : metal::MetalBuffer{});
     if (step + 1 == steps) break;
+    if (stats_) stats_->add(graph, 1, normalized_);
     linear_.addProjection(graph, normalized_, weights_.postProjection, hidden_, 1, scratch_);
     ops::RowCopy::add(graph, hidden_, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
   }
@@ -407,7 +537,9 @@ void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWe
   const std::span sequences(&lane.chunk, 1);
   const std::span pageTables(&lane.pageTables[geometry_.kvLayout.blockPage(attended)], 1);
   const ops::AttentionRows rows{laneRows_, 1};
+  const uint32_t statsEntry = 2 + 4 * static_cast<uint32_t>(&layer - weights_.layers.data());
   ops::Normalization::addRms(graph, residual_, layer.inputNorm, normalized_, hidden, 1);
+  if (stats_) stats_->add(graph, statsEntry, normalized_);
   linear_.addProjection(graph, normalized_, layer.query, packed_, 1, scratch_);
   ops::PagedAttention::addQueries(graph, packed_, layer.queryNorm, full ? slot.fullCos : slot.slidingCos,
                                   full ? slot.fullSin : slot.slidingSin, queries_, kv[attended], pageTables, sequences, rows,
@@ -417,6 +549,7 @@ void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWe
   static_cast<void>(ops::PagedAttention::addAttention(
       graph, plan, queries_, partials_, statistics_, sequences, std::span(&history, 1), rows,
       {packed_, attention_, ops::AttentionOutput::Every, scratch_, ops::LinearInput::Plain}));
+  if (stats_) stats_->add(graph, statsEntry + 1, attention_);
   linear_.addProjection(graph, attention_, layer.output, output_, 1, scratch_);
   ops::Gemma4Ffn::addInputs(graph,
                             {.attention = output_,

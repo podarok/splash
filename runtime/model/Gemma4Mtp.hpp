@@ -11,7 +11,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
+#include <string>
 #include <span>
 #include <vector>
 
@@ -60,6 +62,52 @@ inline constexpr std::string_view kGemma4MtpMarker = "language_model.mtp.pre_pro
                                                             const Gemma4Layout &target, Gemma4MtpOptions options,
                                                             std::vector<WeightFileRecord> &records);
 
+// Opt-in statistics of the inputs of the drafter's projections, for pruning
+// it (Wanda: x2, SparseGPT: xtx): SPLASH_MTP_ACTSTATS=<directory> collects
+// them, SPLASH_MTP_ACTSTATS_LANG=<tag> names the file (default "all"). Each
+// entry sums, over every row its projections take, x^T x (fp32, upper
+// triangle on the GPU) and counts the rows. write() saves
+// <directory>/stats-<tag>.safetensors: per projection, by its weight's name
+// in model-mtp.safetensors, <name>.x2 F32 [in] (the diagonal), <name>.xtx F32
+// [in, in], <name>.n I64 [1]; metadata tool=splash-mtp-actstats. A chain
+// writes it every kWriteEvery chains and when destroyed.
+class Gemma4MtpActStats final {
+public:
+  static constexpr uint64_t kWriteEvery = 10000;
+  // From the environment: none where SPLASH_MTP_ACTSTATS is unset or empty.
+  [[nodiscard]] static std::unique_ptr<Gemma4MtpActStats> fromEnvironment(metal::MetalBackend &backend);
+  Gemma4MtpActStats(metal::MetalBackend &backend, std::filesystem::path file);
+  ~Gemma4MtpActStats();
+  Gemma4MtpActStats(const Gemma4MtpActStats &) = delete;
+  Gemma4MtpActStats &operator=(const Gemma4MtpActStats &) = delete;
+
+  // An entry of rows of `width` values, saved under each of `names`; its index.
+  uint32_t entry(std::vector<std::string> names, uint32_t width);
+  // Sums row 0 of `input` (bf16) into entry `index`.
+  void add(metal::CommandGraph &graph, uint32_t index, const metal::MetalBuffer &input) const;
+  // Counts a chain; writes the file every kWriteEvery.
+  void chainAdded();
+  // The entry's x^T x, both triangles, and its rows, as the GPU has summed them so far.
+  [[nodiscard]] std::vector<float> products(uint32_t index) const;
+  [[nodiscard]] uint64_t rows(uint32_t index) const;
+  [[nodiscard]] const std::filesystem::path &file() const noexcept { return file_; }
+  [[nodiscard]] size_t entries() const noexcept { return entries_.size(); }
+  // Writes the file, through a temporary one renamed over it. Shared
+  // buffers: a command in flight may have summed part of its rows.
+  void write() const;
+
+private:
+  struct Entry final {
+    std::vector<std::string> names;
+    uint32_t width = 0;
+    metal::MetalBuffer sums; // [width][width] fp32, then a uint32 count
+  };
+  metal::MetalBackend &backend_;
+  std::filesystem::path file_;
+  std::vector<Entry> entries_;
+  uint64_t chains_ = 0;
+};
+
 // A target's chains of drafter steps (QwenHeadDraftLane), in buffers of its
 // own, which no other command may use while one runs: a command may hold a
 // chain of each of the target's lanes, whose inputs each lane's slot holds,
@@ -89,6 +137,8 @@ public:
   [[nodiscard]] std::span<const float> logits() const {
     return {static_cast<const float *>(logits_.contents()), logitRows_};
   }
+  // Its activation statistics (Gemma4MtpActStats); none unless the environment asks.
+  [[nodiscard]] Gemma4MtpActStats *actStats() const noexcept { return stats_.get(); }
 
 private:
   // A lane's inputs: its target hidden row, its first token and its query's
@@ -119,6 +169,9 @@ private:
   std::vector<metal::MetalBuffer> tokens_;
   ops::LinearScratch scratch_;
   mutable uint32_t logitRows_ = 0;
+  // Entries: pre_projection, post_projection, then a layer's query, output,
+  // gate|up (one input) and down.
+  std::unique_ptr<Gemma4MtpActStats> stats_;
 };
 
 } // namespace splash::model

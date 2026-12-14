@@ -40,8 +40,9 @@
 //   a 32-expert, 8-a-token sibling: the model's own count decodes bit for bit
 //   as its routing, 4 raw and 4 mass decode apart, 12 and 16 run, and each
 //   prints the routed experts' share of a decode cycle's GPU time.
+// - SPLASH_MTP_ACTSTATS, the drafter's activation statistics (runMtpActStats).
 //
-//   gemma4-decode METALLIB [mtp|keep|rows|experts|digest]
+//   gemma4-decode METALLIB [mtp|keep|rows|experts|digest|actstats]
 
 #include "TestCheckpoint.hpp"
 #include "engine/MemoryGovernor.hpp"
@@ -56,6 +57,7 @@
 #include "model/ModelFactory.hpp"
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/RuntimeInstrumentation.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/PagedAttention.hpp"
@@ -67,8 +69,11 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
+#include <random>
 #include <map>
 #include <cstdio>
 #include <deque>
@@ -1187,6 +1192,195 @@ int runMtp(const char *metallib) {
   return failures;
 }
 
+// SPLASH_MTP_ACTSTATS (model::Gemma4MtpActStats): the drafter's projection
+// inputs' x^T x, its diagonal x2 and the row count n.
+// - The kernel against a double CPU reference on random bf16 rows of 1024 and
+//   300 values, 37 rows in one command: each value within 1e-5 of the sum of
+//   its terms' magnitudes (fp32 sums of 37 exact products err by < 37 * 2^-24
+//   of it); n exactly 37. The written file, read back by SafetensorsCheckpoint,
+//   holds x2, xtx and n of each name in their dtypes, shapes and values, and
+//   the metadata tool=splash-mtp-actstats.
+// - Unset, a chain has no statistics (no buffers) and its graph's dispatches
+//   are those it has without them; set, one dispatch more a projection input a
+//   step, the drafted tokens unchanged, each entry's n the rows its
+//   projection took (post_projection one step fewer), and a one-step chain's
+//   pre_projection sums of the hidden half are the hidden row's products exactly.
+int runMtpActStats(const char *metallib) {
+  int failures = 0;
+  const auto fail = [&](const std::string &message) {
+    std::printf("FAILED: MTP activation statistics %s\n", message.c_str());
+    ++failures;
+  };
+  const std::filesystem::path directory =
+      std::filesystem::temp_directory_path() / ("gemma4-decode-test-" + std::to_string(getpid()) + "-actstats");
+  std::filesystem::remove_all(directory);
+  const auto readBack = [&](const std::filesystem::path &file, const std::string &name, uint32_t width,
+                            const std::vector<float> &xtx, uint64_t n) {
+    const std::filesystem::path alone = directory / ("read-" + file.stem().string());
+    std::filesystem::create_directories(alone);
+    std::filesystem::copy_file(file, alone / file.filename(), std::filesystem::copy_options::overwrite_existing);
+    const model::SafetensorsCheckpoint checkpoint(alone);
+    const model::SourceTensor *x2 = checkpoint.find(name + ".x2"), *products = checkpoint.find(name + ".xtx"),
+                              *rows = checkpoint.find(name + ".n");
+    if (!x2 || !products || !rows || x2->dtype != "F32" || x2->shape != std::vector<uint64_t>{width} ||
+        products->dtype != "F32" || products->shape != std::vector<uint64_t>{width, width} || rows->dtype != "I64" ||
+        rows->shape != std::vector<uint64_t>{1})
+      return fail(name + ": the file lacks x2, xtx or n in their dtypes and shapes");
+    std::vector<float> readX2(width), readXtx(uint64_t{width} * width);
+    int64_t readN = 0;
+    x2->read(0, {reinterpret_cast<uint8_t *>(readX2.data()), readX2.size() * 4});
+    products->read(0, {reinterpret_cast<uint8_t *>(readXtx.data()), readXtx.size() * 4});
+    rows->read(0, {reinterpret_cast<uint8_t *>(&readN), 8});
+    bool diagonal = true;
+    for (uint32_t i = 0; i < width; ++i) diagonal = diagonal && readX2[i] == xtx[uint64_t{i} * width + i];
+    if (readXtx != xtx || !diagonal || readN != static_cast<int64_t>(n))
+      fail(name + ": the file's values are not the sums");
+    std::ifstream raw(file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(raw)), std::istreambuf_iterator<char>());
+    if (text.find(R"("__metadata__":{"tool":"splash-mtp-actstats"})") == std::string::npos)
+      fail("the file's metadata names no tool=splash-mtp-actstats");
+  };
+
+  // The kernel against the CPU.
+  {
+    metal::MetalBackend backend(metallib);
+    model::Gemma4MtpActStats stats(backend, directory / "stats-op.safetensors");
+    const std::vector<uint32_t> widths{1024, 300};
+    for (const uint32_t width : widths) stats.entry({"w" + std::to_string(width)}, width);
+    constexpr uint32_t kRows = 37;
+    std::mt19937 random(53);
+    std::normal_distribution<double> normal(0.0, 1.5);
+    std::vector<std::vector<double>> rows(kRows, std::vector<double>(widths[0]));
+    metal::CommandGraph graph;
+    for (std::vector<double> &row : rows) {
+      metal::MetalBuffer buffer = backend.allocateBuffer(row.size() * 2, metal::BufferStorage::Shared, {});
+      auto *bits = static_cast<uint16_t *>(buffer.contents());
+      for (size_t i = 0; i < row.size(); ++i) {
+        bits[i] = bf16Bits(normal(random));
+        row[i] = bf16(std::bit_cast<float>(uint32_t{bits[i]} << 16));
+      }
+      for (uint32_t entry = 0; entry < widths.size(); ++entry) stats.add(graph, entry, buffer);
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    for (uint32_t entry = 0; entry < widths.size(); ++entry) {
+      const uint32_t w = widths[entry];
+      const std::vector<float> gpu = stats.products(entry);
+      double worst = 0.0;
+      for (uint32_t i = 0; i < w; ++i)
+        for (uint32_t j = 0; j < w; ++j) {
+          double sum = 0.0, magnitude = 0.0;
+          for (const std::vector<double> &row : rows) {
+            sum += row[i] * row[j];
+            magnitude += std::abs(row[i] * row[j]);
+          }
+          worst = std::max(worst, std::abs(gpu[uint64_t{i} * w + j] - sum) / std::max(magnitude, 1e-30));
+        }
+      std::printf("MTP activation statistics %u wide, %u rows: worst error %.3g of the terms' magnitude, n %llu\n", w,
+                  kRows, worst, static_cast<unsigned long long>(stats.rows(entry)));
+      if (!(worst <= 1e-5)) fail(std::to_string(w) + " wide: x^T x off the CPU reference");
+      if (stats.rows(entry) != kRows) fail(std::to_string(w) + " wide: n is not the rows summed");
+    }
+    stats.write();
+    for (uint32_t entry = 0; entry < widths.size(); ++entry)
+      readBack(stats.file(), "w" + std::to_string(widths[entry]), widths[entry], stats.products(entry), kRows);
+  }
+
+  // A chain with and without them.
+  Harness base(metallib, {}, false, "-actstats-base");
+  const model::Gemma4Layout target = base.layoutOf();
+  const Drafter seededDrafter = drafter(target, 77, [](const std::string &, uint64_t, uint64_t) {
+    return std::optional<double>{};
+  }, 0.5);
+  Harness harness(metallib, tensors(seededDrafter), false, "-mtp-actstats");
+  const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
+  if (!gemma.mtp) {
+    fail("drafter not loaded");
+    return failures;
+  }
+  const std::unique_ptr<model::Runtime> runtime = harness.runtime();
+  model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
+  geometry.kvLayout = harness.pages().layout();
+  bool checked = false;
+  const auto check = [&](uint64_t id, uint64_t position, const Decoded &) {
+    if (checked) return;
+    checked = true;
+    std::vector<uint16_t> hidden(target.hiddenSize);
+    std::vector<double> hiddenValues(target.hiddenSize);
+    for (uint32_t i = 0; i < target.hiddenSize; ++i) {
+      hiddenValues[i] = bf16(std::sin(0.37 * i + 1.0) * 1.5);
+      hidden[i] = bf16Bits(hiddenValues[i]);
+    }
+    const std::vector<metal::MetalBuffer> tables = model::RuntimeInstrumentation::lanePageTables(*runtime, id);
+    const auto draft = [&](const model::Gemma4MtpChain &chain, size_t &dispatches) {
+      metal::CommandGraph graph;
+      chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                {.token = 11,
+                 .hidden = hidden,
+                 .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
+                 .pageTables = tables});
+      dispatches = graph.dispatches().size();
+      static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
+      return chain.tokens();
+    };
+    const uint32_t depth = gemma.mtp->depth;
+    ::unsetenv("SPLASH_MTP_ACTSTATS");
+    size_t offDispatches = 0, onDispatches = 0;
+    const model::Gemma4MtpChain off(harness.backend(), *gemma.mtp, geometry, harness.operators());
+    if (off.actStats()) fail("a chain without SPLASH_MTP_ACTSTATS has statistics");
+    const std::vector<uint32_t> offTokens = draft(off, offDispatches);
+    ::setenv("SPLASH_MTP_ACTSTATS", directory.c_str(), 1);
+    ::setenv("SPLASH_MTP_ACTSTATS_LANG", "chain", 1);
+    {
+      const model::Gemma4MtpChain on(harness.backend(), *gemma.mtp, geometry, harness.operators());
+      model::Gemma4MtpActStats *stats = on.actStats();
+      if (!stats || stats->entries() != 2 + 4 * model::kGemma4MtpLayers) {
+        fail("a chain under SPLASH_MTP_ACTSTATS has no statistics of each projection input");
+      } else {
+        if (draft(on, onDispatches) != offTokens) fail("statistics change the drafted tokens");
+        const size_t extra = size_t{depth} * (1 + 4 * model::kGemma4MtpLayers) + (depth - 1);
+        std::printf("MTP activation statistics: a chain of %u steps, %zu dispatches without, %zu with\n", depth,
+                    offDispatches, onDispatches);
+        if (onDispatches != offDispatches + extra) fail("not one dispatch a projection input a step");
+        for (uint32_t entry = 0; entry < stats->entries(); ++entry)
+          if (stats->rows(entry) != (entry == 1 ? depth - 1 : depth))
+            fail("entry " + std::to_string(entry) + "'s n is not the rows its projection took");
+        stats->write();
+        const std::string layer = drafterLayer(model::kGemma4MtpLayers - 1, "mlp.");
+        readBack(stats->file(), layer + "up_proj.weight", kDrafterHidden, stats->products(2 + 4 * 3 + 2), depth);
+        readBack(stats->file(), layer + "gate_proj.weight", kDrafterHidden, stats->products(2 + 4 * 3 + 2), depth);
+        readBack(stats->file(), layer + "down_proj.weight", kDrafterIntermediate, stats->products(2 + 4 * 3 + 3),
+                 depth);
+        readBack(stats->file(), drafterName("post_projection.weight"), kDrafterHidden, stats->products(1),
+                 depth - 1);
+      }
+    }
+    ::setenv("SPLASH_MTP_ACTSTATS_LANG", "one-step", 1);
+    model::Gemma4MtpWeights one = *gemma.mtp;
+    one.depth = 1;
+    {
+      const model::Gemma4MtpChain chain(harness.backend(), one, geometry, harness.operators());
+      size_t dispatches = 0;
+      static_cast<void>(draft(chain, dispatches));
+      const std::vector<float> products = chain.actStats()->products(0);
+      const uint32_t w = 2 * target.hiddenSize, half = target.hiddenSize;
+      bool exact = chain.actStats()->rows(0) == 1;
+      for (uint32_t i = 0; i < half; ++i)
+        for (uint32_t j = 0; j < half; ++j)
+          exact = exact && products[uint64_t{half + i} * w + half + j] == static_cast<float>(hiddenValues[i] * hiddenValues[j]);
+      if (!exact) fail("a one-step chain's pre_projection sums are not its hidden row's products");
+    }
+    ::unsetenv("SPLASH_MTP_ACTSTATS");
+    ::unsetenv("SPLASH_MTP_ACTSTATS_LANG");
+    if (!std::filesystem::exists(directory / "stats-one-step.safetensors"))
+      fail("a destroyed chain wrote no statistics");
+  };
+  static_cast<void>(harness.decode(*runtime, std::vector<Request>{{novel(48, base.vocabulary(), 11)}},
+                                   Rows::Anchors, 8, check));
+  if (!checked) fail("no decode reached the check");
+  std::filesystem::remove_all(directory);
+  return failures;
+}
+
 // --output-keep-list: the target's head holds the listed tokens' rows alone.
 int runOutputKeep(const char *metallib) {
   int failures = 0;
@@ -1935,8 +2129,9 @@ int main(int argc, char **argv) {
   @autoreleasepool {
     try {
       const std::string_view only = argc == 3 ? argv[2] : "";
-      if (argc != 2 && only != "mtp" && only != "keep" && only != "rows" && only != "experts" && only != "digest") {
-        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|digest]\n";
+      if (argc != 2 && only != "mtp" && only != "keep" && only != "rows" && only != "experts" && only != "digest" &&
+          only != "actstats") {
+        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|digest|actstats]\n";
         return 2;
       }
       if (only == "digest") {
@@ -1954,7 +2149,9 @@ int main(int argc, char **argv) {
       if (all || only == "rows") std::printf("gemma4-decode last rows: %d failures\n", rows);
       const int experts = all || only == "experts" ? runExperts(argv[1]) : 0;
       if (all || only == "experts") std::printf("gemma4-decode served experts: %d failures\n", experts);
-      return (all ? run(argv[1]) : 0) || mtp || keep || rows || experts ? 1 : 0;
+      const int actstats = all || only == "actstats" ? runMtpActStats(argv[1]) : 0;
+      if (all || only == "actstats") std::printf("gemma4-decode MTP activation statistics: %d failures\n", actstats);
+      return (all ? run(argv[1]) : 0) || mtp || keep || rows || experts || actstats ? 1 : 0;
     } catch (const std::exception &error) {
       std::cerr << "gemma4-decode: " << error.what() << '\n';
       return 1;
