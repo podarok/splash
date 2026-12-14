@@ -675,7 +675,7 @@ int main(int argc, char **argv) {
     }
     const bool rounds = std::string(argv[3]) == "rounds", recheck = std::string(argv[3]) == "recheck",
                prefillSplit = std::string(argv[3]) == "prefill", pipe = std::string(argv[3]) == "pipe",
-               realFfn = std::string(argv[3]) == "realffn";
+               realFfn = std::string(argv[3]) == "realffn", fp16Stats = std::string(argv[3]) == "fp16stats";
     // resident<N>: N programs of the first candidate compiled and kept loaded (PF-R4 / S4).
     const uint32_t residentCount = std::string(argv[3]).rfind("resident", 0) == 0
                                        ? uint32_t(std::stoul(std::string(argv[3]).substr(8)))
@@ -683,7 +683,7 @@ int main(int argc, char **argv) {
     // chain<N>: the alone phase also times N calls chained by the shared event (no split).
     const uint32_t chainDepth =
         std::string(argv[3]).rfind("chain", 0) == 0 ? uint32_t(std::stoul(std::string(argv[3]).substr(5))) : 0;
-    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !prefillSplit && !pipe && !realFfn && !residentCount && !chainDepth;
+    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !prefillSplit && !pipe && !realFfn && !fp16Stats && !residentCount && !chainDepth;
     std::vector<Mode> aloneModes;
     for (const std::string &name : split(argv[2])) {
       const auto mode = modeNamed(name);
@@ -1327,6 +1327,63 @@ int main(int argc, char **argv) {
                  " verdict=ok");
           for (auto &p : programs) purge(*p->program);
         }
+        candidates.clear();
+      }
+      if (fp16Stats) {
+        // P56 RW2 (level 1, read-only): what BF16 -> FP16 does to each BF16 tensor whose name starts with a filter
+        // (default the drafter's, language_model.mtp.) of SPLIT_REAL_TARGET: values past fp16's 65,504 (overflow),
+        // nonzero values that round to 0 (below 2^-25) or to subnormals (below 2^-14), the largest magnitude, and the
+        // round trip's relative RMS error over the tensor. Control first: known values with a known answer.
+        struct Count final {
+          uint64_t values = 0, overflow = 0, zeroed = 0, subnormal = 0;
+          double peak = 0, err = 0, ref = 0;
+          void add(float v) {
+            ++values;
+            const float a = std::fabs(v);
+            peak = std::max(peak, double(a));
+            if (a > 65504.0f) ++overflow;
+            else if (a != 0 && a < 0x1p-25f) ++zeroed;
+            else if (a != 0 && a < 0x1p-14f) ++subnormal;
+            const double back = a > 65504.0f ? double(v) : double(float(_Float16(v)));
+            err += (back - v) * (back - v), ref += double(v) * v;
+          }
+        };
+        Count control;
+        for (const float v : {70000.0f, 1e-9f, 1e-6f, 1.0f, -0.5f}) control.add(v);
+        const bool controlOk = control.overflow == 1 && control.zeroed == 1 && control.subnormal == 1;
+        emit("event=fp16_control " + tag + " overflow=" + std::to_string(control.overflow) + " zeroed=" +
+             std::to_string(control.zeroed) + " subnormal=" + std::to_string(control.subnormal) +
+             " want=1,1,1 verdict=" + (controlOk ? "ok" : "INVALID(control)"));
+        if (!controlOk) throw std::runtime_error("fp16 control failed");
+        model::SafetensorsCheckpoint checkpoint(GpuLayer::env(
+            "SPLIT_REAL_TARGET", "/var/www/splash-gemma4-next7-snap/install/models/.resolved/"
+                                 "eddc38e398f4dea052361b45ef54c024cce043bc1cd97b3a8b6cf3cbc131e857/target"));
+        Count all;
+        uint32_t tensors = 0;
+        for (const std::string &prefix : filters.empty() ? std::vector<std::string>{"language_model.mtp."} : filters)
+          for (const std::string &name : checkpoint.names(prefix)) {
+            const model::SourceTensor &t = checkpoint.require(name);
+            if (t.dtype != "BF16") continue;
+            std::vector<uint8_t> bytes(t.bytes);
+            t.read(0, bytes);
+            Count c;
+            for (uint64_t i = 0; i + 1 < bytes.size(); i += 2) {
+              const uint32_t bits = uint32_t(bytes[i] | bytes[i + 1] << 8) << 16;
+              float v;
+              std::memcpy(&v, &bits, 4);
+              c.add(v), all.add(v);
+            }
+            ++tensors;
+            emit("event=fp16_tensor " + tag + " name=" + name + " values=" + std::to_string(c.values) +
+                 " overflow=" + std::to_string(c.overflow) + " zeroed=" + std::to_string(c.zeroed) + " subnormal=" +
+                 std::to_string(c.subnormal) + " abs_max=" + fmt(c.peak, 4) + " round_trip_rel_rms=" +
+                 fmt(std::sqrt(c.err / std::max(c.ref, 1e-30)), 8) + " verdict=ok");
+          }
+        emit("event=fp16_summary " + tag + " tensors=" + std::to_string(tensors) + " values=" +
+             std::to_string(all.values) + " overflow=" + std::to_string(all.overflow) + " zeroed=" +
+             std::to_string(all.zeroed) + " subnormal=" + std::to_string(all.subnormal) + " abs_max=" +
+             fmt(all.peak, 4) + " round_trip_rel_rms=" + fmt(std::sqrt(all.err / std::max(all.ref, 1e-30)), 8) +
+             " verdict=ok");
         candidates.clear();
       }
       if (realFfn) {
