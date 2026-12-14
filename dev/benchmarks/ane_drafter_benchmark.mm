@@ -312,7 +312,7 @@ int main(int argc, char **argv) {
       for (const Case &c : cases) {
         if (!purgeOnly && !resourcesOk()) {
           emit("event=guard " + tag + " next_case=" + c.name() + " " + resources() +
-               " min_disk_free_gib=12 min_swap_free_gib=1 verdict=INVALID(resources)");
+               " " + kResourceFloors + " verdict=INVALID(resources)");
           stopped = true;
           break;
         }
@@ -320,7 +320,7 @@ int main(int argc, char **argv) {
                                  (c.tiny ? "tiny" : "drafter") + " head=" + headName(c.head) + " rows=" +
                                  std::to_string(c.rows);
         emit("event=progress " + tag + " " + head + " phase=build done=" + std::to_string(done) + " total=" +
-             std::to_string(cases.size()));
+             std::to_string(cases.size()) + " " + resources());
         Drafter d = build(backend, c, c.seed);
         const uint64_t footprint0 = ownFootprint(), wired0 = wiredBytes(), aned0 = anedResident();
         emit("event=progress " + tag + " " + head + " phase=compile chunks=" + std::to_string(d.chunks) +

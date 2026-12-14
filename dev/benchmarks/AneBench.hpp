@@ -60,12 +60,40 @@ std::string fmt(double value, int digits = 3) {
   return text;
 }
 
-// Free space on the data volume (where the service keeps compiled programs and the engine its SSD cache) and free
-// swap, in GiB; a sweep stops before a case once either falls below its floor.
+// Free space on the data volume (where the service keeps compiled programs and the engine its SSD cache) in GiB,
+// and the system-wide free memory percentage memory_pressure reports (swap stays used until its pages are touched,
+// so free swap does not gauge pressure); a sweep stops before a case once either falls below its floor. The engine's
+// KV cache on disk is logged beside them, so that a movement of free space can be told from the engine's.
 inline double diskFreeGib() {
   struct statfs stats{};
   if (statfs("/var/www", &stats) != 0) return 0;
   return double(stats.f_bavail) * double(stats.f_bsize) / double(1ull << 30);
+}
+// The first integer of a command's output after `marker`, or -1.
+inline double commandNumber(const char *command, const char *marker) {
+  FILE *pipe = popen(command, "r");
+  if (!pipe) return -1;
+  std::string output;
+  char buffer[512];
+  while (std::fgets(buffer, sizeof buffer, pipe)) output += buffer;
+  pclose(pipe);
+  const size_t at = output.find(marker);
+  if (at == std::string::npos) return -1;
+  return std::strtod(output.c_str() + at + std::strlen(marker), nullptr);
+}
+inline double memoryFreePercent() {
+  return commandNumber("/usr/bin/memory_pressure -Q 2>/dev/null", "memory free percentage:");
+}
+inline double engineCacheGib() {
+  const char *home = std::getenv("HOME");
+  if (!home) return -1;
+  const std::string command = "/usr/bin/du -sk \"" + std::string(home) + "/.omlx/cache/splash\" 2>/dev/null";
+  FILE *pipe = popen(command.c_str(), "r");
+  if (!pipe) return -1;
+  unsigned long long kib = 0;
+  const bool read = std::fscanf(pipe, "%llu", &kib) == 1;
+  pclose(pipe);
+  return read ? double(kib) / double(1ull << 20) : -1;
 }
 inline double swapFreeGib() {
   xsw_usage usage{};
@@ -74,9 +102,11 @@ inline double swapFreeGib() {
   return double(usage.xsu_avail) / double(1ull << 30);
 }
 inline std::string resources() {
-  return "disk_free_gib=" + fmt(diskFreeGib(), 2) + " swap_free_gib=" + fmt(swapFreeGib(), 2);
+  return "disk_free_gib=" + fmt(diskFreeGib(), 2) + " memory_free_pct=" + fmt(memoryFreePercent(), 0) +
+         " swap_free_gib=" + fmt(swapFreeGib(), 2) + " engine_kv_cache_gib=" + fmt(engineCacheGib(), 2);
 }
-inline bool resourcesOk() { return diskFreeGib() >= 12.0 && swapFreeGib() >= 1.0; }
+constexpr const char *kResourceFloors = "min_disk_free_gib=12 min_memory_free_pct=12 min_swap_free_gib=0.3";
+inline bool resourcesOk() { return diskFreeGib() >= 12.0 && memoryFreePercent() >= 12.0 && swapFreeGib() >= 0.3; }
 
 // Has the service delete `program`'s kept compilation, which holds its constants on disk: a sweep of programs with
 // hundreds of MiB of constants each otherwise fills the disk (round 2 took 15 GB in 26 programs).

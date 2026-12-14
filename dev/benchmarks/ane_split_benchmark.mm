@@ -394,7 +394,7 @@ int main(int argc, char **argv) {
       const auto guard = [&](const std::string &next) {
         if (resourcesOk()) return;
         emit("event=guard " + tag + " next=\"" + next + "\" " + resources() +
-             " min_disk_free_gib=12 min_swap_free_gib=1 verdict=INVALID(resources)");
+             " " + kResourceFloors + " verdict=INVALID(resources)");
         throw std::runtime_error("resources below the guard's floors");
       };
       const auto ident = [](std::string text) {
@@ -409,7 +409,7 @@ int main(int argc, char **argv) {
             const std::string head = "phase=alone candidate=" + name + " mode=" + mode.name() + " rows=" +
                                      std::to_string(rows);
             guard(head);
-            emit("event=progress " + tag + " " + head + " step=" + std::to_string(++step));
+            emit("event=progress " + tag + " " + head + " step=" + std::to_string(++step) + " " + resources());
             Layer L = build(backend, candidate(name, 1.0), mode, rows, 0x5eed1000ull + step,
                             "alone_" + ident(name) + "_" + ident(mode.name()) + "_r" + std::to_string(rows) + "_rev" +
                                 std::to_string(kSplitToolRev));
@@ -447,7 +447,7 @@ int main(int argc, char **argv) {
           for (const uint32_t percent : kSharesPercent) {
             const std::string head = base + " share_pct=" + std::to_string(percent);
             guard(head);
-            emit("event=progress " + tag + " " + head + " step=" + std::to_string(++step));
+            emit("event=progress " + tag + " " + head + " step=" + std::to_string(++step) + " " + resources());
             Layer L = build(backend, candidate(name, percent / 100.0), *splitMode, rows, 0x5eed2000ull + step,
                             "split_" + ident(name) + "_" + ident(splitMode->name()) + "_r" + std::to_string(rows) + "_p" +
                                 std::to_string(percent) + "_rev" + std::to_string(kSplitToolRev));
