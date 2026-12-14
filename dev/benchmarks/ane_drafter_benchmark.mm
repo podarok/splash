@@ -18,8 +18,9 @@
 //   lut<bits>-t, -g64     indices into an fp16 LUT, per tensor (t) or per 64 output rows, constexpr_lut_to_dense
 //   sparse<pct>[-s24]     constexpr_sparse_to_dense with that share of random zeros (s24: a 2:4 mask)
 //   lowrank<d>            each matrix as fp16 factors A (out x in/d) B (in/d x in)
-//   lookup<bits>-g, -ga   1/2-bit weights by table lookup: per group of 4 inputs a matmul tables the partial sums,
-//                         gather (g) or gather_along_axis (ga) picks them by the weights' uint8 codes, reduce_sum
+//   lookup<bits>-g, -ga,  1/2-bit weights by table lookup: per group of 4 inputs (-grp<n>: n) a matmul tables the
+//   -oh[-grp<n>]          partial sums; gather (g) or gather_along_axis (ga) picks them by the weights' uint8 codes
+//                         and reduce_sum adds them, or (oh) a matmul with a constant sparse one-hot matrix does both
 //   <mode>-a8             int8 activations: AneFfn's per-token quantize/dequantize before every matmul, the token's
 //                         scale after it (the control's reference quantizes the same way; the extra error against
 //                         the fp32 reference is logged apart)
@@ -36,7 +37,7 @@
 
 namespace {
 
-constexpr uint32_t kToolRev = 3;
+constexpr uint32_t kToolRev = 4;
 
 struct Dims final {
   uint32_t input, hidden, q, ffn, post, blocks;
@@ -80,16 +81,21 @@ struct Drafter final {
   }
 };
 
-// Lookup weights (T-MAC / LUT-GEMM style): `bits`-bit codes in groups of kLookupGroup inputs, one uint8 index per
-// output and group naming the group's codes, and the table matrix `<name>_lm` [2^(group bits), group] whose row t
-// holds the weights the index t stands for. Indices `<name>_li`: [1, groups, n] for gather, [1, groups, n, rows] for
-// gather_along_axis.
-constexpr uint32_t kLookupGroup = 4;
+// Lookup weights (T-MAC / LUT-GEMM style): `bits`-bit codes in groups of mode.group inputs (the input zero-padded to
+// a whole number of groups), one index per output and group naming the group's codes, and the table matrix
+// `<name>_lm` [2^(group bits), group] whose row t holds the weights the index t stands for. Indices `<name>_li`:
+// uint8 [1, groups, n] for gather, [1, groups, n, rows] for gather_along_axis. One-hot: per chunk of at most
+// kMostRows table channels (groupsPerChunk groups), `<name>_oh<c>` [n, chunk groups x table] with one 1 per output
+// and group, constexpr_sparse_to_dense.
+uint32_t lookupTable(const Mode &mode) { return 1u << (mode.group * mode.bits); }
+uint32_t lookupGroups(const Mode &mode, uint32_t k) { return (k + mode.group - 1) / mode.group; }
+uint32_t groupsPerChunk(const Mode &mode) { return kMostRows / lookupTable(mode); }
 Matrix lookupMatrix(const std::string &name, uint32_t n, uint32_t k, const Mode &mode, uint32_t rows, uint64_t &seed,
                     Blob &blob) {
   Matrix m;
   m.name = name, m.n = n, m.k = k;
-  const uint32_t g = kLookupGroup, groups = k / g, table = 1u << (g * mode.bits), mask = (1u << mode.bits) - 1;
+  const uint32_t g = mode.group, groups = lookupGroups(mode, k), table = lookupTable(mode),
+                 mask = (1u << mode.bits) - 1;
   // 1-bit: -1, +1; 2-bit: -1.5, -0.5, 0.5, 1.5 (RMS 1.118).
   const float scale = 1.7f / std::sqrt(float(k)) / (mode.bits == 1 ? 1.0f : 1.118f);
   const auto value = [&](uint32_t code) {
@@ -99,19 +105,41 @@ Matrix lookupMatrix(const std::string &name, uint32_t n, uint32_t k, const Mode 
   for (uint32_t t = 0; t < table; ++t)
     for (uint32_t j = 0; j < g; ++j) lut[t * g + j] = value((t >> (mode.bits * j)) & mask);
   const uint32_t copies = mode.grouped ? rows : 1;
-  std::vector<uint8_t> indices(uint64_t{groups} * n * copies);
+  std::vector<uint8_t> codes(uint64_t{groups} * n); // [group][row]
   m.dense.resize(uint64_t{n} * k);
   for (uint32_t group = 0; group < groups; ++group)
     for (uint32_t row = 0; row < n; ++row) {
       const uint8_t index = uint8_t(splitmix(seed) & (table - 1));
-      for (uint32_t c = 0; c < copies; ++c) indices[(uint64_t{group} * n + row) * copies + c] = index;
-      for (uint32_t j = 0; j < g; ++j) m.dense[uint64_t{row} * k + group * g + j] = lut[index * g + j];
+      codes[uint64_t{group} * n + row] = index;
+      for (uint32_t j = 0; j < g && group * g + j < k; ++j)
+        m.dense[uint64_t{row} * k + group * g + j] = lut[index * g + j];
     }
   m.definition.push_back(blobConst("fp16", dims(table, g), name + "_lm", blob.add(lut)));
+  m.bytes = 2ull * lut.size();
+  if (mode.oneHot) {
+    const uint32_t per = groupsPerChunk(mode);
+    for (uint32_t first = 0, c = 0; first < groups; first += per, ++c) {
+      const uint32_t count = std::min(per, groups - first), width = count * table;
+      std::vector<uint8_t> bits(uint64_t{n} * width, 0);
+      for (uint32_t row = 0; row < n; ++row)
+        for (uint32_t q = 0; q < count; ++q) bits[uint64_t{row} * width + q * table + codes[uint64_t{first + q} * n + row]] = 1;
+      const std::vector<_Float16> ones(uint64_t{n} * count, _Float16(1));
+      const std::string oh = name + "_oh" + std::to_string(c);
+      m.definition.push_back(blobConst("uint1", dims(n, width), oh + "m", blob.addPacked(bits, 1, kUInt1)));
+      m.definition.push_back(blobConst("fp16", "[" + std::to_string(ones.size()) + "]", oh + "v", blob.add(ones)));
+      m.definition.push_back(f16t(n, width) + " " + oh + " = constexpr_sparse_to_dense(nonzero_data = " + oh +
+                             "v, mask = " + oh + "m)");
+      m.bytes += (bits.size() + 7) / 8 + 2ull * ones.size();
+    }
+    return m;
+  }
+  std::vector<uint8_t> indices(codes.size() * copies);
+  for (size_t i = 0; i < codes.size(); ++i)
+    for (uint32_t c = 0; c < copies; ++c) indices[i * copies + c] = codes[i];
   const std::string shape = "[1, " + std::to_string(groups) + ", " + std::to_string(n) +
                             (mode.grouped ? ", " + std::to_string(rows) : std::string()) + "]";
   m.definition.push_back(blobConst("uint8", shape, name + "_li", blob.add(indices.data(), indices.size(), kUInt8)));
-  m.bytes = indices.size() + 2ull * lut.size();
+  m.bytes += indices.size();
   return m;
 }
 
@@ -189,16 +217,52 @@ Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
     }
     const Matrix &m = *byName.at(weights);
     if (mode.kind == Mode::Lookup) {
-      const uint32_t groups = m.k / kLookupGroup, table = 1u << (kLookupGroup * mode.bits);
-      const std::string G = std::to_string(groups), N = std::to_string(m.n), r = std::to_string(R), p = out + "_k";
-      const auto t4 = [&](const std::string &a, const std::string &b) {
-        return "tensor<fp16, [1, " + G + ", " + a + ", " + b + "]> ";
+      const uint32_t g = mode.group, groups = lookupGroups(mode, m.k), table = lookupTable(mode);
+      const std::string G = std::to_string(groups), N = std::to_string(m.n), r = std::to_string(R), p = out + "_k",
+                        gs = std::to_string(g), T = std::to_string(table);
+      std::string in = x;
+      if (groups * g != m.k) { // zero-pad the input to whole groups
+        in = p + "pad";
+        line(f16t(uint64_t{groups} * g, R) + " " + in + " = pad(x = " + x + ", pad = tensor<int32, [8]>([0, 0, 0, 0, 0, " +
+             std::to_string(groups * g - m.k) + ", 0, 0]), mode = string(\"constant\"), constant_val = fp16(0))");
+      }
+      const auto tg = [&](const std::string &groupCount, const std::string &a) {
+        return "tensor<fp16, [1, " + groupCount + ", " + a + ", " + r + "]> ";
       };
-      line(t4(std::to_string(kLookupGroup), r) + p + "x = reshape(x = " + x + ", shape = tensor<int32, [4]>([1, " + G +
-           ", " + std::to_string(kLookupGroup) + ", " + r + "]))");
-      line(t4(std::to_string(table), r) + p + "t = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " +
-           weights + "_lm, y = " + p + "x)");
-      line(t4(N, r) + p + "g = " +
+      if (mode.oneHot) {
+        const uint32_t per = groupsPerChunk(mode), chunks = (groups + per - 1) / per;
+        std::string sum;
+        for (uint32_t first = 0, c = 0; first < groups; first += per, ++c) {
+          const uint32_t count = std::min(per, groups - first);
+          const std::string q = p + std::to_string(c), C = std::to_string(count);
+          line(f16t(uint64_t{count} * g, R) + " " + q + "s = slice_by_size(x = " + in +
+               ", begin = tensor<int32, [4]>([0, 0, " + std::to_string(uint64_t{first} * g) +
+               ", 0]), size = tensor<int32, [4]>([1, 1, " + std::to_string(uint64_t{count} * g) + ", " + r + "]))");
+          line(tg(C, gs) + q + "x = reshape(x = " + q + "s, shape = tensor<int32, [4]>([1, " + C + ", " + gs + ", " + r +
+               "]))");
+          line(tg(C, T) + q + "t = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + weights +
+               "_lm, y = " + q + "x)");
+          line(f16t(uint64_t{count} * table, R) + " " + q + "f = reshape(x = " + q +
+               "t, shape = tensor<int32, [4]>([1, 1, " + std::to_string(uint64_t{count} * table) + ", " + r + "]))");
+          // One chunk: its product is the output; more: the partial products summed, the last sum the output.
+          const std::string part = chunks == 1 ? out : q + "y";
+          line(f16t(m.n, R) + " " + part + " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " +
+               weights + "_oh" + std::to_string(c) + ", y = " + q + "f)");
+          if (c == 0) {
+            sum = part;
+            continue;
+          }
+          const std::string next = c + 1 == chunks ? out : q + "sum";
+          line(f16t(m.n, R) + " " + next + " = add(x = " + sum + ", y = " + part + ")");
+          sum = next;
+        }
+        return;
+      }
+      line(tg(G, gs) + p + "x = reshape(x = " + in + ", shape = tensor<int32, [4]>([1, " + G + ", " + gs + ", " + r +
+           "]))");
+      line(tg(G, T) + p + "t = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + weights +
+           "_lm, y = " + p + "x)");
+      line(tg(G, N) + p + "g = " +
            (mode.grouped ? "gather_along_axis(x = " + p + "t, indices = " + weights + "_li, axis = int32(2)"
                          : "gather(x = " + p + "t, indices = " + weights + "_li, axis = int32(2), batch_dims = int32(2)") +
            ", validate_indices = bool(false))");

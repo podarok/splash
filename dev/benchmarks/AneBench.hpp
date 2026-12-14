@@ -178,21 +178,34 @@ struct Mode final {
   enum Kind { Surf, ConstFp16, Shift, Lut, Sparse, ConstInt8, LowRank, Lookup } kind;
   uint32_t bits = 16;
   bool isSigned = false, grouped = false; // Sparse: grouped = 2:4 structured mask
-  uint32_t zeroPercent = 0;               // Sparse: the share of zero weights
+  double zeroPercent = 0;                 // Sparse: the share of zero weights
   // int8 activations: each projection's input rows quantized per token to int8 and dequantized before the matmul,
   // AneFfn's W8A8 pattern (quantize, dequantize by 1/128, the token's scale after the matmul).
   bool a8 = false;
   uint32_t rank = 0; // LowRank: the divisor of the input width
+  // Lookup: inputs per group, and oneHot: the gather replaced by a matmul with a constant one-hot matrix (one 1 per
+  // output and group) stored as constexpr_sparse_to_dense.
+  uint32_t group = 4;
+  bool oneHot = false;
   std::string base() const {
     switch (kind) {
     case LowRank: return "lowrank" + std::to_string(rank);
-    case Lookup: return "lookup" + std::to_string(bits) + (grouped ? "-ga" : "-g");
+    case Lookup:
+      return "lookup" + std::to_string(bits) + (oneHot ? "-oh" : grouped ? "-ga" : "-g") +
+             (group != 4 ? "-grp" + std::to_string(group) : "");
     case Surf: return bits == 8 ? "surf-int8" : "surf-fp16";
     case ConstFp16: return "const-fp16";
     case ConstInt8: return "const-int8";
     case Shift: return std::string("shift-") + (isSigned ? "int" : "uint") + std::to_string(bits);
     case Lut: return "lut" + std::to_string(bits) + (grouped ? "-g64" : "-t");
-    case Sparse: return "sparse" + std::to_string(zeroPercent) + (grouped ? "-s24" : "");
+    case Sparse: {
+      // 87.5 -> "87p5": the name goes into MIL function names.
+      std::string percent = fmt(zeroPercent, 3);
+      while (percent.back() == '0') percent.pop_back();
+      if (percent.back() == '.') percent.pop_back();
+      std::replace(percent.begin(), percent.end(), '.', 'p');
+      return "sparse" + percent + (grouped ? "-s24" : "");
+    }
     }
     return "";
   }
@@ -206,7 +219,8 @@ inline std::vector<Mode> allModes() {
     for (const bool isSigned : {true, false}) modes.push_back({Mode::Shift, bits, isSigned});
   for (const uint32_t bits : {8u, 6u, 4u, 3u, 2u, 1u})
     for (const bool grouped : {false, true}) modes.push_back({Mode::Lut, bits, false, grouped});
-  for (const uint32_t zeros : {0u, 50u, 75u}) modes.push_back({Mode::Sparse, 16, false, false, zeros});
+  for (const double zeros : {0.0, 50.0, 75.0, 87.5, 93.75, 96.875})
+    modes.push_back({Mode::Sparse, 16, false, false, zeros});
   modes.push_back({Mode::Sparse, 16, false, true, 50});
   modes.push_back({Mode::ConstInt8, 8, true});
   modes.push_back({Mode::ConstInt8, 8, true, false, 0, true});
@@ -214,7 +228,9 @@ inline std::vector<Mode> allModes() {
   modes.push_back({Mode::ConstFp16, 16, false, false, 0, true});
   for (const uint32_t rank : {2u, 4u, 8u}) modes.push_back({Mode::LowRank, 16, false, false, 0, false, rank});
   for (const uint32_t bits : {1u, 2u})
-    for (const bool alongAxis : {false, true}) modes.push_back({Mode::Lookup, bits, false, alongAxis});
+    for (const uint32_t group : {4u, 3u, 2u})
+      for (const int variant : {0, 1, 2}) // gather, gather_along_axis, one-hot
+        modes.push_back({Mode::Lookup, bits, false, variant == 1, 0, false, 0, group, variant == 2});
   return modes;
 }
 // The blob type of `bits`-wide data; int2 and int1 have none in MILBlob, so they take the unsigned one of their width
@@ -373,14 +389,18 @@ inline Matrix makeMatrix(metal::MetalBackend &backend, std::string name, uint32_
     break;
   }
   case Mode::Lut: {
-    const uint32_t bits = mode.bits, entries = 1u << bits, groups = mode.grouped ? n / kLutGroup : 1;
+    // Grouped: the most groups of at least kLutGroup output rows that divide n (n / kLutGroup when n is a multiple).
+    const uint32_t bits = mode.bits, entries = 1u << bits;
+    uint32_t groups = mode.grouped ? std::max(1u, n / kLutGroup) : 1;
+    while (n % groups) --groups;
+    const uint32_t groupRows = n / groups;
     std::vector<_Float16> lut(uint64_t{groups} * entries);
     for (_Float16 &value : lut) value = _Float16(uniform(seed) * base);
     std::vector<uint8_t> codes(count);
     m.dense.resize(count);
     for (uint64_t i = 0; i < count; ++i) {
       codes[i] = uint8_t(splitmix(seed) & (entries - 1));
-      m.dense[i] = lut[(groups == 1 ? 0 : (i / k) / kLutGroup) * entries + codes[i]];
+      m.dense[i] = lut[(i / k) / groupRows * entries + codes[i]];
     }
     const std::string type = "uint" + std::to_string(bits);
     const uint32_t blobKind = blobType(bits, false);
