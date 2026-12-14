@@ -146,6 +146,10 @@ public:
   // if it is not loaded. Waits under `limits`, which the destructor's unload
   // keeps, as it keeps load()'s. No evaluation may be in flight.
   void unload(Limits limits);
+  // Unloads the program and has the service delete the compilation it kept,
+  // which holds the program's constants on disk: for benchmarks that compile
+  // many programs once each. load() then throws "not compiled".
+  void purge(Limits limits);
   // Loads the program from the compilation the service kept, under `limits`;
   // nothing if it is loaded. Never compiles: throws "not compiled" if the
   // service no longer holds the compilation, and throws, leaving the program

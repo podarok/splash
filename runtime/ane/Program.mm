@@ -807,6 +807,14 @@ void Program::unload(Limits limits) {
   });
 }
 
+void Program::purge(Limits limits) {
+  limits_ = std::move(limits);
+  runOnQueue(impl_->api, limits_, [impl = impl_] {
+    if (impl->loaded) impl->unload();
+    impl->guarded("purge", [&] { [impl->api.client purgeCompiledModel:impl->model]; });
+  });
+}
+
 void Program::load(Limits limits) {
   limits_ = std::move(limits);
   runOnQueue(impl_->api, limits_, [impl = impl_] {

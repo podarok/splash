@@ -1,0 +1,496 @@
+#pragma once
+
+// Shared pieces of the Neural Engine benchmarks (ane_drafter_benchmark.mm, ane_split_benchmark.mm): logfmt output,
+// MIL weight blobs and weight modes (IOSurface inputs, BLOBFILE constants, constexpr_blockwise_shift_scale and
+// constexpr_lut_to_dense at every width), CPU-side dequantized weights for the controls, ANE evaluation timing and a
+// bandwidth-bound GPU stream kernel.
+#include "AwakeClock.hpp"
+#include "ane/Program.hpp"
+#include "metal/MetalBackend.hpp"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <mach/mach.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using namespace splash;
+using Element = ane::Surface::Element;
+
+constexpr uint32_t kMostRows = 16384, kRowUnit = 64, kBlock = 32, kLutGroup = 64;
+constexpr uint32_t kWarmup = 10, kChainDepth = 4;
+constexpr double kControlTolerance = 0.03;
+constexpr uint64_t kStreamBytes = 512ull << 20;
+
+FILE *logFile = nullptr;
+void emit(const std::string &line) {
+  std::printf("%s\n", line.c_str());
+  std::fflush(stdout);
+  if (logFile) {
+    std::fprintf(logFile, "%s\n", line.c_str());
+    std::fflush(logFile);
+  }
+}
+std::string fmt(double value, int digits = 3) {
+  char text[64];
+  std::snprintf(text, sizeof text, "%.*f", digits, value);
+  return text;
+}
+
+// Free space on the data volume (where the service keeps compiled programs and the engine its SSD cache) and free
+// swap, in GiB; a sweep stops before a case once either falls below its floor.
+inline double diskFreeGib() {
+  struct statfs stats{};
+  if (statfs("/var/www", &stats) != 0) return 0;
+  return double(stats.f_bavail) * double(stats.f_bsize) / double(1ull << 30);
+}
+inline double swapFreeGib() {
+  xsw_usage usage{};
+  size_t size = sizeof usage;
+  if (sysctlbyname("vm.swapusage", &usage, &size, nullptr, 0) != 0) return 0;
+  return double(usage.xsu_avail) / double(1ull << 30);
+}
+inline std::string resources() {
+  return "disk_free_gib=" + fmt(diskFreeGib(), 2) + " swap_free_gib=" + fmt(swapFreeGib(), 2);
+}
+inline bool resourcesOk() { return diskFreeGib() >= 12.0 && swapFreeGib() >= 1.0; }
+
+// Has the service delete `program`'s kept compilation, which holds its constants on disk: a sweep of programs with
+// hundreds of MiB of constants each otherwise fills the disk (round 2 took 15 GB in 26 programs).
+void purge(ane::Program &program) {
+  try {
+    program.purge({std::chrono::seconds(60), [] { return false; }});
+  } catch (const std::exception &error) {
+    emit(std::string("event=purge_failed error=\"") + error.what() + "\"");
+  }
+}
+
+uint64_t splitmix(uint64_t &state) {
+  uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  return z ^ (z >> 31);
+}
+float uniform(uint64_t &state) { return float(splitmix(state) >> 40) / float(1 << 24) * 2.0f - 1.0f; }
+
+// MIL blob storage v2 data types (coremltools MILBlob BlobDataType).
+enum BlobType : uint32_t {
+  kFp16 = 1, kUInt8 = 3, kInt8 = 4, kInt4 = 8, kUInt1 = 9, kUInt2 = 10, kUInt4 = 11, kUInt3 = 12, kUInt6 = 13
+};
+
+// One record per constant, as ane::constantBlob writes a single one; sub-byte values packed low bits first.
+struct Blob final {
+  std::vector<uint8_t> bytes = std::vector<uint8_t>(64);
+  uint32_t count = 0;
+  uint64_t add(const void *data, uint64_t size, uint32_t type) {
+    const uint64_t meta = bytes.size(), at = meta + 64;
+    bytes.resize(at + (size + 63) / 64 * 64);
+    const auto put = [&](uint64_t offset, auto value) { std::memcpy(bytes.data() + offset, &value, sizeof value); };
+    put(meta, uint32_t{0xdeadbeef});
+    put(meta + 4, type);
+    put(meta + 8, size);
+    put(meta + 16, at);
+    std::memcpy(bytes.data() + at, data, size);
+    ++count;
+    return meta;
+  }
+  uint64_t add(std::span<const _Float16> values) { return add(values.data(), values.size_bytes(), kFp16); }
+  // `codes`, each `bits` wide (two's complement for a signed type), packed.
+  uint64_t addPacked(std::span<const uint8_t> codes, uint32_t bits, uint32_t type) {
+    std::vector<uint8_t> packed((codes.size() * bits + 7) / 8);
+    uint64_t bit = 0;
+    for (const uint8_t code : codes)
+      for (uint32_t b = 0; b < bits; ++b, ++bit)
+        if ((code >> b) & 1) packed[bit / 8] |= uint8_t(1u << (bit % 8));
+    return add(packed.data(), packed.size(), type);
+  }
+  std::vector<uint8_t> finish() {
+    if (!count) {
+      const _Float16 one = 1;
+      add({&one, 1});
+    }
+    std::memcpy(bytes.data(), &count, 4);
+    const uint32_t version = 2;
+    std::memcpy(bytes.data() + 4, &version, 4);
+    return std::move(bytes);
+  }
+};
+
+struct Mode final {
+  enum Kind { Surf, ConstFp16, Shift, Lut } kind;
+  uint32_t bits = 16;
+  bool isSigned = false, grouped = false;
+  std::string name() const {
+    switch (kind) {
+    case Surf: return bits == 8 ? "surf-int8" : "surf-fp16";
+    case ConstFp16: return "const-fp16";
+    case Shift: return std::string("shift-") + (isSigned ? "int" : "uint") + std::to_string(bits);
+    case Lut: return "lut" + std::to_string(bits) + (grouped ? "-g64" : "-t");
+    }
+    return "";
+  }
+};
+std::vector<Mode> allModes() {
+  std::vector<Mode> modes{{Mode::Surf, 8}, {Mode::Surf, 16}, {Mode::ConstFp16, 16}};
+  for (const uint32_t bits : {8u, 4u, 2u, 1u})
+    for (const bool isSigned : {true, false}) modes.push_back({Mode::Shift, bits, isSigned});
+  for (const uint32_t bits : {8u, 6u, 4u, 3u, 2u, 1u})
+    for (const bool grouped : {false, true}) modes.push_back({Mode::Lut, bits, false, grouped});
+  return modes;
+}
+// The blob type of `bits`-wide data; int2 and int1 have none in MILBlob, so they take the unsigned one of their width
+// and the MIL type names the signed one, for the compiler to refuse or take.
+uint32_t blobType(uint32_t bits, bool isSigned) {
+  switch (bits) {
+  case 8: return isSigned ? kInt8 : kUInt8;
+  case 6: return kUInt6;
+  case 4: return isSigned ? kInt4 : kUInt4;
+  case 3: return kUInt3;
+  case 2: return kUInt2;
+  default: return kUInt1;
+  }
+}
+
+std::string dims(uint64_t rows, uint64_t width) {
+  return "[1, 1, " + std::to_string(rows) + ", " + std::to_string(width) + "]";
+}
+std::string f16t(uint64_t rows, uint64_t width) { return "tensor<fp16, " + dims(rows, width) + ">"; }
+std::string fp16(double value) {
+  char text[32];
+  std::snprintf(text, sizeof text, "%a", value);
+  return std::string("fp16(") + text + ")";
+}
+std::string blobConst(const std::string &type, const std::string &shape, const std::string &name, uint64_t offset) {
+  const std::string t = "tensor<" + type + ", " + shape + ">";
+  return t + " " + name + " = const()[name = string(\"" + name + "\"), val = " + t +
+         "(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" + std::to_string(offset) + ")))]";
+}
+
+// A projection's weights: an [n, k] surface input, or constants the program dequantizes into `<name>_w`; `dense`
+// holds the dequantized values the CPU reference uses for the latter.
+struct Matrix final {
+  std::string name;
+  uint32_t n, k;
+  std::optional<ane::Surface> weights;
+  std::vector<float> scales; // surf-int8's per-row scales
+  uint64_t scaleOffset = 0;
+  std::vector<_Float16> dense;
+  std::vector<std::string> definition; // MIL lines of a constant mode
+  uint64_t bytes = 0;                  // what the program reads of the weights: data, scales, LUTs
+  float at(uint32_t row, uint32_t column) const {
+    if (!weights) return float(dense[uint64_t{row} * k + column]);
+    const auto *base = static_cast<const uint8_t *>(weights->buffer.contents()) + uint64_t{row} * weights->strideBytes;
+    if (weights->element == Element::Int8)
+      return float(reinterpret_cast<const int8_t *>(base)[column]) / 128.0f * scales[row];
+    return float(reinterpret_cast<const _Float16 *>(base)[column]);
+  }
+};
+
+Matrix makeMatrix(metal::MetalBackend &backend, std::string name, uint32_t n, uint32_t k, const Mode &mode, uint64_t &seed,
+                  Blob &blob) {
+  Matrix m;
+  m.name = std::move(name), m.n = n, m.k = k;
+  const float base = 1.7f / std::sqrt(float(k));
+  const uint64_t count = uint64_t{n} * k;
+  const std::string shape = dims(n, k), w = m.name + "_w";
+  const auto scaleOf = [&](float peak) { return _Float16(base / peak * (0.75f + 0.25f * (uniform(seed) + 1.0f))); };
+  switch (mode.kind) {
+  case Mode::Surf:
+    if (mode.bits == 8) {
+      m.weights = ane::Surface::create(backend, n, k, Element::Int8);
+      auto *bytes = static_cast<uint8_t *>(m.weights->buffer.contents());
+      m.scales.resize(n);
+      std::vector<_Float16> halves(n);
+      for (uint32_t row = 0; row < n; ++row) {
+        halves[row] = _Float16(base * (0.75f + 0.5f * (uniform(seed) * 0.5f + 0.5f)));
+        m.scales[row] = float(halves[row]);
+        auto *values = reinterpret_cast<int8_t *>(bytes + uint64_t{row} * m.weights->strideBytes);
+        for (uint32_t column = 0; column < k; column += 8) {
+          const uint64_t word = splitmix(seed);
+          for (uint32_t byte = 0; byte < 8 && column + byte < k; ++byte)
+            values[column + byte] = int8_t(std::max(int((word >> (8 * byte)) & 0xff) - 128, -127));
+        }
+      }
+      m.scaleOffset = blob.add(halves);
+      m.bytes = count + 2ull * n;
+    } else {
+      m.weights = ane::Surface::create(backend, n, k, Element::Float16);
+      auto *bytes = static_cast<uint8_t *>(m.weights->buffer.contents());
+      for (uint32_t row = 0; row < n; ++row) {
+        auto *values = reinterpret_cast<_Float16 *>(bytes + uint64_t{row} * m.weights->strideBytes);
+        for (uint32_t column = 0; column < k; ++column) values[column] = _Float16(uniform(seed) * base);
+      }
+      m.bytes = 2 * count;
+    }
+    break;
+  case Mode::ConstFp16:
+    m.dense.resize(count);
+    for (_Float16 &value : m.dense) value = _Float16(uniform(seed) * base);
+    m.definition.push_back(blobConst("fp16", shape, w, blob.add(m.dense)));
+    m.bytes = 2 * count;
+    break;
+  case Mode::Shift: {
+    // Signed codes span [-2^(b-1), 2^(b-1) - 1] (int8 from -127); an unsigned type stores code + 2^(b-1) and takes
+    // that as its offset. int8 and uint8 take a scale per row, narrower types one per kBlock inputs.
+    const uint32_t bits = mode.bits, block = bits == 8 ? k : kBlock, blocks = k / block;
+    const int half = 1 << (bits - 1), low = bits == 8 ? -127 : -half, high = half - 1;
+    std::vector<_Float16> scales(uint64_t{n} * blocks);
+    for (_Float16 &scale : scales) scale = scaleOf(float(std::max(high, -low)));
+    std::vector<uint8_t> codes(count);
+    m.dense.resize(count);
+    const uint32_t mask = (1u << bits) - 1;
+    for (uint64_t i = 0; i < count; ++i) {
+      const int code = low + int(splitmix(seed) % uint64_t(high - low + 1));
+      codes[i] = uint8_t(uint32_t(mode.isSigned ? code : code + half) & mask);
+      m.dense[i] = _Float16(float(code) * float(scales[(i / k) * blocks + (i % k) / block]));
+    }
+    const std::string type = std::string(mode.isSigned ? "int" : "uint") + std::to_string(bits);
+    const uint32_t blobKind = blobType(bits, mode.isSigned);
+    const uint64_t data =
+        bits == 8 ? blob.add(codes.data(), codes.size(), blobKind) : blob.addPacked(codes, bits, blobKind);
+    m.definition.push_back(blobConst(type, shape, w + "q", data));
+    m.definition.push_back(blobConst("fp16", dims(n, blocks), w + "s", blob.add(scales)));
+    std::string args = "data = " + w + "q, scale = " + w + "s";
+    uint64_t offsetBytes = 0;
+    if (!mode.isSigned) {
+      const std::vector<uint8_t> offsets(uint64_t{n} * blocks, uint8_t(half));
+      const uint64_t at =
+          bits == 8 ? blob.add(offsets.data(), offsets.size(), blobKind) : blob.addPacked(offsets, bits, blobKind);
+      m.definition.push_back(blobConst(type, dims(n, blocks), w + "o", at));
+      args += ", offset = " + w + "o";
+      offsetBytes = (offsets.size() * bits + 7) / 8;
+    }
+    m.definition.push_back(f16t(n, k) + " " + w + " = constexpr_blockwise_shift_scale(" + args + ")");
+    m.bytes = (count * bits + 7) / 8 + 2ull * n * blocks + offsetBytes;
+    break;
+  }
+  case Mode::Lut: {
+    const uint32_t bits = mode.bits, entries = 1u << bits, groups = mode.grouped ? n / kLutGroup : 1;
+    std::vector<_Float16> lut(uint64_t{groups} * entries);
+    for (_Float16 &value : lut) value = _Float16(uniform(seed) * base);
+    std::vector<uint8_t> codes(count);
+    m.dense.resize(count);
+    for (uint64_t i = 0; i < count; ++i) {
+      codes[i] = uint8_t(splitmix(seed) & (entries - 1));
+      m.dense[i] = lut[(groups == 1 ? 0 : (i / k) / kLutGroup) * entries + codes[i]];
+    }
+    const std::string type = "uint" + std::to_string(bits);
+    const uint32_t blobKind = blobType(bits, false);
+    const uint64_t data =
+        bits == 8 ? blob.add(codes.data(), codes.size(), blobKind) : blob.addPacked(codes, bits, blobKind);
+    m.definition.push_back(blobConst(type, shape, w + "i", data));
+    m.definition.push_back(blobConst(
+        "fp16", "[1, 1, " + std::to_string(groups) + ", 1, " + std::to_string(entries) + ", 1]", w + "l",
+        blob.add(lut)));
+    m.definition.push_back(f16t(n, k) + " " + w + " = constexpr_lut_to_dense(indices = " + w + "i, lut = " + w +
+                           "l)");
+    m.bytes = (count * bits + 7) / 8 + 2ull * lut.size();
+    break;
+  }
+  }
+  return m;
+}
+
+inline uint64_t ownFootprint() {
+  task_vm_info_data_t info{};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return 0;
+  return info.phys_footprint;
+}
+inline uint64_t wiredBytes() {
+  vm_statistics64_data_t stats{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count) !=
+      KERN_SUCCESS)
+    return 0;
+  return uint64_t{stats.wire_count} * vm_page_size;
+}
+// aned's resident set, from ps (the service runs as root).
+inline uint64_t anedResident() {
+  FILE *pipe = popen("ps -axo rss=,comm= | awk '$2 == \"/usr/libexec/aned\" {print $1}'", "r");
+  if (!pipe) return 0;
+  unsigned long long kib = 0;
+  if (std::fscanf(pipe, "%llu", &kib) != 1) kib = 0;
+  pclose(pipe);
+  return kib * 1024;
+}
+std::string mib(uint64_t bytes) { return fmt(double(bytes) / (1 << 20), 1); }
+inline std::string mibDelta(uint64_t after, uint64_t before) {
+  return fmt((double(after) - double(before)) / (1 << 20), 1);
+}
+
+struct Stats final {
+  double median, min, max;
+  size_t n;
+};
+Stats stats(std::vector<double> values) {
+  std::sort(values.begin(), values.end());
+  const size_t n = values.size();
+  const double median = n % 2 ? values[n / 2] : (values[n / 2 - 1] + values[n / 2]) / 2;
+  return {median, values.front(), values.back(), n};
+}
+std::string statFields(const std::string &prefix, const Stats &s) {
+  return prefix + "_median_ms=" + fmt(s.median) + " " + prefix + "_min_ms=" + fmt(s.min) + " " + prefix +
+         "_max_ms=" + fmt(s.max) + " " + prefix + "_n=" + std::to_string(s.n);
+}
+
+// ANE evaluations timed from the CPU: each run enqueues `depth` evaluations chained by the event and waits for the
+// last one's report.
+class Runner final {
+public:
+  Runner(metal::MetalBackend &backend, ane::Program &program, ane::Program::Binding binding)
+      : program_(program), binding_(std::move(binding)), event_(backend.newSharedEvent()) {}
+
+  double run(uint32_t depth) {
+    struct Report final {
+      std::mutex mutex;
+      std::condition_variable changed;
+      uint32_t done = 0;
+      bool failed = false;
+    };
+    auto report = std::make_shared<Report>();
+    const auto start = AwakeClock::now();
+    const uint64_t first = ++value_;
+    for (uint32_t i = 0; i < depth; ++i) {
+      const uint64_t wait = value_, signal = ++value_;
+      program_.enqueue(binding_, event_, wait, signal, [report](bool ok) {
+        std::lock_guard lock(report->mutex);
+        ++report->done;
+        report->failed |= !ok;
+        report->changed.notify_all();
+      });
+      if (i == 0) event_.signal(first);
+    }
+    std::unique_lock lock(report->mutex);
+    if (!report->changed.wait_for(lock, std::chrono::seconds(20), [&] { return report->done == depth; }))
+      throw std::runtime_error("ANE evaluation reported nothing within 20 s");
+    if (report->failed) throw std::runtime_error("ANE evaluation failed");
+    return millisecondsSince(start);
+  }
+
+private:
+  ane::Program &program_;
+  ane::Program::Binding binding_;
+  metal::SharedEvent event_;
+  uint64_t value_ = 0;
+};
+
+// A bandwidth-bound GPU load: a kernel that sums a 512 MiB buffer, two command buffers in flight.
+class GpuStream final {
+public:
+  GpuStream() {
+    device_ = MTLCreateSystemDefaultDevice();
+    NSError *error = nil;
+    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                        "kernel void stream_sum(device const float4 *a [[buffer(0)]], device float *out "
+                        "[[buffer(1)]], constant uint &n [[buffer(2)]], uint gid [[thread_position_in_grid]], uint "
+                        "grid [[threads_per_grid]]) { float4 s = 0; for (uint i = gid; i < n; i += grid) s += a[i]; "
+                        "out[gid] = s.x + s.y + s.z + s.w; }\n";
+    id<MTLLibrary> library = [device_ newLibraryWithSource:source options:nil error:&error];
+    if (!library) throw std::runtime_error("stream kernel does not compile");
+    pipeline_ = [device_ newComputePipelineStateWithFunction:[library newFunctionWithName:@"stream_sum"] error:&error];
+    if (!pipeline_) throw std::runtime_error("stream pipeline failed");
+    queue_ = [device_ newCommandQueue];
+    data_ = [device_ newBufferWithLength:kStreamBytes options:MTLResourceStorageModePrivate];
+    out_ = [device_ newBufferWithLength:kThreads * sizeof(float) options:MTLResourceStorageModePrivate];
+  }
+  ~GpuStream() { stop(); }
+
+  // One command reading `bytes` (rounded up to 16 KiB, at most kStreamBytes) from the next offset of the buffer,
+  // committed and returned; wait on it with waitUntilCompleted. Not while start()'s stream runs.
+  id<MTLCommandBuffer> read(uint64_t bytes) {
+    bytes = std::min<uint64_t>((bytes + 16383) / 16384 * 16384, kStreamBytes);
+    if (offset_ + bytes > kStreamBytes) offset_ = 0;
+    id<MTLCommandBuffer> buffer = [queue_ commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline_];
+    [encoder setBuffer:data_ offset:offset_ atIndex:0];
+    [encoder setBuffer:out_ offset:0 atIndex:1];
+    const uint32_t n = uint32_t(bytes / 16);
+    [encoder setBytes:&n length:sizeof n atIndex:2];
+    [encoder dispatchThreads:MTLSizeMake(kThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [encoder endEncoding];
+    [buffer commit];
+    offset_ += bytes;
+    return buffer;
+  }
+
+  void start() {
+    stop_ = false;
+    bytes_ = 0;
+    thread_ = std::thread([this] {
+      @autoreleasepool {
+        id<MTLCommandBuffer> previous = nil;
+        while (!stop_) {
+          @autoreleasepool {
+            id<MTLCommandBuffer> buffer = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+            [encoder setComputePipelineState:pipeline_];
+            [encoder setBuffer:data_ offset:0 atIndex:0];
+            [encoder setBuffer:out_ offset:0 atIndex:1];
+            const uint32_t n = uint32_t(kStreamBytes / 16);
+            [encoder setBytes:&n length:sizeof n atIndex:2];
+            [encoder dispatchThreads:MTLSizeMake(kThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [encoder endEncoding];
+            [buffer addCompletedHandler:^(id<MTLCommandBuffer>) { bytes_ += kStreamBytes; }];
+            [buffer commit];
+            if (previous) [previous waitUntilCompleted];
+            previous = buffer;
+          }
+        }
+        if (previous) [previous waitUntilCompleted];
+      }
+    });
+  }
+  void stop() {
+    stop_ = true;
+    if (thread_.joinable()) thread_.join();
+  }
+  // GB/s streamed over [begin, now): the bytes completed meanwhile.
+  struct Mark final {
+    AwakeClock::time_point time;
+    uint64_t bytes;
+  };
+  Mark mark() const { return {AwakeClock::now(), bytes_.load()}; }
+  static double rate(const Mark &a, const Mark &b) {
+    return double(b.bytes - a.bytes) / 1e9 / (std::chrono::duration<double>(b.time - a.time).count());
+  }
+
+private:
+  static constexpr uint32_t kThreads = 65536;
+  id<MTLDevice> device_;
+  id<MTLComputePipelineState> pipeline_;
+  id<MTLCommandQueue> queue_;
+  id<MTLBuffer> data_, out_;
+  std::thread thread_;
+  std::atomic<bool> stop_{true};
+  std::atomic<uint64_t> bytes_{0};
+  uint64_t offset_ = 0;
+};
+
+inline void sleepSeconds(double seconds) { std::this_thread::sleep_for(std::chrono::duration<double>(seconds)); }
+
+} // namespace
