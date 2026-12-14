@@ -50,7 +50,10 @@ public:
   // one every kProgramStep rows from kMinimumRows to the prefill budget,
   // since an evaluation costs the ANE its function's rows. The least is
   // 1.7.0's.
-  static constexpr uint32_t kProgramStep = 128, kMinimumRows = 512, kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
+  // A bench build that raises the budget (-DSPLASH_PREFILL_TOKEN_BUDGET) keeps the split at 2,048 rows: past it
+  // the functions outgrow the 15 Apple9 compiles at this step.
+  static constexpr uint32_t kProgramStep = 128, kMinimumRows = 512,
+                            kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET < 2048u ? SPLASH_PREFILL_TOKEN_BUDGET : 2048u;
   static_assert(kMaximumRows >= kMinimumRows && (kMaximumRows - kMinimumRows) % kProgramStep == 0,
                 "the functions cover the chunks the split takes");
   // The least rows of a command a split runs in two steps: twice one step's

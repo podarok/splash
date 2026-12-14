@@ -45,8 +45,12 @@
 // lanes cost each a lane state, its arenas' share and, past four, context
 // where memory is short; a start says what they cost (RuntimeResources).
 #define SPLASH_DEFAULT_LANES 4u
+#ifndef SPLASH_PREFILL_TOKEN_BUDGET // a bench build may raise it (-D)
 #define SPLASH_PREFILL_TOKEN_BUDGET 2048u
+#endif
+#ifndef SPLASH_DRAFT_SLIDING_WINDOW // a bench build that raises the prefill budget raises it too (-D)
 #define SPLASH_DRAFT_SLIDING_WINDOW 2048u
+#endif
 #define SPLASH_TARGET_KV_BLOCK_TOKENS 32u
 // Attention runs a sequence's rows in tiles of this many, each over at most
 // SPLASH_ATTENTION_MAXIMUM_SPLITS history splits (ops::PagedAttention).

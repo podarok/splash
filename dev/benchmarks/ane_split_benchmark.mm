@@ -1153,11 +1153,38 @@ int main(int argc, char **argv) {
               if (p) purge(*p->program);
             continue;
           }
-          const std::vector<std::string> arms{"gpu_only",      "gpu_parts",     "ane_chain",
-                                              "handoff_serial", "overlap_layer", "pipelined2"};
+          // SPLIT_PIPE_ARMS picks the arms (the first is the reference and the A/A pair's). Two more, PF-R1 at long
+          // histories (M-R2), time the GPU's command (gpuSeconds), not the wall:
+          //   attn_alone      `layers` mixers alone
+          //   attn_ane        the same command while the ANE runs the dense FFN back to back on its own
+          std::vector<std::string> arms{"gpu_only",      "gpu_parts",     "ane_chain",
+                                        "handoff_serial", "overlap_layer", "pipelined2"};
+          if (const std::string pick = GpuLayer::env("SPLIT_PIPE_ARMS", ""); !pick.empty()) {
+            arms.clear();
+            for (size_t at = 0; at <= pick.size();) {
+              const size_t comma = std::min(pick.find(',', at), pick.size());
+              arms.push_back(pick.substr(at, comma - at)), at = comma + 1;
+            }
+          }
           // One step of an arm: its ANE jobs queued, then its command; the wall until both have finished.
           const auto once = [&](const std::string &arm) {
             const auto start = AwakeClock::now();
+            if (arm == "attn_alone" || arm == "attn_ane") {
+              metal::CommandGraph graph;
+              for (uint32_t l = 0; l < depth; ++l) gpuLayer.addMixer(graph, rows);
+              std::atomic<bool> stop = false;
+              std::thread load;
+              if (arm == "attn_ane")
+                load = std::thread([&] {
+                  while (!stop) programs[0]->runner->run(1);
+                });
+              const double gpu = backend.submitCommandAsync(metal::Command{.dispatches = graph.dispatches()})
+                                     .wait()
+                                     .gpuSeconds;
+              stop = true;
+              if (load.joinable()) load.join();
+              return gpu * 1000;
+            }
             if (arm == "ane_chain") {
               programs[0]->runner->run(depth);
               return millisecondsSince(start);
@@ -1271,12 +1298,16 @@ int main(int argc, char **argv) {
                                                                                     : "within_noise";
             emit("event=pipe_summary " + tag + " " + base + " arm=" + arms[i] + " rounds=" +
                  std::to_string(kPrefillRounds) + " " + statFields("wall_round_median", per) + " per_layer_ms=" +
-                 fmt(per.median / depth, 4) + " " + statFields("ratio_to_gpu_only", ratio) + " aa_spread_max=" +
+                 fmt(per.median / depth, 4) + " reference=" + arms[0] + " " + statFields("ratio_to_gpu_only", ratio) + " aa_spread_max=" +
                  fmt(aaMax, 4) + " result=" + result + " verdict=ok");
           }
           // handoff_serial less gpu_parts and ane_chain, per layer: one hand-off's round trip.
-          emit("event=handoff_cost " + tag + " " + base + " handoff_ms_per_layer=" +
-               fmt((medianOf[3] - medianOf[1] - medianOf[2]) / depth, 4) + " verdict=ok");
+          const auto at = [&](const char *arm) { return size_t(std::ranges::find(arms, arm) - arms.begin()); };
+          if (at("handoff_serial") < m && at("gpu_parts") < m && at("ane_chain") < m)
+            emit("event=handoff_cost " + tag + " " + base + " handoff_ms_per_layer=" +
+                 fmt((medianOf[at("handoff_serial")] - medianOf[at("gpu_parts")] - medianOf[at("ane_chain")]) / depth,
+                     4) +
+                 " verdict=ok");
           for (auto &p : programs) purge(*p->program);
         }
         candidates.clear();
