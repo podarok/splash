@@ -37,7 +37,7 @@
 
 namespace {
 
-constexpr uint32_t kToolRev = 5;
+constexpr uint32_t kToolRev = 6;
 
 struct Dims final {
   uint32_t input, hidden, q, ffn, post, blocks;
@@ -511,7 +511,7 @@ int main(int argc, char **argv) {
         });
       emit("event=start " + tag + " cases=" + std::to_string(cases.size()) + " evaluations=" +
            std::to_string(evaluations) + " warmup=" + std::to_string(kWarmup) + " chain_depth=" +
-           std::to_string(kChainDepth) + " attention=skipped norm_gains=skipped gpu_shared_with_live_engine=1 " +
+           std::to_string(kChainDepth) + " attention=skipped norm_gains=skipped gpu_shared_with_live_engine=1 " + kResourceFloors + " " +
            resources());
       uint32_t done = 0, invalid = 0, refused = 0;
       bool stopped = false;

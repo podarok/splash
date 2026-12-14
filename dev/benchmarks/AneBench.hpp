@@ -140,8 +140,14 @@ inline std::string memoryFields() {
   return "wired_mib=" + fmt(wiredMib(), 0) + " footprint_mib=" + fmt(footprintMib(), 0) + " aned_rss_mib=" +
          fmt(processRssMib("aned"), 0) + " compiler_rss_mib=" + fmt(processRssMib("ANECompilerService"), 0);
 }
-constexpr const char *kResourceFloors = "min_disk_free_gib=12 min_memory_free_pct=12 min_swap_free_gib=0.3";
-inline bool resourcesOk() { return diskFreeGib() >= 12.0 && memoryFreePercent() >= 12.0 && swapFreeGib() >= 0.3; }
+// The disk floor: ANE_MIN_DISK_GIB (12; 8 while the live engine rewrites its SSD KV cache, coordinator 2026-12-14).
+inline const double kMinDiskGib = [] {
+  const char *value = std::getenv("ANE_MIN_DISK_GIB");
+  return value && *value ? std::stod(value) : 12.0;
+}();
+inline const std::string kResourceFloors = "min_disk_free_gib=" + std::to_string(int(kMinDiskGib)) +
+                                           " min_memory_free_pct=12 min_swap_free_gib=0.3";
+inline bool resourcesOk() { return diskFreeGib() >= kMinDiskGib && memoryFreePercent() >= 12.0 && swapFreeGib() >= 0.3; }
 
 // Has the service delete `program`'s kept compilation, which holds its constants on disk: a sweep of programs with
 // hundreds of MiB of constants each otherwise fills the disk (round 2 took 15 GB in 26 programs).
