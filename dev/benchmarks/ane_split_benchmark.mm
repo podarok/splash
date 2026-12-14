@@ -51,7 +51,7 @@
 
 namespace {
 
-constexpr uint32_t kSplitToolRev = 7;
+constexpr uint32_t kSplitToolRev = 8;
 constexpr uint32_t kHidden = 2816;
 constexpr double kGpuBytesPerWeight = 4.5 / 8.0;
 constexpr uint32_t kAloneRows[] = {1, 4, 16, 512}, kSplitRows[] = {1, 4, 16};
@@ -61,7 +61,7 @@ constexpr uint32_t kRounds = 6;
 uint32_t r64(double value) { return std::max<uint32_t>(kRowUnit, uint32_t(std::lround(value / kRowUnit)) * kRowUnit); }
 
 struct Op final {
-  enum Kind { Project, GeluMul, Add } kind;
+  enum Kind { Project, GeluMul, SiluMul, Add } kind;
   std::string out, a, b;
   size_t matrix = 0;
 };
@@ -129,6 +129,37 @@ Spec candidate(const std::string &name, double fraction) {
     project("v", "wv", kv, kHidden, "x");
     project("o", "wo", kHidden, q, "q");
     s.outputs = {"o", "k", "v"};
+  } else if (name.rfind("d2stack-", 0) == 0) {
+    // H-ANE-D2: the dense parts of N of the DFlash2 draft's sliding layers (hidden 2816, 32 query heads and 8 KV heads
+    // of 128, SwiGLU 5632, two conv kernel projections of 704), named wl<i><q|k|v|o|a|m|g|u|d> for real weights. Each
+    // layer reads x (no norms here); o reads q, the MLP reads o; the outputs are the downs' sum and, per layer,
+    // k + v and the two kernel projections' sum, so none is pruned.
+    const uint32_t count = uint32_t(std::stoul(name.substr(8)));
+    std::string sum;
+    for (uint32_t l = 0; l < count; ++l) {
+      const std::string p = "l" + std::to_string(l);
+      project(p + "q", "w" + p + "q", 4096, kHidden, "x");
+      project(p + "k", "w" + p + "k", 1024, kHidden, "x");
+      project(p + "v", "w" + p + "v", 1024, kHidden, "x");
+      project(p + "a", "w" + p + "a", 704, kHidden, "x");
+      project(p + "m", "w" + p + "m", 704, kHidden, "x");
+      project(p + "o", "w" + p + "o", kHidden, 4096, p + "q");
+      project(p + "g", "w" + p + "g", 5632, kHidden, p + "o");
+      project(p + "u", "w" + p + "u", 5632, kHidden, p + "o");
+      s.ops.push_back({Op::SiluMul, p + "s", p + "g", p + "u"});
+      project(p + "d", "w" + p + "d", kHidden, 5632, p + "s");
+      s.ops.push_back({Op::Add, p + "kv", p + "k", p + "v"});
+      s.ops.push_back({Op::Add, p + "c", p + "a", p + "m"});
+      if (l) {
+        s.ops.push_back({Op::Add, "sum" + std::to_string(l), sum, p + "d"});
+        sum = "sum" + std::to_string(l);
+      } else {
+        sum = p + "d";
+      }
+    }
+    s.outputs = {sum};
+    for (uint32_t l = 0; l < count; ++l)
+      s.outputs.push_back("l" + std::to_string(l) + "kv"), s.outputs.push_back("l" + std::to_string(l) + "c");
   } else if (name.rfind("expert-part-", 0) == 0) {
     // One expert's part: gate/up 2816->inter, down inter->2816, the given intermediate width exactly (P54).
     ffn("p", uint32_t(std::max(1.0, std::stoul(name.substr(12)) * fraction)));
@@ -257,6 +288,11 @@ Layer build(metal::MetalBackend &backend, Spec spec, const Mode &mode, uint32_t 
       if (mode.a8) line(T + name(step + 1) + " = mul(x = " + name(step) + ", y = " + ref(op.a) + "_as)"), ++step;
     } else if (op.kind == Op::Add) {
       line(T + op.out + " = add(x = " + ref(op.a) + ", y = " + ref(op.b) + ")");
+    } else if (op.kind == Op::SiluMul) {
+      const std::string g = op.a, p = op.out + "_";
+      line(T + p + "s = sigmoid(x = " + g + ")");
+      line(T + p + "e = mul(x = " + g + ", y = " + p + "s)");
+      line(T + op.out + " = mul(x = " + p + "e, y = " + op.b + ")");
     } else {
       const std::string g = op.a, p = op.out + "_";
       line(T + p + "2 = mul(x = " + g + ", y = " + g + ")");
@@ -325,8 +361,9 @@ std::pair<double, uint64_t> control(const Layer &L, bool a8) {
       out.resize(a.size());
       for (size_t i = 0; i < a.size(); ++i) {
         const float v = a[i];
-        out[i] = op.kind == Op::Add ? v + b[i]
-                                    : 0.5f * v * (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v))) * b[i];
+        out[i] = op.kind == Op::Add       ? v + b[i]
+                 : op.kind == Op::SiluMul ? v / (1.0f + std::exp(-v)) * b[i]
+                                          : 0.5f * v * (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v))) * b[i];
       }
     }
     value[op.out] = std::move(out);
@@ -660,6 +697,63 @@ struct GpuLayer final {
   }
 };
 
+// H-ANE-D2's GPU arm: the dense parts of `layers` DFlash2 draft layers (d2stack's projections, the same data flow)
+// on Splash's decode kernels in the draft's format (af4g64, DraftCheckpoint.cpp), random codes (a kernel's time is
+// its shape's and format's), SiLU between gate|up and down left out (a one-dispatch elementwise op).
+struct DraftGpu final {
+  metal::MetalBackend &backend;
+  ops::Linear linear;
+  std::vector<ops::Projection> projections; // per layer: qkv, a, m, o, gate|up, d (fused as DFlashDraftLayerWeights)
+  metal::MetalBuffer x, qkv, q, a, m, o, gu, g, d;
+  ops::LinearScratch scratch;
+  uint32_t layers;
+  DraftGpu(metal::MetalBackend &b, uint32_t layerCount, uint32_t maxRows)
+      : backend(b), linear(b.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode), layers(layerCount) {
+    std::mt19937 rng(23);
+    const gguf_reference::Fmt f = gguf_reference::fmtNamed("af4g64");
+    ops::LinearScratchSize size;
+    for (uint32_t l = 0; l < layers; ++l)
+      for (const auto &[n, kk] : {std::pair{6144u, kHidden}, {704u, kHidden}, {704u, kHidden}, {kHidden, 4096u},
+                                  {11264u, kHidden}, {kHidden, 5632u}}) {
+        ops::BlockWeights weights;
+        weights.segments.push_back(moe_fixture::planeSegment(
+            backend, f, gguf_reference::repack(f, gguf_reference::makeNative(f, n, kk, rng), n, kk, nullptr), n, kk));
+        projections.emplace_back(n, kk, std::move(weights));
+        size.include(linear.scratchSize(projections.back().shape(), maxRows));
+      }
+    const auto zeros = [&](uint32_t width) {
+      return moe_fixture::zeros(backend, uint64_t{std::max(maxRows, 64u)} * width * 2, "draft");
+    };
+    x = zeros(kHidden), qkv = zeros(6144), q = zeros(4096), a = zeros(704), m = zeros(704), o = zeros(kHidden),
+    gu = zeros(11264), g = zeros(5632), d = zeros(kHidden);
+    const auto bytes = [&](uint64_t n) { return moe_fixture::zeros(backend, std::max<uint64_t>(n, 16), "draft"); };
+    scratch = {bytes(size.input), bytes(size.sums), bytes(size.partials), bytes(size.counters), {}};
+    std::uniform_real_distribution<float> unit(-1.f, 1.f);
+    auto *in = static_cast<__bf16 *>(x.contents());
+    for (uint64_t i = 0; i < uint64_t{maxRows} * kHidden; ++i) in[i] = __bf16(unit(rng));
+  }
+  double run(uint32_t rows) {
+    metal::CommandGraph graph;
+    for (uint32_t l = 0; l < layers; ++l) {
+      const ops::Projection *p = &projections[size_t{l} * 6];
+      // o and d read q and g, buffers of their input width (a kernel's time is its shape's).
+      linear.addProjection(graph, x, p[0], qkv, rows, scratch);
+      linear.addProjection(graph, x, p[1], a, rows, scratch);
+      linear.addProjection(graph, x, p[2], m, rows, scratch);
+      linear.addProjection(graph, q, p[3], o, rows, scratch);
+      linear.addProjection(graph, o, p[4], gu, rows, scratch);
+      linear.addProjection(graph, g, p[5], d, rows, scratch);
+    }
+    return backend.submitCommandAsync(graph.dispatches()).wait().gpuSeconds * 1000;
+  }
+  bool finite(uint32_t rows) const {
+    const auto *y = static_cast<const __bf16 *>(d.contents());
+    for (uint64_t i = 0; i < uint64_t{rows} * kHidden; ++i)
+      if (!std::isfinite(float(y[i]))) return false;
+    return true;
+  }
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -677,7 +771,8 @@ int main(int argc, char **argv) {
     }
     const bool rounds = std::string(argv[3]) == "rounds", recheck = std::string(argv[3]) == "recheck",
                prefillSplit = std::string(argv[3]) == "prefill", pipe = std::string(argv[3]) == "pipe",
-               realFfn = std::string(argv[3]) == "realffn", fp16Stats = std::string(argv[3]) == "fp16stats";
+               realFfn = std::string(argv[3]) == "realffn", fp16Stats = std::string(argv[3]) == "fp16stats",
+               d2Draft = std::string(argv[3]) == "d2draft";
     // resident<N>: N programs of the first candidate compiled and kept loaded (PF-R4 / S4).
     const uint32_t residentCount = std::string(argv[3]).rfind("resident", 0) == 0
                                        ? uint32_t(std::stoul(std::string(argv[3]).substr(8)))
@@ -685,7 +780,7 @@ int main(int argc, char **argv) {
     // chain<N>: the alone phase also times N calls chained by the shared event (no split).
     const uint32_t chainDepth =
         std::string(argv[3]).rfind("chain", 0) == 0 ? uint32_t(std::stoul(std::string(argv[3]).substr(5))) : 0;
-    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !prefillSplit && !pipe && !realFfn && !fp16Stats && !residentCount && !chainDepth;
+    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !prefillSplit && !pipe && !realFfn && !fp16Stats && !d2Draft && !residentCount && !chainDepth;
     std::vector<Mode> aloneModes;
     for (const std::string &name : split(argv[2])) {
       const auto mode = modeNamed(name);
@@ -1329,6 +1424,136 @@ int main(int argc, char **argv) {
                  " verdict=ok");
           for (auto &p : programs) purge(*p->program);
         }
+        candidates.clear();
+      }
+      if (d2Draft) {
+        // H-ANE-D2 (P61): one DFlash2 draft step's dense parts of its 4 sliding layers (d2stack-4) at a block's rows
+        // (16 a lane), the draft's real BF16 weights (SPLIT_D2_BUNDLE, read-only) as fp16 constants, against the
+        // same projections on the GPU (DraftGpu, af4g64 as Splash loads the draft). Arms: gpu4 (the reference and its
+        // A/A pair), ane_stack4 (one program, one evaluation a step), ane_layer_x4 (one layer's program evaluated 4
+        // times chained: the per-call cost of a program a layer). Each round, after the 3 s pause, the first
+        // ane_stack4 call is timed on its own (cold_ms, C7); after the rounds one more after 10 s idle.
+        const char *home = std::getenv("HOME");
+        const std::filesystem::path dir =
+            GpuLayer::env("SPLIT_D2_BUNDLE", (std::string(home ? home : "") +
+                                              "/.omlx/drafters/oneiron-dflash2-gemma4-26b/bundle").c_str());
+        model::SafetensorsCheckpoint checkpoint(dir);
+        constexpr uint32_t kSliding = 4, kD2Rounds = 5;
+        const std::array<std::pair<char, const char *>, 9> parts{{{'q', "self_attn.q_proj"},
+                                                                  {'k', "self_attn.k_proj"},
+                                                                  {'v', "self_attn.v_proj"},
+                                                                  {'a', "attention_conv.kernel_projection"},
+                                                                  {'m', "mlp_conv.kernel_projection"},
+                                                                  {'o', "self_attn.o_proj"},
+                                                                  {'g', "mlp.gate_proj"},
+                                                                  {'u', "mlp.up_proj"},
+                                                                  {'d', "mlp.down_proj"}}};
+        const auto readStart = AwakeClock::now();
+        uint64_t readBytes = 0;
+        for (uint32_t l = 0; l < kSliding; ++l)
+          for (const auto &[key, tensor] : parts) {
+            const model::SourceTensor &t =
+                checkpoint.require("layers." + std::to_string(l) + "." + tensor + ".weight");
+            if (t.dtype != "BF16") throw std::runtime_error(std::string(tensor) + " is not BF16");
+            std::vector<uint8_t> bytes(t.bytes);
+            t.read(0, bytes);
+            readBytes += bytes.size();
+            std::vector<float> &values = realWeightValues["wl" + std::to_string(l) + key];
+            values.resize(bytes.size() / 2);
+            for (size_t i = 0; i < values.size(); ++i) {
+              const uint32_t bits = uint32_t(bytes[2 * i] | bytes[2 * i + 1] << 8) << 16;
+              std::memcpy(&values[i], &bits, 4);
+            }
+          }
+        emit("event=d2_read " + tag + " bundle=" + dir.string() + " layers=" + std::to_string(kSliding) +
+             " read_mib=" + fmt(double(readBytes) / 1048576.0, 1) + " read_ms=" + fmt(millisecondsSince(readStart), 0) +
+             " " + memoryFields() + " " + resources() + " verdict=ok");
+        const uint32_t maxRows = *std::ranges::max_element(aloneRows);
+        DraftGpu gpu(backend, kSliding, maxRows);
+        const Mode &mode = aloneModes[0];
+        for (const uint32_t rows : aloneRows) {
+          const std::string base = "phase=d2draft mode=" + mode.name() + " rows=" + std::to_string(rows) +
+                                   " lanes=" + fmt(rows / 16.0, 1) + " gpu_format=af4g64";
+          guard(base);
+          emit("event=progress " + tag + " " + base + " step=" + std::to_string(++step) + " " + resources());
+          std::vector<Layer> layers;
+          layers.reserve(2);
+          std::vector<std::optional<Ready>> programs;
+          for (const char *name : {"d2stack-4", "d2stack-1"}) {
+            const std::string head = base + " program=" + name;
+            guard(head);
+            layers.push_back(build(backend, candidate(name, 1.0), mode, rows, 0x5eedD200ull + rows,
+                                   "d2_" + ident(name) + "_" + ident(mode.name()) + "_r" + std::to_string(rows) +
+                                       "_rev" + std::to_string(kSplitToolRev)));
+            programs.push_back(prepare(backend, layers.back(), tag, head, invalid));
+            emit("event=d2_program " + tag + " " + head + " weight_mib=" +
+                 fmt(double(layers.back().weightBytes()) / 1048576.0, 1) + " " + memoryFields() + " verdict=" +
+                 (programs.back() ? "ok" : "INVALID"));
+          }
+          static_cast<void>(gpu.run(rows));
+          const bool gpuOk = gpu.finite(rows);
+          emit("event=gpu_control " + tag + " " + base + " finite=" + (gpuOk ? "1" : "0") +
+               " verdict=" + (gpuOk ? "ok" : "INVALID(gpu_control)"));
+          if (!programs[0] || !programs[1] || !gpuOk) {
+            if (!gpuOk) ++invalid;
+            for (auto &p : programs)
+              if (p) purge(*p->program);
+            continue;
+          }
+          const auto timed = [&](const std::function<double()> &one) {
+            static_cast<void>(one());
+            std::vector<double> times;
+            const auto start = AwakeClock::now();
+            while (times.size() < evaluations && (times.size() < 10 || millisecondsSince(start) < 2000))
+              times.push_back(one());
+            return stats(times);
+          };
+          const std::vector<std::string> arms{"gpu4", "ane_stack4", "ane_layer_x4"};
+          const auto arm = [&](size_t i) -> std::function<double()> {
+            if (i == 0) return [&] { return gpu.run(rows); };
+            if (i == 1) return [&] { return programs[0]->runner->run(1); };
+            return [&] { return programs[1]->runner->run(kSliding); };
+          };
+          std::vector<std::vector<double>> medians(arms.size()), ratios(arms.size());
+          std::vector<double> colds;
+          double aaMax = 0;
+          for (uint32_t r = 0; r < kD2Rounds; ++r) {
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            colds.push_back(programs[0]->runner->run(1));
+            const Stats a1 = timed(arm(0)), a2 = timed(arm(0));
+            const double aa = std::fabs(a1.median - a2.median) / ((a1.median + a2.median) / 2);
+            aaMax = std::max(aaMax, aa);
+            std::vector<double> got(arms.size());
+            got[0] = (a1.median + a2.median) / 2;
+            for (size_t i = r % 2 ? arms.size() - 1 : 1; i >= 1 && i < arms.size(); r % 2 ? --i : ++i) {
+              const Stats s = timed(arm(i));
+              got[i] = s.median;
+              emit("event=d2_window " + tag + " " + base + " round=" + std::to_string(r + 1) + " arm=" + arms[i] +
+                   " " + statFields("ms", s) + " verdict=ok");
+            }
+            emit("event=d2_aa " + tag + " " + base + " round=" + std::to_string(r + 1) + " " + statFields("a1", a1) +
+                 " " + statFields("a2", a2) + " aa_spread=" + fmt(aa, 4) + " cold_ms=" + fmt(colds.back(), 3) +
+                 " verdict=ok");
+            for (size_t i = 0; i < arms.size(); ++i) medians[i].push_back(got[i]), ratios[i].push_back(got[i] / got[0]);
+          }
+          std::this_thread::sleep_for(std::chrono::seconds(10));
+          const double cold10 = programs[0]->runner->run(1);
+          for (size_t i = 0; i < arms.size(); ++i) {
+            const Stats per = stats(medians[i]), ratio = stats(ratios[i]);
+            const std::string result = i == 0                                         ? "reference"
+                                       : ratio.max < 1.0 && 1.0 - ratio.max > aaMax   ? "gain"
+                                       : ratio.min > 1.0 && ratio.min - 1.0 > aaMax   ? "slower"
+                                                                                      : "within_noise";
+            emit("event=d2_summary " + tag + " " + base + " arm=" + arms[i] + " rounds=" +
+                 std::to_string(kD2Rounds) + " " + statFields("step_ms", per) + " " +
+                 statFields("ratio_to_gpu4", ratio) + " aa_spread_max=" + fmt(aaMax, 4) + " result=" + result +
+                 " verdict=ok");
+          }
+          emit("event=d2_cold " + tag + " " + base + " " + statFields("cold_after_3s_ms", stats(colds)) +
+               " cold_after_10s_ms=" + fmt(cold10, 3) + " verdict=ok");
+          for (auto &p : programs) purge(*p->program);
+        }
+        realWeightValues.clear();
         candidates.clear();
       }
       if (fp16Stats) {
