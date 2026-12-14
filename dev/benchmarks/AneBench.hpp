@@ -523,7 +523,7 @@ inline uint64_t anedResident() {
   pclose(pipe);
   return kib * 1024;
 }
-std::string mib(uint64_t bytes) { return fmt(double(bytes) / (1 << 20), 1); }
+inline std::string mib(uint64_t bytes) { return fmt(double(bytes) / (1 << 20), 1); }
 inline std::string mibDelta(uint64_t after, uint64_t before) {
   return fmt((double(after) - double(before)) / (1 << 20), 1);
 }
