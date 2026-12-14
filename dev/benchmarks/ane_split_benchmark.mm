@@ -76,8 +76,8 @@ Spec candidate(const std::string &name, double fraction) {
     s.outputs = {"fd"};
   } else if (name.rfind("proj-", 0) == 0) {
     // One projection 2816 -> W (the per-call cost fit's sizes).
-    project("y", "wp", uint32_t(std::stoul(name.substr(5)) * fraction), kHidden, "x");
-    s.outputs = {"y"};
+    project("pj", "wp", uint32_t(std::stoul(name.substr(5)) * fraction), kHidden, "x"); // "y" is the program's output
+    s.outputs = {"pj"};
   } else if (name.rfind("ffn-stack-", 0) == 0) {
     // N dense FFN layers in one program, each with its residual: h' = h + ffn(h).
     const uint32_t layers = uint32_t(std::stoul(name.substr(10)));
