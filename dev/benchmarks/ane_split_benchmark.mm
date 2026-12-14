@@ -19,6 +19,9 @@
 // split-mode "chain<N>": the alone phase also times N calls chained by the shared event (per-call cost in a chain).
 // proj-<W> filters name projections of any width (past 16,384 outputs in equal chunks). Mode const-fp16-conv runs
 // the program channels-first with 1x1 convs (one-output candidates).
+// split-mode "prefill": the filter argument lists cells ffn:rows:share+share; the dense FFN of `rows` prompt rows on
+// the GPU's own prefill kernels (ops::Linear::addSwiGlu, af4g64, controlled against CPU fp32) alone, on the ANE alone,
+// and split by rows (the ANE share % of them), 5 interleaved rounds with an A/A pair of the GPU alone each.
 // split-mode "recheck": the filter argument lists cells candidate:rows:share+share (e.g. attn-swa:1:5+7.5+10), each
 // split in the first alone-mode and timed against the GPU alone in 6 interleaved rounds with an A/A pair per round.
 // Alone: every alone-mode at rows 1, 4, 16 and 512, the median of `evaluations` (60) after 10 warm-up, min and max.
@@ -31,6 +34,18 @@
 // (dequantized) weights on up to 4 of its rows (the control); a failed control makes the case INVALID. logfmt lines
 // go to stdout and ~/.omlx/logs/ec_ane_drafter_bench.log (tool=ane-split).
 #include "AneBench.hpp"
+#include "../tests/engine/GgufFormatReference.hpp"
+#include "../tests/engine/MoeFixture.hpp"
+#include "../tests/engine/MoeStep.hpp"
+#include "metal/CommandGraph.hpp"
+#include "model/ExpertStore.hpp"
+#include "ops/ExecutionPlans.hpp"
+#include "ops/Gemma4Ffn.hpp"
+#include "ops/Linear.hpp"
+#include "ops/MoE.hpp"
+
+#include <numeric>
+#include <tuple>
 
 namespace {
 
@@ -91,12 +106,14 @@ Spec candidate(const std::string &name, double fraction) {
       s.outputs.push_back(part);
     }
   } else if (name.rfind("ffn-stack-", 0) == 0) {
-    // N dense FFN layers in one program, each with its residual: h' = h + ffn(h).
+    // N dense FFN layers in one program, summed: h' = h + ffn_l(x). Each reads x, not h: without the model's norms,
+    // random layers' outputs grow past fp16 through a chain of h' = h + ffn(h) (NaN by 30 layers, run
+    // 1797264027_35312).
     const uint32_t layers = uint32_t(std::stoul(name.substr(10)));
     std::string h = "x";
     for (uint32_t l = 0; l < layers; ++l) {
       const std::string p = "f" + std::to_string(l) + "_";
-      ffn(p, r64(2112 * fraction), h);
+      ffn(p, r64(2112 * fraction), "x");
       const std::string next = "h" + std::to_string(l);
       s.ops.push_back({Op::Add, next, h, p + "d"});
       h = next;
@@ -405,6 +422,191 @@ std::optional<Ready> prepare(metal::MetalBackend &backend, Layer &L, const std::
   return ready;
 }
 
+// One Gemma 4 26B-A4B layer's FFN half at prefill on Splash's own kernels and plans: the dense FFN through
+// ops::Gemma4Ffn::addDense (gate | up side by side where they fuse, GEGLU, down) in the live checkpoint's formats
+// (oQ3e: gate/up af6g64 or af8g64, down af8g64; SPLIT_GPU_DENSE=<gate/up>,<down>), and the MoE block's routing and
+// routed experts (splash::test::addMoeStep, as gguf-moe-benchmark times them; 128 experts of 704, top
+// SPLIT_GPU_TOPK (8, the checkpoint's), af3g64, no shared slice, the fixture's F32 router routing at random), one
+// copy of the weights, bf16 rows up to `maxRows`.
+struct GpuLayer final {
+  static constexpr uint32_t kFfn = 2112, kExpert = 704, kExperts = 128;
+  metal::MetalBackend &backend;
+  ops::Linear linear;
+  ops::ExecutionPlans plans;
+  std::string denseFormats;
+  std::vector<std::vector<float>> values; // the dequantized gate, up, down weights (the control's)
+  std::vector<ops::Projection> projections;
+  std::optional<ops::Projection> gateUp;
+  metal::MetalBuffer input, gate, up, intermediate, output;
+  ops::LinearScratch scratch;
+  ops::MoeShape shape;
+  ops::BlockMoeWeights moe;
+  uint32_t routerFormat = 0;
+  struct MoeRun final {
+    ops::MoePlan plan;
+    ops::MoeBuffers buffers;
+  };
+  std::map<uint32_t, MoeRun> moeRuns;
+
+  static std::string env(const char *name, const char *fallback) {
+    const char *value = std::getenv(name);
+    return value && *value ? value : fallback;
+  }
+
+  GpuLayer(metal::MetalBackend &b, uint32_t maxRows)
+      : backend(b), linear(b.capabilities(), ops::Int8Activations::On, ops::StepKind::Prefill),
+        plans(b.capabilities(), ops::Int8Activations::On), denseFormats(env("SPLIT_GPU_DENSE", "af8g64,af8g64")) {
+    std::mt19937 rng(11);
+    const auto comma = denseFormats.find(',');
+    const gguf_reference::Fmt gateUpFormat = gguf_reference::fmtNamed(denseFormats.substr(0, comma)),
+                              downFormat = gguf_reference::fmtNamed(denseFormats.substr(comma + 1));
+    if (comma == std::string::npos || gateUpFormat == gguf_reference::FMT_COUNT ||
+        downFormat == gguf_reference::FMT_COUNT)
+      throw std::invalid_argument("SPLIT_GPU_DENSE takes <gate/up format>,<down format>");
+    for (const auto &[n, k, f] : {std::tuple{kFfn, kHidden, gateUpFormat}, {kFfn, kHidden, gateUpFormat},
+                                  {kHidden, kFfn, downFormat}}) {
+      values.emplace_back();
+      const gguf_reference::Packed p =
+          gguf_reference::repack(f, gguf_reference::makeNative(f, n, k, rng), n, k, &values.back());
+      ops::BlockWeights weights;
+      weights.segments.push_back(moe_fixture::planeSegment(backend, f, p, n, k));
+      projections.emplace_back(n, k, std::move(weights));
+    }
+    const std::array<const ops::Projection *, 2> both{&projections[0], &projections[1]};
+    gateUp = ops::Projection::sideBySide(both);
+    const uint32_t storage = ops::Gemma4Ffn::denseStorageRows(linear, dense(), maxRows);
+    ops::LinearScratchSize size;
+    for (const ops::Projection &p : projections) size.include(linear.scratchSize(p.shape(), storage));
+    if (gateUp) size.include(linear.scratchSize(gateUp->shape(), storage));
+    const auto zeros = [&](uint64_t bytes) { return moe_fixture::zeros(backend, std::max<uint64_t>(bytes, 16), "layer"); };
+    input = zeros(uint64_t{storage} * kHidden * 2);
+    gate = zeros(uint64_t{storage} * kFfn * 2 * 2);
+    up = zeros(uint64_t{storage} * kFfn * 2);
+    intermediate = zeros(uint64_t{storage} * kHidden * 2);
+    output = zeros(uint64_t{storage} * kHidden * 2);
+    scratch = {zeros(size.input), zeros(size.sums), zeros(size.partials), zeros(size.counters), {}};
+    std::uniform_real_distribution<float> unit(-1.f, 1.f);
+    auto *x = static_cast<__bf16 *>(input.contents());
+    for (uint64_t i = 0; i < uint64_t{maxRows} * kHidden; ++i) x[i] = __bf16(unit(rng));
+
+    shape = {kHidden, kExperts, uint32_t(std::stoul(env("SPLIT_GPU_TOPK", "8"))), kExpert};
+    shape.sharedSlices = 0; // Gemma 4's routing (kCompiledMoeRoutings): no shared expert, GELU-tanh experts
+    shape.sharedGate = false;
+    shape.activation = ops::MoeActivation::GeluTanh;
+    const gguf_reference::Fmt expertFormat = gguf_reference::fmtNamed(env("SPLIT_GPU_EXPERTS", "af3g64"));
+    if (expertFormat == gguf_reference::FMT_COUNT) throw std::invalid_argument("SPLIT_GPU_EXPERTS");
+    const auto planes = [&](uint32_t rows, uint32_t k) {
+      return moe_fixture::planeSegment(
+          backend, expertFormat,
+          gguf_reference::repack(expertFormat, gguf_reference::makeNative(expertFormat, rows, k, rng), rows, k,
+                                 nullptr),
+          rows, k);
+    };
+    std::vector<float> router(uint64_t{kExperts} * kHidden, 0.0f);
+    for (uint32_t e = 0; e < kExperts; ++e) router[uint64_t{e} * kHidden + e] = 4.0f;
+    const std::vector<float> scales(3 * kExperts, 1.0f);
+    moe = {moe_fixture::floatSegment(backend, router, kExperts, kHidden),
+           {},
+           {planes(kExperts * kExpert, kHidden), {}},
+           {planes(kExperts * kExpert, kHidden), {}},
+           {planes(kExperts * kHidden, kExpert), {}},
+           moe_fixture::upload(backend, scales.data(), scales.size() * sizeof(float), "moe-expert-scales"),
+           model::residentExpertSlots(backend, kExperts),
+           kExperts};
+    moe.chunks = ops::residentExpertChunks(moe);
+    const std::array<const ops::BlockMoeWeights *, 1> blocks{&moe};
+    routerFormat = ops::moeRouterFormat(blocks);
+  }
+
+  ops::Gemma4DenseProjections dense() const {
+    return {.gate = &projections[0], .up = &projections[1], .down = &projections[2],
+            .gateUp = gateUp ? &*gateUp : nullptr};
+  }
+
+  // The MoE block's plan and buffers of `rows` rows: inputs whose routes the fixture's router picks at random.
+  MoeRun &moeRun(uint32_t rows) {
+    if (const auto found = moeRuns.find(rows); found != moeRuns.end()) return found->second;
+    ops::MoePlan plan = plans.moe(shape, routerFormat, rows, ops::StepKind::Prefill);
+    ops::MoeBuffers buffers;
+    std::mt19937 local(rows);
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+    std::vector<float> x(uint64_t{plan.inputRows()} * kHidden);
+    std::vector<uint32_t> experts(kExperts);
+    std::iota(experts.begin(), experts.end(), 0u);
+    for (uint32_t r = 0; r < plan.inputRows(); ++r) {
+      std::shuffle(experts.begin(), experts.end(), local);
+      for (uint32_t k = 0; k < kHidden; ++k)
+        x[uint64_t{r} * kHidden + k] = moe_fixture::bf16(k < kExperts ? 0.05f * unit(local) : unit(local));
+      for (uint32_t rank = 0; rank < shape.expertsPerToken; ++rank)
+        x[uint64_t{r} * kHidden + experts[rank]] = moe_fixture::bf16(1.0f - 0.05f * rank);
+    }
+    buffers.input = moe_fixture::bfloatBuffer(backend, x, "moe input");
+    buffers.residual = moe_fixture::zeros(backend, uint64_t{rows} * kHidden * 2, "moe residual");
+    buffers.output = moe_fixture::zeros(backend, uint64_t{rows} * kHidden * 2, "moe output");
+    const auto &w = plan.workspace();
+    for (const ops::MoeScratchField &field : ops::kMoeScratchFields)
+      buffers.scratch.*field.buffer = moe_fixture::zeros(backend, w.*field.bytes, "moe-scratch");
+    return moeRuns.emplace(rows, MoeRun{std::move(plan), std::move(buffers)}).first->second;
+  }
+
+  // Commits the dense FFN over the first `denseRows` rows and the MoE block over `moeRows` (either 0: left out);
+  // wait() on the ticket.
+  metal::CommandTicket submit(uint32_t denseRows, uint32_t moeRows) {
+    metal::CommandGraph graph;
+    if (denseRows)
+      ops::Gemma4Ffn::addDense(graph, linear, dense(),
+                               {.input = input, .gate = gate, .up = gateUp ? metal::MetalBuffer{} : up,
+                                .intermediate = intermediate, .output = output, .scratch = scratch},
+                               denseRows);
+    if (moeRows) {
+      MoeRun &run = moeRun(moeRows);
+      test::addMoeStep(graph, run.buffers, moe, run.plan);
+    }
+    return backend.submitCommandAsync(graph.dispatches());
+  }
+
+  // Whether the MoE block's output rows are finite (its control: Splash's tests check its values).
+  bool moeFinite(uint32_t rows) {
+    const auto *y = static_cast<const __bf16 *>(moeRun(rows).buffers.output.contents());
+    for (uint64_t i = 0; i < uint64_t{rows} * kHidden; ++i)
+      if (!std::isfinite(float(y[i]))) return false;
+    return true;
+  }
+
+  // Relative RMS error of rows 0 and rows - 1 of the dense FFN's output against a CPU fp32 reference over the
+  // dequantized weights (down(gelu_tanh(gate x) * up x)), and its NaN count.
+  std::pair<double, uint64_t> control(uint32_t rows) const {
+    double err = 0, ref = 0;
+    uint64_t nans = 0;
+    const auto *x = static_cast<const __bf16 *>(input.contents());
+    const auto *y = static_cast<const __bf16 *>(output.contents());
+    for (const uint32_t r : {0u, rows - 1}) {
+      std::vector<double> h(kFfn);
+      for (uint32_t j = 0; j < kFfn; ++j) {
+        double g = 0, u = 0;
+        for (uint32_t k = 0; k < kHidden; ++k) {
+          const double v = double(x[uint64_t{r} * kHidden + k]);
+          g += double(values[0][uint64_t{j} * kHidden + k]) * v;
+          u += double(values[1][uint64_t{j} * kHidden + k]) * v;
+        }
+        h[j] = 0.5 * g * (1 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))) * u;
+      }
+      for (uint32_t i = 0; i < kHidden; ++i) {
+        double want = 0;
+        for (uint32_t j = 0; j < kFfn; ++j) want += double(values[2][uint64_t{i} * kFfn + j]) * h[j];
+        const double got = double(y[uint64_t{r} * kHidden + i]);
+        if (!std::isfinite(got)) {
+          ++nans;
+          continue;
+        }
+        err += (got - want) * (got - want);
+        ref += want * want;
+      }
+    }
+    return {std::sqrt(err / std::max(ref, 1e-30)), nans};
+  }
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -420,11 +622,12 @@ int main(int argc, char **argv) {
       std::stringstream list(argv[6]);
       for (std::string item; std::getline(list, item, '+');) aloneRows.push_back(uint32_t(std::stoul(item)));
     }
-    const bool rounds = std::string(argv[3]) == "rounds", recheck = std::string(argv[3]) == "recheck";
+    const bool rounds = std::string(argv[3]) == "rounds", recheck = std::string(argv[3]) == "recheck",
+               prefillSplit = std::string(argv[3]) == "prefill";
     // chain<N>: the alone phase also times N calls chained by the shared event (no split).
     const uint32_t chainDepth =
         std::string(argv[3]).rfind("chain", 0) == 0 ? uint32_t(std::stoul(std::string(argv[3]).substr(5))) : 0;
-    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !chainDepth;
+    const bool splitting = std::string(argv[3]) != "none" && !rounds && !recheck && !prefillSplit && !chainDepth;
     std::vector<Mode> aloneModes;
     for (const std::string &name : split(argv[2])) {
       const auto mode = modeNamed(name);
@@ -623,6 +826,150 @@ int main(int argc, char **argv) {
           }
           for (auto &arm : arms)
             if (arm) purge(*arm->program);
+        }
+        candidates.clear();
+      }
+      if (prefillSplit) {
+        // Cells "layer:rows:share+share+..." (the filter argument), H-PF: one Gemma layer's FFN half of `rows` prompt
+        // rows (GpuLayer: the dense FFN and the MoE experts on Splash's prefill kernels). Arms, in kPrefillRounds
+        // interleaved rounds (order forward, then reversed), each opened by an A/A pair of gpu_layer:
+        //   gpu_layer   the GPU runs the dense FFN and the experts (the reference)
+        //   share_<s>   the ANE (the first alone-mode) runs the dense FFN of s % of the rows (multiples of 16; 100:
+        //               all of it) while the GPU runs the rest and the experts
+        //   gpu_dense   the GPU's dense FFN alone; ane_alone the ANE's dense FFN alone (ANE vs GPU, same rows)
+        //   gpu_moe     the GPU's experts alone: its GPU ms against share_100's (the experts beside the ANE) is the
+        //               GPU's loss to the ANE's memory traffic (PF-R1)
+        // Each window: at least 10 steps, until `evaluations` or 0.45 s, so a cell's GPU load stays near 30 s; the
+        // wall and the GPU ms (the command's) per step.
+        constexpr uint32_t kPrefillRounds = 5;
+        uint32_t maxRows = 0;
+        for (const std::string &cell : filters)
+          maxRows = std::max(maxRows, uint32_t(std::stoul(cell.substr(cell.find(':') + 1))));
+        if (maxRows > SPLASH_PREFILL_TOKEN_BUDGET) throw std::invalid_argument("rows past the prefill token budget");
+        GpuLayer gpuLayer(backend, maxRows);
+        for (const std::string &cell : filters) {
+          const auto first = cell.find(':'), second = cell.find(':', first + 1);
+          if (cell.substr(0, first) != "layer") throw std::invalid_argument("prefill cells are layer:rows:shares");
+          const uint32_t rows = uint32_t(std::stoul(cell.substr(first + 1, second - first - 1)));
+          std::vector<double> shares;
+          std::stringstream list(cell.substr(second + 1));
+          for (std::string item; std::getline(list, item, '+');) shares.push_back(std::stod(item));
+          const std::string base = "phase=prefill_layer mode=" + aloneModes[0].name() + " rows=" +
+                                   std::to_string(rows) + " gpu_dense=" + gpuLayer.denseFormats +
+                                   " gpu_experts=" + GpuLayer::env("SPLIT_GPU_EXPERTS", "af3g64") + "x" +
+                                   std::to_string(GpuLayer::kExperts) + "_top" +
+                                   std::to_string(gpuLayer.shape.expertsPerToken);
+          guard(base);
+          {
+            static_cast<void>(gpuLayer.submit(rows, rows).wait());
+            const auto [relRms, nans] = gpuLayer.control(rows);
+            const bool finite = gpuLayer.moeFinite(rows);
+            const bool ok = nans == 0 && relRms <= kControlTolerance && finite;
+            emit("event=gpu_control " + tag + " " + base + " dense_nan=" + std::to_string(nans) +
+                 " dense_rel_rms=" + fmt(relRms, 5) + " tolerance=" + fmt(kControlTolerance, 2) + " moe_finite=" +
+                 (finite ? "1" : "0") + " verdict=" + (ok ? "ok" : "INVALID(control)"));
+            if (!ok) {
+              ++invalid;
+              continue;
+            }
+          }
+          // The ANE's programs, one per row count.
+          std::vector<uint32_t> aneRowCounts;
+          const auto aneRowsOf = [&](double share) {
+            if (share >= 100) return rows;
+            return std::min(rows - 48, std::max<uint32_t>(16, uint32_t(std::lround(share / 100.0 * rows / 16.0)) * 16));
+          };
+          for (const double share : shares) aneRowCounts.push_back(aneRowsOf(share));
+          aneRowCounts.push_back(rows);
+          std::ranges::sort(aneRowCounts);
+          aneRowCounts.erase(std::unique(aneRowCounts.begin(), aneRowCounts.end()), aneRowCounts.end());
+          std::vector<Layer> layers;
+          layers.reserve(aneRowCounts.size()); // the runners bind the layers' surfaces: no reallocation
+          std::map<uint32_t, std::optional<Ready>> programs;
+          for (const uint32_t a : aneRowCounts) {
+            const std::string head = base + " ane_rows=" + std::to_string(a);
+            guard(head);
+            emit("event=progress " + tag + " " + head + " step=" + std::to_string(++step) + " " + resources());
+            layers.push_back(build(backend, candidate("ffn", 1.0), aloneModes[0], a, 0x5eed7000ull + step,
+                                   "prefill_ffn_" + ident(aloneModes[0].name()) + "_r" + std::to_string(a) + "_rev" +
+                                       std::to_string(kSplitToolRev)));
+            programs[a] = prepare(backend, layers.back(), tag, head, invalid);
+          }
+          struct Arm final {
+            std::string label;
+            uint32_t denseRows, moeRows, aneRows;
+          };
+          std::vector<Arm> armList{{"gpu_layer", rows, rows, 0}};
+          for (const double share : shares) {
+            const uint32_t a = aneRowsOf(share);
+            armList.push_back({"share_" + fmt(share, 1), rows - std::min(a, rows), rows, a});
+          }
+          armList.push_back({"gpu_dense", rows, 0, 0});
+          armList.push_back({"gpu_moe", 0, rows, 0});
+          armList.push_back({"ane_alone", 0, 0, rows});
+          std::erase_if(armList, [&](const Arm &arm) { return arm.aneRows && !programs[arm.aneRows]; });
+          struct Window final {
+            Stats wall, gpu;
+          };
+          const auto stepWindow = [&](const Arm &arm) {
+            std::vector<double> walls, gpus;
+            const auto once = [&] {
+              const auto start = AwakeClock::now();
+              std::optional<metal::CommandTicket> ticket;
+              if (arm.denseRows || arm.moeRows) ticket.emplace(gpuLayer.submit(arm.denseRows, arm.moeRows));
+              if (arm.aneRows) programs[arm.aneRows]->runner->run(1);
+              const double gpu = ticket ? ticket->wait().gpuSeconds * 1e3 : 0.0;
+              return std::pair{millisecondsSince(start), gpu};
+            };
+            for (uint32_t i = 0; i < 3; ++i) once();
+            const auto start = AwakeClock::now();
+            while (walls.size() < evaluations && (walls.size() < 10 || millisecondsSince(start) < 450)) {
+              const auto [wall, gpu] = once();
+              walls.push_back(wall);
+              gpus.push_back(gpu);
+            }
+            return Window{stats(walls), stats(gpus)};
+          };
+          const size_t m = armList.size();
+          std::vector<std::vector<double>> ratios(m), medians(m), gpuMs(m);
+          double aaMax = 0;
+          for (uint32_t r = 0; r < kPrefillRounds; ++r) {
+            const Window a1 = stepWindow(armList[0]), a2 = stepWindow(armList[0]);
+            const double aa = std::fabs(a1.wall.median - a2.wall.median) / ((a1.wall.median + a2.wall.median) / 2);
+            aaMax = std::max(aaMax, aa);
+            emit("event=prefill_aa " + tag + " " + base + " round=" + std::to_string(r + 1) + " " +
+                 statFields("a1", a1.wall) + " " + statFields("a2", a2.wall) + " aa_spread=" + fmt(aa, 4) +
+                 " verdict=ok");
+            std::vector<size_t> order(m);
+            std::iota(order.begin(), order.end(), size_t{0});
+            if (r % 2) std::reverse(order.begin(), order.end());
+            std::vector<double> got(m, 0);
+            for (const size_t i : order) {
+              const Window w = stepWindow(armList[i]);
+              got[i] = w.wall.median;
+              gpuMs[i].push_back(w.gpu.median);
+              emit("event=prefill_window " + tag + " " + base + " round=" + std::to_string(r + 1) + " arm=" +
+                   armList[i].label + " " + statFields("wall", w.wall) + " " + statFields("gpu", w.gpu) +
+                   " verdict=ok");
+            }
+            for (size_t i = 0; i < m; ++i) medians[i].push_back(got[i]), ratios[i].push_back(got[i] / got[0]);
+          }
+          for (size_t i = 0; i < m; ++i) {
+            const Stats per = stats(medians[i]), ratio = stats(ratios[i]), gpu = stats(gpuMs[i]);
+            const std::string result = i == 0                                      ? "reference"
+                                       : ratio.max < 1.0 && 1.0 - ratio.max > aaMax   ? "gain"
+                                       : ratio.min > 1.0 && ratio.min - 1.0 > aaMax ? "slower"
+                                                                                    : "within_noise";
+            emit("event=prefill_summary " + tag + " " + base + " arm=" + armList[i].label + " dense_gpu_rows=" +
+                 std::to_string(armList[i].denseRows) + " moe_rows=" + std::to_string(armList[i].moeRows) +
+                 " ane_rows=" + std::to_string(armList[i].aneRows) + " rounds=" + std::to_string(kPrefillRounds) +
+                 " " + statFields("wall_round_median", per) + " " + statFields("gpu_round_median", gpu) + " " +
+                 statFields("ratio_to_gpu_layer", ratio) + " aa_spread_max=" + fmt(aaMax, 4) + " result=" + result +
+                 " verdict=ok");
+          }
+          for (auto &[a, program] : programs)
+            if (program) purge(*program->program);
+          std::this_thread::sleep_for(std::chrono::seconds(3)); // the live engine's GPU between cells
         }
         candidates.clear();
       }
