@@ -12,12 +12,19 @@
 //   surf-int8, surf-fp16  IOSurface inputs as AneFfn's: int8 dequantized by 1/128, per-row fp16 scales after the
 //                         matmul; or fp16
 //   const-fp16            BLOBFILE fp16 constants
-//   const-int8            int8 constants, per-row scale, constexpr_blockwise_shift_scale
-//   int4-b32, uint4-b32   int4 (uint4 with an offset of 8) constants, an fp16 scale per 32 inputs,
-//                         constexpr_blockwise_shift_scale
-//   lut4-t, lut4-g64,     uint4/uint6/uint8 indices into an fp16 LUT of 16/64/256 entries, per tensor (t) or per 64
-//   lut6-g64, lut8-g64    output rows (g64), constexpr_lut_to_dense
-// Rows are the drafted tokens' lanes (1 or 4). Each case's program is checked against a CPU fp32 reference over the
+//   const-int8            int8 constants dequantized by 1/128, per-row fp16 scales after the matmul (AneFfn's
+//                         weights as constants)
+//   shift-<type><bits>    constexpr_blockwise_shift_scale constants, an fp16 scale per 32 inputs
+//   lut<bits>-t, -g64     indices into an fp16 LUT, per tensor (t) or per 64 output rows, constexpr_lut_to_dense
+//   sparse<pct>[-s24]     constexpr_sparse_to_dense with that share of random zeros (s24: a 2:4 mask)
+//   lowrank<d>            each matrix as fp16 factors A (out x in/d) B (in/d x in)
+//   lookup<bits>-g, -ga   1/2-bit weights by table lookup: per group of 4 inputs a matmul tables the partial sums,
+//                         gather (g) or gather_along_axis (ga) picks them by the weights' uint8 codes, reduce_sum
+//   <mode>-a8             int8 activations: AneFfn's per-token quantize/dequantize before every matmul, the token's
+//                         scale after it (the control's reference quantizes the same way; the extra error against
+//                         the fp32 reference is logged apart)
+// Rows are the drafted tokens' lanes (1 and 4 unless the filter list holds rows=A+B+...; "alone" in it skips the GPU
+// load). Each case's program is checked against a CPU fp32 reference over the
 // same (dequantized) weights before it is timed (the control: a NaN-poisoned output, then relative RMS error at most
 // 3%); a failed control makes the case INVALID and it is not timed; a program the compiler refuses is reported with
 // its error (verdict=refused). Program names are fixed per case and tool_rev, so the service's compilation cache
@@ -25,9 +32,11 @@
 // case filter is a substring of the case name (e.g. "int4-b32-narrow"); cases matching any filter run.
 #include "AneBench.hpp"
 
+#include <functional>
+
 namespace {
 
-constexpr uint32_t kToolRev = 2;
+constexpr uint32_t kToolRev = 3;
 
 struct Dims final {
   uint32_t input, hidden, q, ffn, post, blocks;
@@ -71,6 +80,41 @@ struct Drafter final {
   }
 };
 
+// Lookup weights (T-MAC / LUT-GEMM style): `bits`-bit codes in groups of kLookupGroup inputs, one uint8 index per
+// output and group naming the group's codes, and the table matrix `<name>_lm` [2^(group bits), group] whose row t
+// holds the weights the index t stands for. Indices `<name>_li`: [1, groups, n] for gather, [1, groups, n, rows] for
+// gather_along_axis.
+constexpr uint32_t kLookupGroup = 4;
+Matrix lookupMatrix(const std::string &name, uint32_t n, uint32_t k, const Mode &mode, uint32_t rows, uint64_t &seed,
+                    Blob &blob) {
+  Matrix m;
+  m.name = name, m.n = n, m.k = k;
+  const uint32_t g = kLookupGroup, groups = k / g, table = 1u << (g * mode.bits), mask = (1u << mode.bits) - 1;
+  // 1-bit: -1, +1; 2-bit: -1.5, -0.5, 0.5, 1.5 (RMS 1.118).
+  const float scale = 1.7f / std::sqrt(float(k)) / (mode.bits == 1 ? 1.0f : 1.118f);
+  const auto value = [&](uint32_t code) {
+    return _Float16((mode.bits == 1 ? (code ? 1.0f : -1.0f) : float(code) - 1.5f) * scale);
+  };
+  std::vector<_Float16> lut(uint64_t{table} * g);
+  for (uint32_t t = 0; t < table; ++t)
+    for (uint32_t j = 0; j < g; ++j) lut[t * g + j] = value((t >> (mode.bits * j)) & mask);
+  const uint32_t copies = mode.grouped ? rows : 1;
+  std::vector<uint8_t> indices(uint64_t{groups} * n * copies);
+  m.dense.resize(uint64_t{n} * k);
+  for (uint32_t group = 0; group < groups; ++group)
+    for (uint32_t row = 0; row < n; ++row) {
+      const uint8_t index = uint8_t(splitmix(seed) & (table - 1));
+      for (uint32_t c = 0; c < copies; ++c) indices[(uint64_t{group} * n + row) * copies + c] = index;
+      for (uint32_t j = 0; j < g; ++j) m.dense[uint64_t{row} * k + group * g + j] = lut[index * g + j];
+    }
+  m.definition.push_back(blobConst("fp16", dims(table, g), name + "_lm", blob.add(lut)));
+  const std::string shape = "[1, " + std::to_string(groups) + ", " + std::to_string(n) +
+                            (mode.grouped ? ", " + std::to_string(rows) : std::string()) + "]";
+  m.definition.push_back(blobConst("uint8", shape, name + "_li", blob.add(indices.data(), indices.size(), kUInt8)));
+  m.bytes = indices.size() + 2ull * lut.size();
+  return m;
+}
+
 Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
   Drafter d;
   d.shape = shape;
@@ -87,17 +131,28 @@ Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
   d.output = ane::Surface::create(backend, d.chunkRows, d.chunks * R, Element::Float16);
   Blob blob;
   const Mode &mode = shape.mode;
-  d.matrices.push_back(makeMatrix(backend, "wpre", D.hidden, D.input, mode, seed, blob));
+  // LowRank: the factors B (rank x in), then A (out x rank).
+  const auto add = [&](const std::string &name, uint32_t n, uint32_t k) {
+    if (mode.kind == Mode::LowRank) {
+      const Mode fp16{Mode::ConstFp16};
+      d.matrices.push_back(makeMatrix(backend, name + "b", k / mode.rank, k, fp16, seed, blob));
+      d.matrices.push_back(makeMatrix(backend, name + "a", n, k / mode.rank, fp16, seed, blob));
+    } else if (mode.kind == Mode::Lookup) {
+      d.matrices.push_back(lookupMatrix(name, n, k, mode, R, seed, blob));
+    } else {
+      d.matrices.push_back(makeMatrix(backend, name, n, k, mode, seed, blob));
+    }
+  };
+  add("wpre", D.hidden, D.input);
   for (uint32_t b = 0; b < D.blocks; ++b) {
     const std::string i = std::to_string(b);
-    d.matrices.push_back(makeMatrix(backend, "wq" + i, D.q, D.hidden, mode, seed, blob));
-    d.matrices.push_back(makeMatrix(backend, "wo" + i, D.hidden, D.q, mode, seed, blob));
-    d.matrices.push_back(makeMatrix(backend, "wg" + i, D.ffn, D.hidden, mode, seed, blob));
-    d.matrices.push_back(makeMatrix(backend, "wu" + i, D.ffn, D.hidden, mode, seed, blob));
-    d.matrices.push_back(makeMatrix(backend, "wd" + i, D.hidden, D.ffn, mode, seed, blob));
+    add("wq" + i, D.q, D.hidden);
+    add("wo" + i, D.hidden, D.q);
+    add("wg" + i, D.ffn, D.hidden);
+    add("wu" + i, D.ffn, D.hidden);
+    add("wd" + i, D.hidden, D.ffn);
   }
-  for (uint32_t c = 0; c < d.chunks; ++c)
-    d.matrices.push_back(makeMatrix(backend, "wh" + std::to_string(c), d.chunkRows, D.hidden, mode, seed, blob));
+  for (uint32_t c = 0; c < d.chunks; ++c) add("wh" + std::to_string(c), d.chunkRows, D.hidden);
   auto *in = static_cast<uint8_t *>(d.input.buffer.contents());
   for (uint32_t row = 0; row < D.input; ++row)
     for (uint32_t r = 0; r < R; ++r)
@@ -122,13 +177,48 @@ Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
       line(blobConst("fp16", dims(m.n, 1), m.name + "_s", m.scaleOffset));
     }
   }
-  const auto project = [&](const std::string &out, const std::string &weights, const std::string &x) {
+  std::map<std::string, bool> quantized; // a8: the inputs already quantized
+  std::function<void(const std::string &, const std::string &, const std::string &)> project;
+  project = [&](const std::string &out, const std::string &weights, const std::string &x) {
+    if (mode.kind == Mode::LowRank && !byName.contains(weights)) {
+      const Matrix &b = *byName.at(weights + "b");
+      line(f16t(b.n, R) + " " + out + "_lr = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " +
+           weights + "b_w, y = " + x + ")");
+      project(out, weights + "a", out + "_lr");
+      return;
+    }
     const Matrix &m = *byName.at(weights);
-    const bool scaled = mode.kind == Mode::Surf && mode.bits == 8;
-    const std::string product = scaled ? out + "_m" : out;
-    line(f16t(m.n, R) + " " + product + " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " +
-         weights + (mode.kind == Mode::Surf && mode.bits == 16 ? "_t" : "_w") + ", y = " + x + ")");
-    if (scaled) line(f16t(m.n, R) + " " + out + " = mul(x = " + product + ", y = " + weights + "_s)");
+    if (mode.kind == Mode::Lookup) {
+      const uint32_t groups = m.k / kLookupGroup, table = 1u << (kLookupGroup * mode.bits);
+      const std::string G = std::to_string(groups), N = std::to_string(m.n), r = std::to_string(R), p = out + "_k";
+      const auto t4 = [&](const std::string &a, const std::string &b) {
+        return "tensor<fp16, [1, " + G + ", " + a + ", " + b + "]> ";
+      };
+      line(t4(std::to_string(kLookupGroup), r) + p + "x = reshape(x = " + x + ", shape = tensor<int32, [4]>([1, " + G +
+           ", " + std::to_string(kLookupGroup) + ", " + r + "]))");
+      line(t4(std::to_string(table), r) + p + "t = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " +
+           weights + "_lm, y = " + p + "x)");
+      line(t4(N, r) + p + "g = " +
+           (mode.grouped ? "gather_along_axis(x = " + p + "t, indices = " + weights + "_li, axis = int32(2)"
+                         : "gather(x = " + p + "t, indices = " + weights + "_li, axis = int32(2), batch_dims = int32(2)") +
+           ", validate_indices = bool(false))");
+      line(f16t(m.n, R) + " " + out + " = reduce_sum(x = " + p +
+           "g, axes = tensor<int32, [1]>([1]), keep_dims = bool(true))");
+      return;
+    }
+    if (mode.a8 && !quantized[x]) {
+      quantizeActivationsMil(line, x, m.k, R);
+      quantized[x] = true;
+    }
+    const int steps = int(mode.rowScaled()) + int(mode.a8);
+    const auto name = [&](int step) { return step == steps ? out : out + "_m" + std::to_string(step); };
+    line(f16t(m.n, R) + " " + name(0) + " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " +
+         weights + (mode.kind == Mode::Surf && mode.bits == 16 ? "_t" : "_w") + ", y = " + x +
+         (mode.a8 ? "_a" : "") + ")");
+    int step = 0;
+    if (mode.rowScaled()) line(f16t(m.n, R) + " " + name(step + 1) + " = mul(x = " + name(step) + ", y = " + weights +
+                               "_s)"), ++step;
+    if (mode.a8) line(f16t(m.n, R) + " " + name(step + 1) + " = mul(x = " + name(step) + ", y = " + x + "_as)"), ++step;
   };
   const auto norm = [&](const std::string &out, const std::string &x) {
     line(f16t(D.hidden, R) + " " + out + "_sq = mul(x = " + x + ", y = " + x + ")");
@@ -188,10 +278,12 @@ Drafter build(metal::MetalBackend &backend, const Case &shape, uint64_t seed) {
 }
 
 // The CPU fp32 reference of the program over the same weights: output[c * chunkRows + row][r].
-std::vector<float> reference(const Drafter &d) {
+// a8: each projection's input rounded to its int8 grid as the program does.
+std::vector<float> reference(const Drafter &d, bool a8) {
   const Dims &D = d.shape.dims();
   const uint32_t R = d.shape.rows;
-  const auto project = [&](const Matrix &m, const std::vector<float> &x) { // x: [k][R]
+  const auto project = [&](const Matrix &m, std::vector<float> x) { // x: [k][R]
+    if (a8) quantizeActivations(x, m.k, R);
     std::vector<float> y(uint64_t{m.n} * R, 0.0f);
     std::vector<float> row(m.k);
     for (uint32_t n = 0; n < m.n; ++n) {
@@ -219,26 +311,32 @@ std::vector<float> reference(const Drafter &d) {
   for (uint32_t row = 0; row < D.input; ++row)
     for (uint32_t r = 0; r < R; ++r)
       x[uint64_t{row} * R + r] = float(reinterpret_cast<const _Float16 *>(in + uint64_t{row} * d.input.strideBytes)[r]);
+  // The next matrix in build order on x; LowRank: its two factors.
   size_t index = 0;
-  std::vector<float> h = project(d.matrices[index++], x);
+  const auto next = [&](const std::vector<float> &v) {
+    std::vector<float> y = project(d.matrices[index++], v);
+    if (d.shape.mode.kind == Mode::LowRank) y = project(d.matrices[index++], y);
+    return y;
+  };
+  std::vector<float> h = next(x);
   for (uint32_t b = 0; b < D.blocks; ++b) {
-    const Matrix &q = d.matrices[index++], &o = d.matrices[index++], &g = d.matrices[index++],
-                 &u = d.matrices[index++], &dn = d.matrices[index++];
-    std::vector<float> a = project(o, project(q, norm(h)));
+    std::vector<float> a = next(norm(h));
+    a = next(a);
     for (size_t i = 0; i < h.size(); ++i) h[i] += a[i];
     const std::vector<float> n2 = norm(h);
-    std::vector<float> gv = project(g, n2), uv = project(u, n2);
+    std::vector<float> gv = next(n2);
+    const std::vector<float> uv = next(n2);
     for (size_t i = 0; i < gv.size(); ++i) {
       const float v = gv[i];
       gv[i] = 0.5f * v * (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v))) * uv[i];
     }
-    a = project(dn, gv);
+    a = next(gv);
     for (size_t i = 0; i < h.size(); ++i) h[i] += a[i];
   }
   const std::vector<float> nf = norm(h);
   std::vector<float> out;
   for (uint32_t c = 0; c < d.chunks; ++c) {
-    const std::vector<float> l = project(d.matrices[index++], nf);
+    const std::vector<float> l = next(nf);
     out.insert(out.end(), l.begin(), l.end());
   }
   return out;
@@ -279,6 +377,10 @@ int main(int argc, char **argv) {
       for (std::string item; std::getline(list, item, '+');) rowList.push_back(uint32_t(std::stoul(item)));
       filters.erase(at);
     }
+    // "alone" in the filter list: the ANE alone only, no GPU-load phase.
+    const auto aloneAt = std::ranges::find(filters, std::string("alone"));
+    const bool aloneOnly = aloneAt != filters.end();
+    if (aloneOnly) filters.erase(aloneAt);
     if (const char *home = std::getenv("HOME")) {
       const std::filesystem::path dir = std::filesystem::path(home) / ".omlx" / "logs";
       std::filesystem::create_directories(dir);
@@ -397,7 +499,23 @@ int main(int argc, char **argv) {
         std::memset(d.output.buffer.contents(), 0x7e, d.output.buffer.sizeBytes()); // fp16 NaN pattern
         runner.run(1);
         const uint64_t wired2 = wiredBytes(), aned2 = anedResident();
-        const std::vector<float> expected = reference(d);
+        const std::vector<float> expected = reference(d, c.mode.a8);
+        std::string a8Error;
+        if (c.mode.a8) {
+          // The extra error int8 activations add: the quantized CPU reference and the program against the fp32 one.
+          const std::vector<float> exact = reference(d, false);
+          double qSq = 0, aneSq = 0, exactSq = 0;
+          for (uint32_t chunk = 0; chunk < d.chunks; ++chunk)
+            for (uint32_t row = 0; row < d.chunkRows; ++row)
+              for (uint32_t r = 0; r < c.rows; ++r) {
+                const uint64_t i = (uint64_t{chunk} * d.chunkRows + row) * c.rows + r;
+                qSq += double(expected[i] - exact[i]) * (expected[i] - exact[i]);
+                aneSq += double(outputAt(d, chunk, row, r) - exact[i]) * (outputAt(d, chunk, row, r) - exact[i]);
+                exactSq += double(exact[i]) * exact[i];
+              }
+          a8Error = " a8_cpu_rel_rms_vs_fp=" + fmt(std::sqrt(qSq / std::max(exactSq, 1e-30)), 5) +
+                    " ane_rel_rms_vs_fp=" + fmt(std::sqrt(aneSq / std::max(exactSq, 1e-30)), 5);
+        }
         double errSq = 0, refSq = 0;
         uint64_t nans = 0, argmaxMatch = 0;
         const uint32_t vocab = vocabulary(c.head);
@@ -424,7 +542,7 @@ int main(int argc, char **argv) {
         emit("event=control " + tag + " " + head + " outputs=" + std::to_string(uint64_t{d.outputRows} * c.rows) +
              " nan=" + std::to_string(nans) + " rel_rms=" + fmt(relRms, 5) + " tolerance=" + fmt(kControlTolerance, 2) +
              (vocab ? " argmax_match=" + std::to_string(argmaxMatch) + "/" + std::to_string(c.rows) : "") +
-             " verdict=" + (controlOk ? "ok" : "INVALID(control)"));
+             a8Error + " verdict=" + (controlOk ? "ok" : "INVALID(control)"));
         emit("event=memory " + tag + " " + head + " compile_load_ms=" + fmt(compileMs, 0) + " weight_mib=" +
              mib(d.weightBytes()) + " own_footprint_mib=" + mib(footprint1) + " own_footprint_delta_load_mib=" +
              mibDelta(footprint1, footprint0) + " wired_delta_load_mib=" + mibDelta(wired1, wired0) +
@@ -449,6 +567,12 @@ int main(int argc, char **argv) {
              statFields("chained_step", aloneChain) + " weight_mib=" + mib(d.weightBytes()) +
              " weight_gbps_at_median=" + fmt(double(d.weightBytes()) / 1e6 / aloneChain.median, 1) + " verdict=ok");
 
+        if (aloneOnly) {
+          purge(*program);
+          program.reset();
+          ++done;
+          continue;
+        }
         // GPU alone, then GPU with the ANE, then alone again: one GPU run under 30 s.
         emit("event=progress " + tag + " " + head + " phase=gpu_load");
         gpu.start();

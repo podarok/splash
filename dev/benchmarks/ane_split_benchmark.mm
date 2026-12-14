@@ -21,7 +21,7 @@
 
 namespace {
 
-constexpr uint32_t kSplitToolRev = 1;
+constexpr uint32_t kSplitToolRev = 2;
 constexpr uint32_t kHidden = 2816;
 constexpr double kGpuBytesPerWeight = 4.5 / 8.0;
 constexpr uint32_t kAloneRows[] = {1, 4, 16, 512}, kSplitRows[] = {1, 4, 16};
@@ -168,14 +168,22 @@ Layer build(metal::MetalBackend &backend, Spec spec, const Mode &mode, uint32_t 
     }
   }
   const auto ref = [&](const std::string &name) { return name == "x" ? std::string("x_t") : name; };
+  std::map<std::string, bool> quantized; // a8: the inputs already quantized
   for (const Op &op : L.spec.ops) {
     const std::string T = f16t(L.size.at(op.out), R) + " ";
     if (op.kind == Op::Project) {
       const Matrix &m = L.matrices[op.matrix];
-      const std::string product = surfInt8 ? op.out + "_m" : op.out;
-      line(f16t(m.n, R) + " " + product + " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " +
-           m.name + (surfFp16 ? "_t" : "_w") + ", y = " + ref(op.a) + ")");
-      if (surfInt8) line(T + op.out + " = mul(x = " + product + ", y = " + m.name + "_s)");
+      if (mode.a8 && !quantized[op.a]) {
+        quantizeActivationsMil(line, ref(op.a), m.k, R);
+        quantized[op.a] = true;
+      }
+      const int steps = int(mode.rowScaled()) + int(mode.a8);
+      const auto name = [&](int step) { return step == steps ? op.out : op.out + "_m" + std::to_string(step); };
+      line(f16t(m.n, R) + " " + name(0) + " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " +
+           m.name + (surfFp16 ? "_t" : "_w") + ", y = " + ref(op.a) + (mode.a8 ? "_a" : "") + ")");
+      int step = 0;
+      if (mode.rowScaled()) line(T + name(step + 1) + " = mul(x = " + name(step) + ", y = " + m.name + "_s)"), ++step;
+      if (mode.a8) line(T + name(step + 1) + " = mul(x = " + name(step) + ", y = " + ref(op.a) + "_as)"), ++step;
     } else if (op.kind == Op::Add) {
       line(T + op.out + " = add(x = " + op.a + ", y = " + op.b + ")");
     } else {
@@ -207,8 +215,9 @@ Layer build(metal::MetalBackend &backend, Spec spec, const Mode &mode, uint32_t 
   return L;
 }
 
-// Relative RMS error and NaN count of the output against the CPU fp32 reference on up to 4 of the rows.
-std::pair<double, uint64_t> control(const Layer &L) {
+// Relative RMS error and NaN count of the output against the CPU fp32 reference on up to 4 of the rows; a8: each
+// projection's input rounded to its int8 grid as the program does.
+std::pair<double, uint64_t> control(const Layer &L, bool a8) {
   std::vector<uint32_t> rows{0};
   for (const uint32_t r : {L.rows - 1, L.rows / 2, 1u})
     if (r < L.rows && std::ranges::find(rows, r) == rows.end()) rows.push_back(r);
@@ -222,10 +231,11 @@ std::pair<double, uint64_t> control(const Layer &L) {
       x[c * S + s] = float(reinterpret_cast<const _Float16 *>(in + uint64_t{c} * L.input.strideBytes)[rows[s]]);
   std::vector<float> row;
   for (const Op &op : L.spec.ops) {
-    const std::vector<float> &a = value.at(op.a);
+    std::vector<float> a = value.at(op.a);
     std::vector<float> out;
     if (op.kind == Op::Project) {
       const Matrix &m = L.matrices[op.matrix];
+      if (a8) quantizeActivations(a, m.k, S);
       out.assign(uint64_t{m.n} * S, 0.0f);
       row.resize(m.k);
       for (uint32_t n = 0; n < m.n; ++n) {
@@ -325,10 +335,12 @@ std::optional<Ready> prepare(metal::MetalBackend &backend, Layer &L, const std::
                                           ready.program->bind(procedure, inputs, L.output));
   std::memset(L.output.buffer.contents(), 0x7e, L.output.buffer.sizeBytes()); // fp16 NaN pattern
   ready.runner->run(1);
-  const auto [relRms, nans] = control(L);
+  const auto [relRms, nans] = control(L, L.mode.a8);
   const bool ok = nans == 0 && relRms <= kControlTolerance;
+  // a8: the program against the fp32 reference, the int8 activations' extra error included.
+  const std::string a8Error = L.mode.a8 ? " ane_rel_rms_vs_fp=" + fmt(control(L, false).first, 5) : "";
   emit("event=control " + tag + " " + head + " compile_load_ms=" + fmt(ready.compileMs, 0) + " nan=" +
-       std::to_string(nans) + " rel_rms=" + fmt(relRms, 5) + " tolerance=" + fmt(kControlTolerance, 2) +
+       std::to_string(nans) + " rel_rms=" + fmt(relRms, 5) + " tolerance=" + fmt(kControlTolerance, 2) + a8Error +
        " verdict=" + (ok ? "ok" : "INVALID(control)"));
   if (!ok) {
     purge(*ready.program);
@@ -342,11 +354,18 @@ std::optional<Ready> prepare(metal::MetalBackend &backend, Layer &L, const std::
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc < 4 || argc > 6) {
-      std::fprintf(stderr, "usage: ane-split-benchmark <metallib> <alone-modes> <split-mode> [evaluations] "
-                           "[candidate-filter[,...]]\n");
+    if (argc < 4 || argc > 7) {
+      std::fprintf(stderr, "usage: ane-split-benchmark <metallib> <alone-modes> <split-mode|none> [evaluations] "
+                           "[candidate-filter[,...]] [alone-rows, e.g. 1+4+16+512]\n");
       return 2;
     }
+    std::vector<uint32_t> aloneRows(std::begin(kAloneRows), std::end(kAloneRows));
+    if (argc == 7) {
+      aloneRows.clear();
+      std::stringstream list(argv[6]);
+      for (std::string item; std::getline(list, item, '+');) aloneRows.push_back(uint32_t(std::stoul(item)));
+    }
+    const bool splitting = std::string(argv[3]) != "none";
     std::vector<Mode> aloneModes;
     for (const std::string &name : split(argv[2])) {
       const auto mode = modeNamed(name);
@@ -356,13 +375,13 @@ int main(int argc, char **argv) {
       }
       aloneModes.push_back(*mode);
     }
-    const auto splitMode = modeNamed(argv[3]);
+    const auto splitMode = modeNamed(splitting ? argv[3] : "const-fp16");
     if (!splitMode) {
       std::fprintf(stderr, "unknown mode %s\n", argv[3]);
       return 2;
     }
     const uint32_t evaluations = argc >= 5 ? uint32_t(std::stoul(argv[4])) : 60;
-    const std::vector<std::string> filters = argc == 6 ? split(argv[5]) : std::vector<std::string>{};
+    const std::vector<std::string> filters = argc >= 6 ? split(argv[5]) : std::vector<std::string>{};
     if (const char *home = std::getenv("HOME")) {
       const std::filesystem::path dir = std::filesystem::path(home) / ".omlx" / "logs";
       std::filesystem::create_directories(dir);
@@ -405,7 +424,7 @@ int main(int argc, char **argv) {
         const uint64_t params = candidate(name, 1.0).params();
         // Alone.
         for (const Mode &mode : aloneModes)
-          for (const uint32_t rows : kAloneRows) {
+          for (const uint32_t rows : aloneRows) {
             const std::string head = "phase=alone candidate=" + name + " mode=" + mode.name() + " rows=" +
                                      std::to_string(rows);
             guard(head);
@@ -427,6 +446,7 @@ int main(int argc, char **argv) {
         // Split.
         const uint64_t gpuBytes = uint64_t(double(params) * kGpuBytesPerWeight);
         for (const uint32_t rows : kSplitRows) {
+          if (!splitting) break;
           const std::string base = "phase=split candidate=" + name + " mode=" + splitMode->name() + " rows=" +
                                    std::to_string(rows);
           const auto gpuAlone = [&] {

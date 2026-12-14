@@ -170,22 +170,37 @@ struct Blob final {
 };
 
 struct Mode final {
-  enum Kind { Surf, ConstFp16, Shift, Lut, Sparse } kind;
+  // ConstInt8: int8 constants dequantized by 1/128 and per-row scales after the matmul, AneFfn's weights as
+  // constants.
+  // LowRank: each matrix as two fp16 constant factors of rank in / `rank`. Lookup: `bits`-bit weights in groups of 4
+  // inputs, each token's partial sums of a group tabled by one small matmul and gathered by the weights' codes
+  // (grouped: gather_along_axis, else gather).
+  enum Kind { Surf, ConstFp16, Shift, Lut, Sparse, ConstInt8, LowRank, Lookup } kind;
   uint32_t bits = 16;
   bool isSigned = false, grouped = false; // Sparse: grouped = 2:4 structured mask
   uint32_t zeroPercent = 0;               // Sparse: the share of zero weights
-  std::string name() const {
+  // int8 activations: each projection's input rows quantized per token to int8 and dequantized before the matmul,
+  // AneFfn's W8A8 pattern (quantize, dequantize by 1/128, the token's scale after the matmul).
+  bool a8 = false;
+  uint32_t rank = 0; // LowRank: the divisor of the input width
+  std::string base() const {
     switch (kind) {
+    case LowRank: return "lowrank" + std::to_string(rank);
+    case Lookup: return "lookup" + std::to_string(bits) + (grouped ? "-ga" : "-g");
     case Surf: return bits == 8 ? "surf-int8" : "surf-fp16";
     case ConstFp16: return "const-fp16";
+    case ConstInt8: return "const-int8";
     case Shift: return std::string("shift-") + (isSigned ? "int" : "uint") + std::to_string(bits);
     case Lut: return "lut" + std::to_string(bits) + (grouped ? "-g64" : "-t");
     case Sparse: return "sparse" + std::to_string(zeroPercent) + (grouped ? "-s24" : "");
     }
     return "";
   }
+  std::string name() const { return base() + (a8 ? "-a8" : ""); }
+  // Whether the matmul's rows take per-row scales after it.
+  bool rowScaled() const { return (kind == Surf && bits == 8) || kind == ConstInt8; }
 };
-std::vector<Mode> allModes() {
+inline std::vector<Mode> allModes() {
   std::vector<Mode> modes{{Mode::Surf, 8}, {Mode::Surf, 16}, {Mode::ConstFp16, 16}};
   for (const uint32_t bits : {8u, 4u, 2u, 1u})
     for (const bool isSigned : {true, false}) modes.push_back({Mode::Shift, bits, isSigned});
@@ -193,6 +208,13 @@ std::vector<Mode> allModes() {
     for (const bool grouped : {false, true}) modes.push_back({Mode::Lut, bits, false, grouped});
   for (const uint32_t zeros : {0u, 50u, 75u}) modes.push_back({Mode::Sparse, 16, false, false, zeros});
   modes.push_back({Mode::Sparse, 16, false, true, 50});
+  modes.push_back({Mode::ConstInt8, 8, true});
+  modes.push_back({Mode::ConstInt8, 8, true, false, 0, true});
+  modes.push_back({Mode::Surf, 8, true, false, 0, true});
+  modes.push_back({Mode::ConstFp16, 16, false, false, 0, true});
+  for (const uint32_t rank : {2u, 4u, 8u}) modes.push_back({Mode::LowRank, 16, false, false, 0, false, rank});
+  for (const uint32_t bits : {1u, 2u})
+    for (const bool alongAxis : {false, true}) modes.push_back({Mode::Lookup, bits, false, alongAxis});
   return modes;
 }
 // The blob type of `bits`-wide data; int2 and int1 have none in MILBlob, so they take the unsigned one of their width
@@ -225,6 +247,34 @@ std::string blobConst(const std::string &type, const std::string &shape, const s
 
 // A projection's weights: an [n, k] surface input, or constants the program dequantizes into `<name>_w`; `dense`
 // holds the dequantized values the CPU reference uses for the latter.
+// AneFfn's per-token int8 activations (runtime/ops/AneFfn.cpp, the intermediate's quantization): `x` [channels, R]
+// quantized by its column's peak to int8 and dequantized by 1/128 as `<x>_a`; the matmul's product takes the token
+// scale `<x>_as` [1, R] after it.
+template <class Line> void quantizeActivationsMil(Line &&line, const std::string &x, uint64_t channels, uint64_t R) {
+  const std::string p = x + "_a";
+  line(f16t(channels, R) + " " + p + "abs = abs(x = " + x + ")");
+  line(f16t(1, R) + " " + p + "peak = reduce_max(x = " + p +
+       "abs, axes = tensor<int32, [1]>([2]), keep_dims = bool(true))");
+  line(f16t(1, R) + " " + p + "floor = maximum(x = " + p + "peak, y = " + fp16(0x1p-9) + ")");
+  line(f16t(1, R) + " " + p + "inv = real_div(x = " + fp16(127.0) + ", y = " + p + "floor)");
+  line(f16t(channels, R) + " " + p + "sc = mul(x = " + x + ", y = " + p + "inv)");
+  line("tensor<int8, " + dims(channels, R) + "> " + p + "q = quantize(input = " + p +
+       "sc, scale = fp16(1), output_dtype = string(\"int8\"))");
+  line(f16t(channels, R) + " " + p + " = dequantize(input = " + p + "q, scale = " + fp16(1.0 / 128.0) + ")");
+  line(f16t(1, R) + " " + p + "s = mul(x = " + p + "floor, y = " + fp16(128.0 / 127.0) + ")");
+}
+
+// The CPU twin of quantizeActivationsMil on x [channels][R], in place: each column rounded to its int8 grid.
+inline void quantizeActivations(std::vector<float> &x, uint64_t channels, uint64_t R) {
+  for (uint64_t r = 0; r < R; ++r) {
+    float peak = 0;
+    for (uint64_t c = 0; c < channels; ++c) peak = std::max(peak, std::fabs(x[c * R + r]));
+    const float floor = std::max(peak, 0x1p-9f);
+    for (uint64_t c = 0; c < channels; ++c)
+      x[c * R + r] = std::clamp(std::nearbyint(x[c * R + r] * 127.0f / floor), -128.0f, 127.0f) * floor / 127.0f;
+  }
+}
+
 struct Matrix final {
   std::string name;
   uint32_t n, k;
@@ -243,7 +293,8 @@ struct Matrix final {
   }
 };
 
-Matrix makeMatrix(metal::MetalBackend &backend, std::string name, uint32_t n, uint32_t k, const Mode &mode, uint64_t &seed,
+inline Matrix makeMatrix(metal::MetalBackend &backend, std::string name, uint32_t n, uint32_t k, const Mode &mode,
+                         uint64_t &seed,
                   Blob &blob) {
   Matrix m;
   m.name = std::move(name), m.n = n, m.k = k;
@@ -376,6 +427,28 @@ Matrix makeMatrix(metal::MetalBackend &backend, std::string name, uint32_t n, ui
     m.definition.push_back(f16t(n, k) + " " + w + " = constexpr_sparse_to_dense(nonzero_data = " + w + "v, mask = " +
                            w + "m)");
     m.bytes = (count + 7) / 8 + 2ull * values.size();
+    break;
+  }
+  case Mode::LowRank:
+  case Mode::Lookup:
+    throw std::logic_error(mode.name() + ": built by the drafter benchmark");
+  case Mode::ConstInt8: {
+    std::vector<_Float16> halves(n);
+    std::vector<int8_t> codes(count);
+    m.dense.resize(count);
+    for (uint32_t row = 0; row < n; ++row) {
+      halves[row] = _Float16(base * (0.75f + 0.5f * (uniform(seed) * 0.5f + 0.5f)));
+      for (uint32_t column = 0; column < k; ++column) {
+        const uint64_t i = uint64_t{row} * k + column;
+        codes[i] = int8_t(std::max(int(splitmix(seed) & 0xff) - 128, -127));
+        m.dense[i] = _Float16(float(codes[i]) / 128.0f * float(halves[row]));
+      }
+    }
+    m.definition.push_back(blobConst("int8", shape, w + "q", blob.add(codes.data(), codes.size(), kInt8)));
+    m.definition.push_back(f16t(n, k) + " " + w + " = dequantize(input = " + w + "q, scale = " + fp16(1.0 / 128.0) +
+                           ")");
+    m.definition.push_back(blobConst("fp16", dims(n, 1), m.name + "_s", blob.add(halves)));
+    m.bytes = count + 2ull * n;
     break;
   }
   }
