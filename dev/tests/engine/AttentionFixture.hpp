@@ -41,6 +41,8 @@ struct AttentionShape final {
   kv::Format format = kv::Format::Int8;
   bool valuesTokenMajor = false;
   ops::AttentionVariant variant{};
+  // A view in pages of other heads (kv::Layout::pageKvHeads, Gemma 4's full layers: 2 x 512 in 8 x 256), or none.
+  uint32_t pageKvHeads = 0, pageHeadDimension = 0;
 };
 // The pages of `layers` attention layers of a shape.
 [[nodiscard]] inline kv::Layout attentionLayout(const AttentionShape &shape, uint32_t layers = 1) noexcept {
@@ -49,7 +51,9 @@ struct AttentionShape final {
           .headDimension = shape.headDimension,
           .format = shape.format,
           .valuesTokenMajor = shape.valuesTokenMajor,
-          .reads = shape.valuesTokenMajor ? kv::Reads::SelectedBlocks : kv::Reads::EveryPage};
+          .reads = shape.valuesTokenMajor ? kv::Reads::SelectedBlocks : kv::Reads::EveryPage,
+          .pageKvHeads = shape.pageKvHeads,
+          .pageHeadDimension = shape.pageHeadDimension};
 }
 
 // Where a fixture's attention layer sits: layer `layer` of a pool of

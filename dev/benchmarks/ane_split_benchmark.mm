@@ -594,8 +594,11 @@ struct GpuLayer final {
     if (!fixture) {
       if (mixer != "sliding" && mixer != "full") throw std::invalid_argument("SPLIT_GPU_MIXER: dense, sliding or full");
       const bool sliding = mixer == "sliding";
-      const test::AttentionShape shape{16, sliding ? 8u : 2u, sliding ? 256u : 512u, kv::Format::Int8, false,
-                                       {.rotated = true, .windowTokens = sliding ? 1024u : 0u}};
+      // Splash's compiled Gemma geometries (ops::PagedAttention kCompiledAttention): sliding 16 over 8 x 256, the
+      // 1,023 keys before each row; full 16 over a view of 2 x 512 in pages of 8 x 256, the whole history.
+      const test::AttentionShape shape{16,     sliding ? 8u : 2u, sliding ? 256u : 512u, kv::Format::Int8, false,
+                                       {.rotated = true, .windowTokens = sliding ? 1023u : 0u},
+                                       sliding ? 0u : 8u, sliding ? 0u : 256u};
       const kv::Layout layout = test::attentionLayout(shape);
       test::AttentionFixturePlan::Histories histories{};
       histories[0] = history;
@@ -603,8 +606,7 @@ struct GpuLayer final {
           backend,
           test::AttentionFixturePlan::make(shape, 1, rows, histories,
                                            plans.sequenceAttentionWorkspace(shape.queryHeads, layout),
-                                           {2, 1, kv::Layout{30, shape.kvHeads, shape.headDimension,
-                                                             kv::Format::Int8}.maximumExtentPages()}),
+                                           {2, 1, kv::Layout{30, 8, 256, kv::Format::Int8}.maximumExtentPages()}),
           "pipe-attention");
       fixture->fill();
     }
