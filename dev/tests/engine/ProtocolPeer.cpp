@@ -122,6 +122,7 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.words(request.scoreTokens);
   out.words(thinking.end);
   out.words(thinking.start);
+  out.raw({reinterpret_cast<const uint8_t *>(request.mtpDumpPath.data()), request.mtpDumpPath.size()});
   return FrameType::Request;
 }
 

@@ -316,6 +316,10 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+  // Its every row's last-layer output is read, not its last row's alone (an
+  // ec_dump request's: Runtime's encodeMtpDumps): its chunk computes every
+  // row of the last layer (planOutputRows).
+  bool everyRow = false;
 };
 
 struct QwenTargetPrefillBuffers final {

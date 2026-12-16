@@ -244,6 +244,11 @@ class RequestFlag(IntFlag):
     # in or with. Only a request whose thinking budget has a start can carry
     # it.
     THINKING_RETURNS = 1 << 3
+    # Write MTP-drafter training data of the prompt to the file
+    # RequestFrame.mtp_dump_path names (ec_dump), which the frame carries
+    # after its thinking start tokens; the request neither reads nor writes
+    # the cache. Only a text generation request can carry it.
+    MTP_DUMP = 1 << 4
 
 
 # A request with any other bit set is a request error.
@@ -252,7 +257,11 @@ _REQUEST_FLAG_BITS = int(
     | RequestFlag.RETURN_PROGRESS
     | RequestFlag.STRICT_THINKING
     | RequestFlag.THINKING_RETURNS
+    | RequestFlag.MTP_DUMP
 )
+# The longest ec_dump path a frame carries, in UTF-8 bytes
+# (kMaximumMtpDumpPathBytes).
+MAX_MTP_DUMP_PATH_BYTES = 4096
 
 
 @dataclass(slots=True, frozen=True)
@@ -364,6 +373,9 @@ class RequestFrame:
     # Where the prompt's head (its system prompt and tools) ends; zero
     # without one. It must leave at least one prompt token.
     head_tokens: int = 0
+    # With RequestFlag.MTP_DUMP, the absolute path of the shard the engine
+    # writes (ec_dump); empty without it.
+    mtp_dump_path: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -1076,6 +1088,28 @@ def _validated_request(
             "only unconstrained generation with a thinking budget can think strictly",
             request_id,
         )
+    # An ec_dump request names its shard, and is text generation.
+    dump_path = request.mtp_dump_path.encode("utf-8", "surrogatepass")
+    if bool(flags & RequestFlag.MTP_DUMP) != bool(dump_path) or (
+        dump_path
+        and (
+            len(dump_path) > MAX_MTP_DUMP_PATH_BYTES
+            or not dump_path.startswith(b"/")
+            or b"\0" in dump_path
+        )
+    ):
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "an ec_dump request carries an absolute path of 1 to "
+            f"{MAX_MTP_DUMP_PATH_BYTES} bytes",
+            request_id,
+        )
+    if dump_path and (scores or request.image_spans):
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "an ec_dump request is a text generation request",
+            request_id,
+        )
     # Thinking opens again where the budget's start does.
     if flags & RequestFlag.THINKING_RETURNS and not start:
         _fail_request(
@@ -1117,7 +1151,9 @@ def _request_frame(request: RequestFrame) -> bytearray:
     scores_offset = spans_offset + _IMAGE_SPAN.size * len(request.image_spans)
     end_offset = scores_offset + 4 * len(scores)
     start_offset = end_offset + 4 * len(end)
-    payload_bytes = start_offset + 4 * len(start) - FRAME_HEADER_BYTES
+    path_offset = start_offset + 4 * len(start)
+    dump_path = request.mtp_dump_path.encode("utf-8", "surrogatepass")
+    payload_bytes = path_offset + len(dump_path) - FRAME_HEADER_BYTES
     if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
         _fail_request(issue.code, issue.message, request.request_id)
     frame = _frame(FrameType.REQUEST, payload_bytes)
@@ -1169,7 +1205,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
         view[end_offset:start_offset] = memoryview(end).cast("B")
-        view[start_offset:] = memoryview(start).cast("B")
+        view[start_offset:path_offset] = memoryview(start).cast("B")
+        view[path_offset:] = dump_path
     return frame
 
 
@@ -1302,9 +1339,13 @@ def request_fingerprint(request: RequestFrame) -> bytes:
     every field but those _UNFINGERPRINTED names."""
     digest = hashlib.sha256()
     for field in fields(RequestFrame):
-        if field.name in _UNFINGERPRINTED:
-            continue
         value = getattr(request, field.name)
+        # A request without an ec_dump path keeps the digest it had before
+        # the field.
+        if field.name in _UNFINGERPRINTED or (
+            field.name == "mtp_dump_path" and not value
+        ):
+            continue
         if field.name in _TOKEN_FIELDS:
             digest.update(f"{field.name}:{len(value)}:".encode())
             digest.update(array.array("I", value))

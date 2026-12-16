@@ -72,10 +72,17 @@ enum RequestFlag : uint32_t {
   // every block it opens (ThinkingBudget::start). Only a request whose
   // thinking budget has a start can carry it.
   RequestThinkingReturns = 1U << 3,
+  // The request writes MTP-drafter training data of its prompt to the file
+  // its frame names (ModelRequest::mtpDumpPath, model/MtpDump.hpp), and
+  // neither reads nor writes the cache. Only a text request that is not a
+  // score request can carry it.
+  RequestMtpDump = 1U << 4,
 };
 
 inline constexpr uint32_t kRequestFlagBits =
-    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns;
+    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns | RequestMtpDump;
+// The longest ec_dump path a request frame carries, in bytes.
+inline constexpr uint32_t kMaximumMtpDumpPathBytes = 4096;
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.
@@ -194,6 +201,8 @@ struct ModelRequest final {
   // rotary positions. Every image whose pixels the request omits ends there
   // (Engine::admit).
   uint32_t restoredTokens = 0;
+  // Where a RequestMtpDump request writes its shard; empty without one.
+  std::string_view mtpDumpPath{};
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
