@@ -4,14 +4,19 @@
 #include "metal/abi/KvExtent.h"
 #include "model/Bfloat16.hpp"
 
+#include <dispatch/dispatch.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <exception>
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <system_error>
@@ -222,18 +227,67 @@ void topMtpDumpLogits(std::span<const float> row, std::span<uint32_t> ids, std::
   std::vector<uint32_t> heap(k);
   std::iota(heap.begin(), heap.end(), 0u);
   std::ranges::make_heap(heap, better);
-  for (uint32_t id = static_cast<uint32_t>(k); id < row.size(); ++id) {
-    if (!better(id, heap.front()))
-      continue;
-    std::ranges::pop_heap(heap, better);
-    heap.back() = id;
-    std::ranges::push_heap(heap, better);
+  // A block none of whose values beats the heap's least (a later id never wins a tie, NaN never beats a number) is
+  // skipped on its largest value alone, a loop the compiler vectorizes: once the heap holds the row's high logits,
+  // nearly every block of a vocabulary row (P68 cost: the scan held the prefill command).
+  constexpr size_t kBlock = 64;
+  for (size_t id = k; id < row.size();) {
+    const size_t end = std::min(row.size(), id + kBlock);
+    const float least = row[heap.front()];
+    if (!std::isnan(least) && end - id == kBlock) {
+      // 32 lanes of maxima (no reduction order for the compiler to keep; eight NEON compare-and-selects in flight).
+      std::array<float, 32> most;
+      most.fill(-std::numeric_limits<float>::infinity());
+      for (size_t i = id; i < end; i += most.size())
+        for (size_t lane = 0; lane < most.size(); ++lane)
+          most[lane] = row[i + lane] > most[lane] ? row[i + lane] : most[lane];
+      if (std::ranges::none_of(most, [&](float value) { return value > least; })) {
+        id = end;
+        continue;
+      }
+    }
+    for (; id < end; ++id) {
+      if (!better(static_cast<uint32_t>(id), heap.front()))
+        continue;
+      std::ranges::pop_heap(heap, better);
+      heap.back() = static_cast<uint32_t>(id);
+      std::ranges::push_heap(heap, better);
+    }
   }
   std::ranges::sort(heap, better);
   for (size_t i = 0; i < k; ++i) {
     ids[i] = heap[i];
     values[i] = row[heap[i]];
   }
+}
+
+void topMtpDumpRows(const float *logits, uint32_t rows, uint32_t vocabulary, std::span<uint32_t> ids,
+                    std::span<float> values) {
+  constexpr uint32_t k = MtpDumpShape::kTopLogits;
+  if (vocabulary < k || ids.size() != uint64_t{rows} * k || values.size() != ids.size())
+    throw std::invalid_argument("MTP dump top logits of another count than the rows hold");
+  // A row's scan reads a vocabulary of logits (1 MiB at Gemma 4's), so a batch's rows split over the cores; the
+  // first failure (an allocation) is rethrown here, as libdispatch's workers must not throw.
+  struct Work {
+    const float *logits;
+    uint32_t vocabulary;
+    std::span<uint32_t> ids;
+    std::span<float> values;
+    std::atomic<bool> failed{false};
+    std::exception_ptr failure;
+  } work{logits, vocabulary, ids, values, {false}, nullptr};
+  dispatch_apply_f(rows, DISPATCH_APPLY_AUTO, &work, [](void *context, size_t row) {
+    auto &w = *static_cast<Work *>(context);
+    try {
+      topMtpDumpLogits({w.logits + row * w.vocabulary, w.vocabulary}, w.ids.subspan(row * k, k),
+                       w.values.subspan(row * k, k));
+    } catch (...) {
+      if (!w.failed.exchange(true))
+        w.failure = std::current_exception();
+    }
+  });
+  if (work.failure)
+    std::rethrow_exception(work.failure);
 }
 
 } // namespace splash::model

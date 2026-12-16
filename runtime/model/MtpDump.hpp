@@ -31,6 +31,7 @@
 #include "ops/KvSlotFormat.hpp"
 #include "ops/PagedKv.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -123,6 +124,11 @@ void readMtpDumpKv(const kv::SlotFormat::LayerSpans &spans, const kv::Layout &la
 // lower id first among equal ones.
 void topMtpDumpLogits(std::span<const float> row, std::span<uint32_t> ids, std::span<float> values);
 
+// topMtpDumpLogits of `rows` rows of `vocabulary` logits each, at once on
+// libdispatch's threads: row r's kTopLogits ids and values at r * kTopLogits.
+void topMtpDumpRows(const float *logits, uint32_t rows, uint32_t vocabulary, std::span<uint32_t> ids,
+                    std::span<float> values);
+
 // The physical page of each logical page of a request that holds the shape's
 // sliding layer and its full layer (ModelBatchItem::pageTable for a layer of
 // the base page, windowTables[j - 1] for one of block page j).
@@ -144,28 +150,38 @@ void writeMtpDumpRows(MtpDumpShard &shard, const Pages &pages, const kv::Layout 
   const MtpDumpShape &shape = shard.shape();
   std::vector<uint16_t> slidingKeys(shape.slidingWidth()), slidingValues(shape.slidingWidth()),
       fullKeys(shape.fullWidth()), fullValues(shape.fullWidth());
-  std::array<uint32_t, MtpDumpShape::kTopLogits> ids{};
-  std::array<float, MtpDumpShape::kTopLogits> values{};
-  const auto read = [&](const std::vector<uint32_t> &table, uint32_t layer, uint32_t position,
-                        std::vector<uint16_t> &keys, std::vector<uint16_t> &kvValues) {
+  constexpr uint32_t k = MtpDumpShape::kTopLogits;
+  rows = std::min(rows, first < shard.positions() ? shard.positions() - first : 0u);
+  const auto page = [](const std::vector<uint32_t> &table, uint32_t position) {
     const uint32_t logical = position / kv::kPageTokens;
     if (logical >= table.size() || table[logical] == kv::kAbsentPage)
       throw std::out_of_range("an MTP dump position's page is not held");
-    readMtpDumpKv(pages.layerSpans(table[logical], layer), layout.layerLayout(layer), position % kv::kPageTokens,
-                  keys, kvValues);
+    return table[logical];
   };
-  for (uint32_t row = 0; row < rows && first + row < shard.positions(); ++row) {
+  // Every row's pages are held before any top logits are taken.
+  for (uint32_t row = 0; row < rows; ++row) {
+    page(tables.sliding, first + row);
+    page(tables.full, first + row);
+  }
+  std::vector<uint32_t> ids(uint64_t{rows} * k);
+  std::vector<float> values(ids.size());
+  topMtpDumpRows(logits, rows, vocabulary, ids, values);
+  const auto read = [&](const std::vector<uint32_t> &table, uint32_t layer, uint32_t position,
+                        std::vector<uint16_t> &keys, std::vector<uint16_t> &kvValues) {
+    readMtpDumpKv(pages.layerSpans(page(table, position), layer), layout.layerLayout(layer),
+                  position % kv::kPageTokens, keys, kvValues);
+  };
+  for (uint32_t row = 0; row < rows; ++row) {
     const uint32_t position = first + row;
     read(tables.sliding, shape.slidingLayer, position, slidingKeys, slidingValues);
     read(tables.full, shape.fullLayer, position, fullKeys, fullValues);
-    topMtpDumpLogits({logits + uint64_t{row} * vocabulary, vocabulary}, ids, values);
     shard.write(position, {.hidden = {hidden + uint64_t{row} * shape.hidden, shape.hidden},
                            .slidingKeys = slidingKeys,
                            .slidingValues = slidingValues,
                            .fullKeys = fullKeys,
                            .fullValues = fullValues,
-                           .topIds = ids,
-                           .topLogits = values});
+                           .topIds = std::span(ids).subspan(uint64_t{row} * k, k),
+                           .topLogits = std::span(values).subspan(uint64_t{row} * k, k)});
   }
 }
 
