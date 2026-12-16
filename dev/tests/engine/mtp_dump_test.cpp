@@ -15,11 +15,17 @@
 #include "model/Bfloat16.hpp"
 #include "model/MtpDump.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
+#include <numeric>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -221,6 +227,96 @@ void testTopLogits() {
           "more top logits than the row holds are refused");
 }
 
+// The plain heap scan the block skip must equal (the scan of c1112323..53e4dfac).
+void referenceTop(std::span<const float> row, std::span<uint32_t> ids, std::span<float> values) {
+  const auto better = [&](uint32_t a, uint32_t b) {
+    const float x = row[a], y = row[b];
+    if (std::isnan(x) || std::isnan(y))
+      return !std::isnan(x) && std::isnan(y);
+    return x > y || (x == y && a < b);
+  };
+  std::vector<uint32_t> heap(ids.size());
+  std::iota(heap.begin(), heap.end(), 0u);
+  std::ranges::make_heap(heap, better);
+  for (uint32_t id = static_cast<uint32_t>(ids.size()); id < row.size(); ++id) {
+    if (!better(id, heap.front()))
+      continue;
+    std::ranges::pop_heap(heap, better);
+    heap.back() = id;
+    std::ranges::push_heap(heap, better);
+  }
+  std::ranges::sort(heap, better);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    ids[i] = heap[i];
+    values[i] = row[heap[i]];
+  }
+}
+
+// Rows of Gemma 4's vocabulary as a keep-list head leaves them (about 30 % -inf), with ties, NaN, a row whose
+// first values are NaN and the largest values late, and short rows: the block skip's top-32 equals the plain
+// scan's on every one. Prints both scans' time a row, the host share of an ec_dump prefill (P68 cost).
+void testTopLogitsBlocks() {
+  std::mt19937 random(7);
+  std::normal_distribution<float> logit(0.0F, 4.0F);
+  std::uniform_real_distribution<float> unit(0.0F, 1.0F);
+  constexpr uint32_t kRow = 262144, kRows = 24;
+  std::vector<std::vector<float>> rows;
+  for (uint32_t r = 0; r < kRows; ++r) {
+    std::vector<float> row(r % 6 == 5 ? 100 + r : kRow);
+    for (float &v : row) {
+      const float u = unit(random);
+      v = u < 0.3F ? -std::numeric_limits<float>::infinity() : std::round(std::clamp(logit(random), -30.0F, 30.0F) * (r % 3 ? 64.0F : 1.0F)) / 64.0F;
+    }
+    if (r % 4 == 1)
+      for (uint32_t i = 0; i < 40; ++i) row[i * 7 % row.size()] = std::nanf("");
+    if (r % 4 == 2) {
+      std::fill_n(row.begin(), 32, std::nanf(""));
+      for (uint32_t i = 0; i < 40; ++i) row[row.size() - 1 - i] = 29.0F;
+    }
+    rows.push_back(std::move(row));
+  }
+  std::vector<uint32_t> ids(32), want(32);
+  std::vector<float> values(32), wantValues(32);
+  double fast = 0, plain = 0;
+  uint32_t timed = 0;
+  for (const std::vector<float> &row : rows) {
+    const auto t0 = std::chrono::steady_clock::now();
+    model::topMtpDumpLogits(row, ids, values);
+    const auto t1 = std::chrono::steady_clock::now();
+    referenceTop(row, want, wantValues);
+    const auto t2 = std::chrono::steady_clock::now();
+    require(ids == want && std::memcmp(values.data(), wantValues.data(), values.size() * sizeof(float)) == 0,
+            "the block skip's top logits equal the plain scan's");
+    if (row.size() == kRow) {
+      fast += std::chrono::duration<double, std::micro>(t1 - t0).count();
+      plain += std::chrono::duration<double, std::micro>(t2 - t1).count();
+      ++timed;
+    }
+  }
+  // The batch over the cores: every row's top logits where topMtpDumpRows puts them.
+  std::vector<float> batch;
+  for (const std::vector<float> &row : rows)
+    if (row.size() == kRow)
+      batch.insert(batch.end(), row.begin(), row.end());
+  const uint32_t batchRows = static_cast<uint32_t>(batch.size() / kRow);
+  std::vector<uint32_t> batchIds(uint64_t{batchRows} * 32);
+  std::vector<float> batchValues(batchIds.size());
+  const auto b0 = std::chrono::steady_clock::now();
+  model::topMtpDumpRows(batch.data(), batchRows, kRow, batchIds, batchValues);
+  const double parallel = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - b0).count();
+  for (uint32_t r = 0; r < batchRows; ++r) {
+    referenceTop({batch.data() + uint64_t{r} * kRow, kRow}, want, wantValues);
+    require(std::equal(want.begin(), want.end(), batchIds.begin() + r * 32) &&
+                std::memcmp(wantValues.data(), batchValues.data() + r * 32, 32 * sizeof(float)) == 0,
+            "a batch's rows' top logits equal the plain scan's");
+  }
+  rejects([&] { model::topMtpDumpRows(batch.data(), batchRows, kRow, std::span(batchIds).first(32), batchValues); },
+          "another count", "a batch's top logits of another count are refused");
+  std::cout << "mtp_dump_test: top-32 of a " << kRow << " row: block skip " << fast / timed << " us, plain scan "
+            << plain / timed << " us (" << timed << " rows); a batch of " << batchRows << " rows over the cores "
+            << parallel / batchRows << " us a row\n";
+}
+
 void testRefusals(const std::filesystem::path &directory) {
   const kv::Layout whole = layout(kv::Format::Int8);
   const std::vector<uint32_t> prompt = tokens();
@@ -245,6 +341,7 @@ int main(int argc, char **argv) {
     std::filesystem::remove_all(directory);
     std::filesystem::create_directories(directory);
     testTopLogits();
+    testTopLogitsBlocks();
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
       const std::filesystem::path path = directory / (std::string(kv::formatName(format)) + ".mtpd");
       writeShard(path, format);
