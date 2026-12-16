@@ -171,6 +171,8 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  // The engine build, which an ec_dump shard names (model/MtpDump.hpp).
+  std::string buildId{};
 };
 
 // What the step costs a start's decode warmups measure follow

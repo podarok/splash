@@ -135,6 +135,30 @@ class ChatCompletionTests(HarnessTestCase):
         )
         self.assertEqual(status, 400, payload)
 
+    def test_ec_dump_sends_its_shard_path(self):
+        from server import protocol as wire
+
+        runtime = FakeRuntime(
+            Plan([[1]], reason="length"), Plan([[1]], reason="length")
+        )
+        harness = self.harness(runtime)
+        for path, body in (
+            ("/v1/chat/completions", chat_body(ec_dump={"path": "/tmp/p68.mtpd"})),
+            ("/v1/chat/completions", chat_body()),
+        ):
+            status, _, payload = harness.request("POST", path, body)
+            self.assertEqual(status, 200, payload)
+        dumped, plain = (request.frame for request in runtime.requests)
+        self.assertEqual(dumped.mtp_dump_path, "/tmp/p68.mtpd")
+        self.assertTrue(dumped.flags & wire.RequestFlag.MTP_DUMP)
+        self.assertEqual(plain.mtp_dump_path, "")
+        self.assertFalse(plain.flags & wire.RequestFlag.MTP_DUMP)
+        for bad in ({"path": "relative.mtpd"}, "/tmp/x", {"path": "/no/such/dir/x"}):
+            status, _, payload = harness.request(
+                "POST", "/v1/chat/completions", chat_body(ec_dump=bad)
+            )
+            self.assertEqual(status, 400, (bad, payload))
+
     def test_streaming_sse_and_usage(self):
         harness = self.harness(FakeRuntime(Plan([[1], [26], [27]], reason="length")))
         status, content_type, payload = harness.request(

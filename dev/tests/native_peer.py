@@ -242,6 +242,8 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         offset + 4 * (score_count + thinking_end_count),
         thinking_start_count,
     )
+    # An ec_dump request's path ends the payload.
+    path_offset = offset + 4 * (score_count + thinking_end_count + thinking_start_count)
     return wire.RequestFrame(
         request_id,
         wire.RequestPriority(priority),
@@ -263,6 +265,7 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
             thinking_tokens, thinking_end, thinking_also_ends, thinking_start
         ),
         head_tokens,
+        payload[path_offset:].decode("utf-8", "surrogatepass"),
     )
 
 

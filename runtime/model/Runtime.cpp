@@ -11,6 +11,7 @@
 #include "model/KvHistoryStream.hpp"
 #include "model/LookupProposals.hpp"
 #include "model/ModelPools.hpp"
+#include "model/MtpDump.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
@@ -468,6 +469,10 @@ struct Runtime::Impl {
     // from, which a target's proposal head drafts from (encodeHeadChains);
     // none until a selection leaves one.
     std::vector<uint16_t> headHidden;
+    // An ec_dump request's shard (model/MtpDump.hpp), which its prompt's
+    // prefill writes (encodeMtpDumps); none for any other request. Shared
+    // with the host steps that write it.
+    std::shared_ptr<MtpDumpShard> mtpDump;
     // Whether its current cycle verifies a proposal head's chain (Gemma 4's
     // MTP head, or RuntimeInstrumentation::proposeHead's in tests), which it
     // does where no lookup chain matches (proposeChain), and its head's
@@ -581,6 +586,16 @@ struct Runtime::Impl {
   // Every state lane's penalty words, bound whole: a batch lane reads the row
   // of its request's state lane, which need not be its own.
   MetalBuffer penaltyTable;
+  // The engine build (RuntimeContext::buildId), which an ec_dump shard names.
+  std::string buildId;
+  // An ec_dump's own head rows (encodeMtpDumps): the final-normed rows and the
+  // logits of up to kMtpDumpRows rows, in buffers of their plans' storage
+  // rows, which the first ec_dump request allocates.
+  // ponytail: 64 MiB of logits outside the memory plan, held once allocated;
+  // plan them with the arenas if ec_dump runs beside a tight budget.
+  static constexpr uint32_t kMtpDumpRows = 32;
+  static constexpr uint32_t kMtpDumpStorageRows = 64;
+  MetalBuffer mtpDumpHidden, mtpDumpLogits;
   std::unordered_map<uint64_t, Request> requests;
   // Allocated for images that need an encode, sized for the largest one the
   // start that built it staged, and reclaimable once no image waits for one
@@ -886,6 +901,7 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
+    buildId = value.buildId;
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
@@ -1613,6 +1629,103 @@ struct Runtime::Impl {
         contents<uint16_t>(decodeArena->all(DecodeTensor::FinalHidden), "final hidden") + uint64_t{row} *
                                                                                             geometry.target.hiddenSize;
     entry.headHidden.assign(source, source + geometry.target.hiddenSize);
+  }
+
+  // An ec_dump request's shard (ModelRequest::mtpDumpPath, model/MtpDump.hpp) for a target whose proposal head
+  // reads the K/V of its last sliding and its last full attention layer (Gemma 4's MTP drafter): the KV layout's
+  // last windowed layer and its last other one. A shard that cannot be made leaves the request without one, logged;
+  // the request runs on as any other.
+  void openMtpDump(Request &entry, const ModelRequest &request) const {
+    if (!(request.flags & RequestMtpDump) || request.mtpDumpPath.empty())
+      return;
+    const kv::Layout &layout = kvPages.layout();
+    uint32_t sliding = ~0u, full = ~0u;
+    for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
+      (layout.windowed(layer) ? sliding : full) = layer;
+    if (!targetModel->headDraftDepth() || sliding == ~0u || full == ~0u) {
+      logLine("ec_dump · request ", request.id, " · no shard: the target has no MTP drafter over sliding and full layers");
+      return;
+    }
+    const kv::Layout s = layout.layerLayout(sliding), f = layout.layerLayout(full);
+    try {
+      entry.mtpDump = std::make_shared<MtpDumpShard>(
+          std::filesystem::path(std::string(request.mtpDumpPath)),
+          MtpDumpShape{.hidden = geometry.target.hiddenSize,
+                       .slidingLayer = sliding,
+                       .slidingHeads = s.kvHeads,
+                       .slidingDimension = s.headDimension,
+                       .fullLayer = full,
+                       .fullHeads = f.kvHeads,
+                       .fullDimension = f.headDimension},
+          request.prompt,
+          MtpDumpIdentity{.model = model.name() + " sha256:" + model.manifestFingerprintSha256,
+                          .engine = buildId,
+                          .kvFormat = std::string(kv::formatName(layout.format))});
+    } catch (const std::exception &error) {
+      logLine("ec_dump · request ", request.id, " · no shard: ", error.what());
+    }
+  }
+
+  // An ec_dump request's records of the command's chunks (Request::mtpDump): of each batch of up to kMtpDumpRows
+  // of its rows, the target's head over the chunk's last-layer rows (every row of its chunks: everyRow) into the
+  // dump's own buffers, then a host step that writes each row's record from them and from the K/V pages the
+  // command's layers wrote. A record of a position past the prompt (a resumed lane's replay) is not written.
+  // ponytail: the host steps hold the command, and with it any lane prefilling beside the dump, for the top-32
+  // selection and the file writes (about 18 KB a row); a writer thread off the command if that share shows.
+  struct PrefillChunk;
+  void encodeMtpDumps(CommandGraph &graph, std::span<const PrefillChunk> chunks,
+                      std::span<const MetalBuffer> finalHidden) {
+    const uint32_t hidden = geometry.target.hiddenSize, vocabulary = geometry.target.vocabularySize;
+    for (uint32_t c = 0; c < chunks.size(); ++c)
+      for (const PrefillSequence &sequence : chunks[c].sequences) {
+        const std::shared_ptr<MtpDumpShard> shard = sequence.entry->mtpDump;
+        if (!shard || shard->finished())
+          continue;
+        if (!mtpDumpLogits) {
+          mtpDumpHidden = backend.allocateBuffer(bytesFor<uint16_t>(uint64_t{kMtpDumpStorageRows} * hidden),
+                                                 metal::BufferStorage::Shared, "ec_dump final hidden");
+          mtpDumpLogits = backend.allocateBuffer(bytesFor<float>(uint64_t{kMtpDumpStorageRows} * vocabulary),
+                                                 metal::BufferStorage::Shared, "ec_dump logits");
+        }
+        const ModelBatchItem &part = sequence.part;
+        const kv::Layout &layout = kvPages.layout();
+        const auto table = [&](uint32_t layer) {
+          const uint32_t page = layout.blockPage(layer);
+          const std::span<const uint32_t> pages = page ? std::span<const uint32_t>(part.windowTables[page - 1])
+                                                       : part.pageTable;
+          return std::vector<uint32_t>(pages.begin(), pages.end());
+        };
+        const auto tables = std::make_shared<const MtpDumpPages>(
+            MtpDumpPages{.sliding = table(shard->shape().slidingLayer), .full = table(shard->shape().fullLayer)});
+        const uint64_t requestId = sequence.entry->id;
+        for (uint32_t first = 0; first < part.tokenCount; first += kMtpDumpRows) {
+          const uint32_t rows = std::min(kMtpDumpRows, part.tokenCount - first);
+          if (part.logicalPosition + first >= shard->positions())
+            break;
+          targetModel->addHeadBatch(graph, prefillU16(finalHidden[c], sequence.rowBegin + first, rows, hidden),
+                                    mtpDumpHidden, mtpDumpLogits, rows, decodeArena->linearScratch());
+          graph.host([this, shard, tables, requestId, rows, vocabulary,
+                      position = static_cast<uint32_t>(part.logicalPosition + first)] {
+            if (shard->finished())
+              return;
+            try {
+              writeMtpDumpRows(*shard, kvPages, kvPages.layout(), *tables, position, rows,
+                               contents<uint16_t>(mtpDumpHidden, "ec_dump final hidden"),
+                               contents<float>(mtpDumpLogits, "ec_dump logits"), vocabulary);
+              if (shard->written() == shard->positions()) {
+                shard->finish();
+                logLine("ec_dump · request ", requestId, " · ", shard->positions(), " positions written");
+              }
+            } catch (const std::exception &error) {
+              logLine("ec_dump · request ", requestId, " · stopped at position ", position, ": ", error.what());
+              try {
+                shard->finish();
+              } catch (const std::exception &) {
+              }
+            }
+          });
+        }
+      }
   }
 
   // Whether the target's proposal head may draft a lane's chain this cycle: from the hidden row that selected its
@@ -2755,6 +2868,7 @@ struct Runtime::Impl {
         destination.auxiliaryIn = in.auxiliary;
         destination.auxiliaryOut = out.auxiliary;
         destination.imageRows = imageRows;
+        destination.everyRow = sequence.entry->mtpDump != nullptr;
         // A state at the part's end takes the codes of the state the part
         // writes, and the convolution rows and auxiliary state of the cell
         // it writes them to (above, or sealStates).
@@ -2776,6 +2890,8 @@ struct Runtime::Impl {
     const std::vector<MetalBuffer> finalHidden =
         targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
+    if (ends)
+      encodeMtpDumps(graph, chunks, finalHidden);
 
     PrefillOutputs outputs;
     std::array<InitialSelection, kLaneCount> selections{};
@@ -4366,6 +4482,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   const StateAdmission admission = impl_->activate(request, stateLane, images);
   if (!admission.granted())
     return admission;
+  impl_->openMtpDump(entry, request);
   entry.stateLane = stateLane;
   entry.resident = true;
   entry.images = std::move(images);

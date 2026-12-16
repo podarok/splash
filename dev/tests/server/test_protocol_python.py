@@ -1075,7 +1075,7 @@ class ProtocolPythonTests(unittest.TestCase):
         cases = (
             [
                 (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
-                for flags in (1 << 4, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
+                for flags in (1 << 5, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
             ]
             + [
                 (replace(base, flags=flag), p.IssueCode.INVALID_CONSTRAINT)
@@ -1104,6 +1104,46 @@ class ProtocolPythonTests(unittest.TestCase):
                     lambda invalid=invalid: p.serialize_message(invalid),
                 )
                 self.assertEqual(issue.request_id, request.request_id)
+
+    def test_mtp_dump_request(self):
+        # An ec_dump request carries its shard's absolute path after its
+        # words, and only a text generation request does.
+        request = replace(
+            example_request(),
+            flags=p.RequestFlag.MTP_DUMP,
+            mtp_dump_path="/tmp/a shard.mtpd",
+        )
+        self.assertEqual(decode_client(p.serialize_message(request)), request)
+        cases = [
+            replace(request, mtp_dump_path=path)
+            for path in (
+                "",
+                "relative.mtpd",
+                "/a\0b",
+                "/" + "x" * p.MAX_MTP_DUMP_PATH_BYTES,
+            )
+        ] + [
+            replace(request, flags=p.RequestFlag(0)),
+            replace(
+                example_score_request(),
+                flags=p.RequestFlag.MTP_DUMP,
+                mtp_dump_path="/tmp/a shard.mtpd",
+            ),
+        ]
+        for invalid in cases:
+            with self.subTest(path=invalid.mtp_dump_path, flags=invalid.flags):
+                self.assert_protocol_error(
+                    p.FailureClass.REQUEST_ERROR,
+                    p.IssueCode.INVALID_COUNT,
+                    lambda invalid=invalid: p.serialize_message(invalid),
+                )
+        # Its path is part of what its retries share.
+        self.assertNotEqual(
+            p.request_fingerprint(
+                replace(request, flags=p.RequestFlag(0), mtp_dump_path="")
+            ),
+            p.request_fingerprint(request),
+        )
 
     def test_token_words_must_be_exact_uint32_ints(self):
         base = example_request()

@@ -28,7 +28,9 @@ using namespace splash::protocol;
 using splash::ConstraintMode;
 using splash::ImageSpan;
 using splash::kNoMaskParent;
+using splash::kMaximumMtpDumpPathBytes;
 using splash::RequestIgnoreEndOfSequence;
+using splash::RequestMtpDump;
 using splash::RequestStrictThinking;
 using splash::RequestThinkingReturns;
 using splash::SamplingParameters;
@@ -1039,11 +1041,30 @@ void testRequestFlags() {
   RequestFrame returns = request;
   returns.flags = RequestThinkingReturns;
   CHECK(test, roundTrip(returns) == returns);
-  for (const uint32_t flags : {1U << 4, 1U << 31, 0xffffffffU}) {
+  for (const uint32_t flags : {1U << 5, 1U << 31, 0xffffffffU}) {
     RequestFrame undefined = request;
     undefined.flags = flags;
     expectRequestIssue(test, undefined, IssueCode::InvalidEnumValue);
   }
+  // An ec_dump request carries its shard's absolute path after its words,
+  // and only a text generation request does.
+  RequestFrame dump = request;
+  dump.flags = RequestMtpDump;
+  dump.mtpDumpPath = "/tmp/a shard.mtpd";
+  CHECK(test, roundTrip(dump) == dump);
+  for (const std::string &path : {std::string(), std::string("relative.mtpd"), std::string("/a\0b", 4),
+                                  "/" + std::string(kMaximumMtpDumpPathBytes, 'x')}) {
+    RequestFrame bad = dump;
+    bad.mtpDumpPath = path;
+    expectRequestIssue(test, bad, IssueCode::InvalidCount);
+  }
+  RequestFrame unflagged = request;
+  unflagged.mtpDumpPath = dump.mtpDumpPath;
+  expectRequestIssue(test, unflagged, IssueCode::InvalidPayloadLength);
+  RequestFrame scoreDump = exampleScoreRequest();
+  scoreDump.flags = RequestMtpDump;
+  scoreDump.mtpDumpPath = dump.mtpDumpPath;
+  expectRequestIssue(test, scoreDump, IssueCode::InvalidCount);
   for (const uint32_t flag : {uint32_t{RequestIgnoreEndOfSequence}, uint32_t{RequestStrictThinking}}) {
     RequestFrame constrained = exampleRequest();
     constrained.flags = flag;

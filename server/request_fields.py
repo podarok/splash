@@ -6,6 +6,7 @@ checks a --sampling-default by the rule a request's value meets
 """
 
 import hashlib
+import os
 
 from . import protocol as wire
 from .errors import APIError
@@ -121,3 +122,24 @@ def cache_salt(body):
         salt.encode("utf-8", "surrogatepass"), digest_size=16, person=b"splash-salt"
     ).digest()
     return int.from_bytes(digest, "little")
+
+
+def mtp_dump_path(body):
+    """The shard path of an ec_dump request ({"path": "/abs/file"}), empty
+    without one: the engine writes MTP-drafter training data of the prompt
+    there (runtime/model/MtpDump.hpp) and keeps the request out of its cache.
+    The path is absolute, in a directory that exists."""
+    dump = body.get("ec_dump")
+    if dump is None:
+        return ""
+    path = dump.get("path") if isinstance(dump, dict) else None
+    if (
+        not isinstance(path, str)
+        or not os.path.isabs(path)
+        or "\0" in path
+        or len(path.encode("utf-8", "surrogatepass")) > wire.MAX_MTP_DUMP_PATH_BYTES
+    ):
+        raise APIError(400, 'ec_dump must be {"path": an absolute file path}')
+    if not os.path.isdir(os.path.dirname(path)):
+        raise APIError(400, "ec_dump's path must be in a directory that exists")
+    return path

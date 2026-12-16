@@ -197,6 +197,9 @@ class GenerationOptions:
     # The thinking tokens of a request that thinks, after which its thinking
     # closes; None for no cap.
     thinking_token_budget: int | None
+    # An ec_dump request's shard path (request_fields.mtp_dump_path); empty
+    # without one.
+    mtp_dump_path: str = ""
 
 
 class Frontend:
@@ -1249,6 +1252,7 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             budget,
+            request_fields.mtp_dump_path(body),
         )
 
     def _output_budget(self, requested, prompt_tokens, field):
@@ -1271,6 +1275,9 @@ class Frontend:
         generation options set."""
         if options.ignore_eos:
             flags |= wire.RequestFlag.IGNORE_END_OF_SEQUENCE
+        if options.mtp_dump_path:
+            flags |= wire.RequestFlag.MTP_DUMP
+            fields["mtp_dump_path"] = options.mtp_dump_path
         return Job(
             request_id=next(self.ids),
             prompt_tokens=prompt_tokens,

@@ -201,6 +201,9 @@ struct RequestFrame {
   // generation prompt opened it or the model opens it itself; a score
   // request never does.
   std::optional<ThinkingBudget> thinkingBudget;
+  // With RequestMtpDump, the shard's path: the payload's last bytes, after
+  // the thinking start tokens, 1 to kMaximumMtpDumpPathBytes of them.
+  std::string mtpDumpPath;
 
   bool operator==(const RequestFrame &) const = default;
 };

@@ -239,6 +239,8 @@ class Job:
     requested_max_new_tokens: int | None = None
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
+    # An ec_dump request's shard path (RequestFlag.MTP_DUMP); empty without.
+    mtp_dump_path: str = ""
     latency: RequestLatency | None = None
 
     @property
@@ -1279,6 +1281,7 @@ class NativeBackend:
             cache_salt=job.cache_salt,
             thinking_budget=budget,
             head_tokens=job.head_tokens,
+            mtp_dump_path=job.mtp_dump_path,
         )
         return engine_runtime.GenerationRequest(
             frame,
