@@ -36,10 +36,7 @@ back ([Tool calls](api.md#tool-calls)): a call cut by the token limit or a
 stop sequence ends with the arguments it sent, which every complete response
 leaves out, and a call whose JSON arguments, which the model writes (Inkling),
 do not read as an object at its close ends as sent, which a complete response
-returns as the model's text. `make architecture-check` prevents lower
-layers from importing the HTTP entry module and a dialect from importing
-another, and keeps one import style in
-`server/` and `install/`: a module imports its package's modules relatively.
+returns as the model's text.
 The server runs as `python -m server.server`; `install/launcher.py` and
 `install/models.py`, which run as scripts, import their siblings through a
 PEP 366 header. `serve_options.py` defines the options
@@ -73,10 +70,9 @@ KV tier's transfers, the input queue's bound, the latency window, the
 write-behind budget, the prefill checkpoint interval and the resource wait),
 its clocks and its live host-memory estimate are parameters of the component
 that holds them: production leaves them at their defaults and tests set them.
-`make architecture-check` keeps production from measuring durations on the
-standard library's steady clock or its timed waits, which count sleep: the
-runtime measures them on `AwakeClock` (`runtime/AwakeClock.hpp`), and
-wall-clock instants on `system_clock`.
+The runtime measures durations on `AwakeClock` (`runtime/AwakeClock.hpp`),
+not on the standard library's steady clock, which counts sleep, and wall-clock
+instants on `system_clock`.
 
 ## Installation
 

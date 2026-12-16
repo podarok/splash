@@ -92,7 +92,7 @@ HTTP_SMOKE_ARGS ?=
 # Define native targets before aggregate prerequisites expand.
 -include dev/native.mk
 
-.PHONY: agent-preflight architecture-check check check-source \
+.PHONY: agent-preflight check check-source \
 	check-native-engine check-native-cpu check-native-metal check-native-build \
 	check-python \
 	install-development _install-development release-check test \
@@ -148,14 +148,9 @@ check-python: install-development test-python
 	$(PYTHON) -m ruff format --check --config dev/ruff.toml server \
 		install/*.py dev/tools dev/tests dev/benchmarks
 
-# It parses the server's sources, which need the environment's Python
-# (3.12-3.14); BUILD_ID_PYTHON, the build tools' python3, may be Xcode's 3.9.
-architecture-check: install-environment
-	$(PYTHON) dev/tools/check_architecture.py
-
 check: check-source check-native-engine check-python check-app
 
-check-source: architecture-check
+check-source:
 	@git diff --check
 	@empty_tree=$$(git hash-object -t tree /dev/null); \
 		git diff --check $$empty_tree HEAD

@@ -47,10 +47,8 @@ only orders that lie inside Metal are suppressed
 `latency` tests, which bound the runner's times on the wall clock (the GPU's
 resume after a step within 10 or 50 ms, the runner's pickup within 25 ms,
 its stop within 0.5 s) that ThreadSanitizer's instrumentation lengthens, run
-in `test-engine-metal` alone. `make architecture-check`, one of the source checks,
-also fails when a workflow under `.github/workflows` names a Hugging Face token
-(`HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` or a `secrets.HF_*` secret): CI installs
-public models alone and never receives one.
+in `test-engine-metal` alone. CI installs public models alone and never
+receives a Hugging Face token.
 
 The native tests are in `dev/tests/engine` and the desktop app's in
 `app/Tests`; each Python test is in the directory of what it tests:

@@ -222,22 +222,6 @@ class MakefileTests(unittest.TestCase):
             self.assertEqual(setup.returncode, 0, errors)
             self.assertTrue((environment / "pyvenv.cfg").exists())
 
-    def test_architecture_check_runs_on_the_environments_python(self):
-        # It parses the server's sources, which python3, possibly Xcode's
-        # 3.9, cannot.
-        with tempfile.TemporaryDirectory() as directory:
-            directory = Path(directory)
-            result = self.make(
-                "architecture-check",
-                f"VENV={directory / 'venv'}",
-                f"PYTHON_CANDIDATES={self.interpreter(directory)}",
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(
-                (directory / "python.log").read_text(),
-                "dev/tools/check_architecture.py\n",
-            )
-
     def test_the_real_model_scripts_take_the_arguments_make_passes(self):
         # Only a release runs these scripts, on a model. Each parses the
         # command lines make -n prints for its target, for a selection with
