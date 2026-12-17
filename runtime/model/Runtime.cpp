@@ -23,6 +23,7 @@
 #include "ops/AneFfn.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Organ.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
 #include "ops/RoPE.hpp"
@@ -321,6 +322,14 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
   return buffers;
 }
 
+int64_t unixMilliseconds() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+// The latest ended requests the status lists (OrganTelemetry::recent).
+constexpr size_t kRecentOrganRequests = 32;
+
 } // namespace
 
 struct Runtime::Impl {
@@ -474,6 +483,11 @@ struct Runtime::Impl {
     // counts, which its end reports.
     enum class HeadUse : uint8_t { None, Verified } headUse = HeadUse::None;
     HeadDraftCounts headCounts;
+    // The organs' counts when it began (ops::OrganSet::counts), the begin's number, and whether another request
+    // ran then; none without organs.
+    std::vector<uint64_t> organStart;
+    uint64_t organBegin = 0;
+    bool organOverlapped = false;
     // A start's warmup request (prepareWarmupDecode), whose end reports none.
     bool warmup = false;
     // The estimates of the rows draft steps made or joined past its anchor
@@ -827,6 +841,10 @@ struct Runtime::Impl {
   // The proposal head's counts of the requests that ended, which its
   // destruction reports.
   HeadDraftCounts headTotals;
+  // The target's organs (--organs), none without; the ended requests' counts of them, and the requests begun.
+  const ops::OrganSet *organs = nullptr;
+  OrganTelemetry organTotals;
+  uint64_t organBegins = 0;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // Whether a streamed-expert target's cycles plan a draft's block a lane
   // (RuntimeInstrumentation::planBlocks).
@@ -888,6 +906,16 @@ struct Runtime::Impl {
     }
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
+    if ((organs = targetModel->organs())) {
+      organTotals.sinceUnixMs = unixMilliseconds();
+      for (const ops::OrganSet::Info &organ : organs->info())
+        organTotals.organs.push_back({.path = organ.path,
+                                      .run = organ.run,
+                                      .rank = organ.rank,
+                                      .parameters = organ.parameters,
+                                      .standardized = organ.standardized,
+                                      .observe = organ.observe});
+    }
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
       const MetalBuffer tables = decodeArena->get(lane, DecodeTensor::PageTable);
@@ -1603,6 +1631,39 @@ struct Runtime::Impl {
         contents<uint16_t>(decodeArena->rows(TargetTensor::Hidden0, {lane, 1}), "target final hidden source");
     entry.finalTargetHidden.assign(source,
                                    source + geometry.target.hiddenSize);
+  }
+
+  // A request's organ counts, the rows computed while it ran, into the totals and the log.
+  void endOrganRequest(uint64_t id, const Request &entry) {
+    const std::vector<uint64_t> now = organs->counts();
+    const auto delta = [&](size_t at) { return now[at] - entry.organStart[at]; };
+    const bool overlapped = entry.organOverlapped || organBegins != entry.organBegin;
+    OrganTelemetry &totals = organTotals;
+    ++totals.requests;
+    totals.requestsWithFire += delta(1) != 0;
+    totals.requestsOverlapped += overlapped;
+    totals.requestPositions += delta(0);
+    totals.requestFired += delta(1);
+    std::string each;
+    for (size_t at = 0; at < totals.organs.size(); ++at) {
+      totals.organs[at].requestsWithFire += delta(2 + at) != 0;
+      each += (at ? ", " : "") + totals.organs[at].run + (totals.organs[at].observe ? " observe " : " apply ") +
+              std::to_string(delta(2 + at));
+    }
+    if (totals.recent.size() == kRecentOrganRequests) totals.recent.erase(totals.recent.begin());
+    totals.recent.push_back({id, unixMilliseconds(), delta(0), delta(1), overlapped});
+    logLine("Organs · request ", id, " · positions ", delta(0), " · fired ", delta(1), " (", each, ")",
+            overlapped ? " · overlapped" : "");
+  }
+
+  // The status's organs: the totals of the ended requests and the counts since the load.
+  [[nodiscard]] std::shared_ptr<const OrganTelemetry> organTelemetry() const {
+    auto result = std::make_shared<OrganTelemetry>(organTotals);
+    const std::vector<uint64_t> now = organs->counts();
+    result->positionsSeen = now[0];
+    result->positionsFired = now[1];
+    for (size_t at = 0; at < result->organs.size(); ++at) result->organs[at].positionsFired = now[2 + at];
+    return result;
   }
 
   // The final-normed hidden row `row` of the last head (DecodeTensor::FinalHidden), which selected the lane's
@@ -4371,6 +4432,11 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.images = std::move(images);
   entry.restoredTokens = request.restoredTokens;
   impl_->bindPenalties(entry, request.prompt);
+  if (impl_->organs) {
+    entry.organStart = impl_->organs->counts();
+    entry.organBegin = ++impl_->organBegins;
+    entry.organOverlapped = !impl_->requests.empty();
+  }
   auto [_, inserted] = impl_->requests.emplace(request.id, std::move(entry));
   if (!inserted) {
     throw std::logic_error("request insertion lost uniqueness");
@@ -5167,6 +5233,8 @@ void Runtime::end(uint64_t requestId) {
     impl_->headTotals.add(counts);
     logLine("MTP · request ", requestId, counts.describe(impl_->targetModel->headDraftDepth()));
   }
+  if (const Impl::Request &entry = found->second; impl_->organs && !entry.warmup && !entry.organStart.empty())
+    impl_->endOrganRequest(requestId, entry);
   impl_->releaseImages(found->second);
   if (found->second.resident)
     impl_->releaseLane(found->second);
@@ -5726,6 +5794,13 @@ ModelTelemetry Runtime::telemetry() const noexcept {
   result.visionArenaBytes = impl_->vision ? impl_->vision->arenaBytes() : 0;
   result.embeddingCacheBytes = impl_->embeddingCacheBytes;
   result.verifyBudget = impl_->verifyBudget.has_value();
+  if (impl_->organs) {
+    try {
+      result.organs = impl_->organTelemetry();
+    } catch (...) {
+      // A status without its organs, rather than none.
+    }
+  }
   result.stateHeldImageBytes = impl_->heldRowsBytes(false);
   for (const auto &[_, held] : impl_->imageRows) {
     if (const std::shared_ptr<const Impl::ImageRows> rows = held.lock())

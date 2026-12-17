@@ -893,6 +893,8 @@ struct ModelMemoryActual final {
   uint64_t stateStagingBytes = 0;
 };
 
+struct OrganTelemetry;
+
 struct ModelTelemetry final {
   uint64_t stateAllocatedBytes = 0;
   // Pooled state buffers no lane holds: GDN parity cells, the cached cells
@@ -942,6 +944,35 @@ struct ModelTelemetry final {
   double lastDecodeWallSeconds = 0.0;
   double totalPrefillWallSeconds = 0.0;
   double totalDecodeWallSeconds = 0.0;
+  // The organs a target's head rows pass (--organs), none without: the status writes them.
+  std::shared_ptr<const OrganTelemetry> organs;
+};
+
+// The organs loaded and what they did (status "organs"). Positions are head rows the target computed: decode and
+// verify rows (rejected drafts too) and each prompt's first selection, every lane's row of a batch included.
+// A request's counts are those of every row computed while it ran; `overlapped` requests ran beside another.
+struct OrganTelemetry final {
+  struct Organ final {
+    std::string path, run;
+    uint32_t rank = 0;
+    uint64_t parameters = 0;
+    bool standardized = false, observe = false;
+    uint64_t positionsFired = 0, requestsWithFire = 0;
+  };
+  struct Request final {
+    uint64_t id = 0;
+    int64_t endedUnixMs = 0;
+    uint64_t positions = 0, fired = 0;
+    bool overlapped = false;
+  };
+  int64_t sinceUnixMs = 0;
+  // Since the load, the start's warmup included.
+  uint64_t positionsSeen = 0, positionsFired = 0;
+  // The requests that ended, warmup's not.
+  uint64_t requests = 0, requestsWithFire = 0, requestsOverlapped = 0, requestPositions = 0, requestFired = 0;
+  std::vector<Organ> organs;
+  // The latest requests that ended, oldest first.
+  std::vector<Request> recent;
 };
 
 // One warmup lane's observable outcome: its step result, the anchor the step

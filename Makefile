@@ -277,6 +277,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
 	runtime/ops/NgramEmbedding.cpp \
+	runtime/ops/Organ.cpp \
 	runtime/ops/ShortConvolution.cpp \
 	runtime/ops/BlockResidualMix.cpp \
 	runtime/ops/MessageGate.cpp \

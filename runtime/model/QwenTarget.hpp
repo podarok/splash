@@ -28,6 +28,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class OrganSet;
 } // namespace splash::ops
 
 namespace splash::kv {
@@ -619,6 +620,8 @@ public:
   // `graph`, which write its tokens into the lane's buffer, and whether they
   // draft over a keep-list's narrowed head.
   [[nodiscard]] virtual uint32_t headDraftDepth() const noexcept { return 0; }
+  // The organs its head's rows pass (--organ, ops::OrganSet); none for most targets.
+  [[nodiscard]] virtual const ops::OrganSet *organs() const noexcept { return nullptr; }
   virtual bool addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
                             const QwenHeadDraftLane &lane) const;
   // The inputs the target makes itself of a step's verify input, which the
