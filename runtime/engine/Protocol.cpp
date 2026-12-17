@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <new>
@@ -395,6 +396,14 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
                          std::to_string(kMaximumMtpDumpPathBytes) + " bytes");
     if (scoring || !request.imageSpans.empty())
       return invalid(IssueCode::InvalidCount, "an ec_dump request is a text generation request");
+  }
+  if (const std::vector<uint32_t> &at = request.mtpDumpPositions; !at.empty()) {
+    if (!(request.flags & RequestMtpDump) || at.size() > kMaximumMtpDumpPositions ||
+        std::adjacent_find(at.begin(), at.end(), std::greater_equal<>()) != at.end() ||
+        at.back() >= request.promptTokens.size())
+      return invalid(IssueCode::InvalidCount,
+                     "an ec_dump request lists 1 to " + std::to_string(kMaximumMtpDumpPositions) +
+                         " ascending prompt positions");
   }
   if (scoring) {
     if (request.constraint != ConstraintMode::None) {
@@ -962,8 +971,20 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   }
   if (thinking.tokens != kNoThinkingBudget)
     request.thinkingBudget = std::move(thinking);
-  if (dumps)
+  if (dumps) {
     request.mtpDumpPath = reader.rest();
+    // A hidden-only dump's positions follow its path after a zero byte, as u32 words.
+    if (const size_t zero = request.mtpDumpPath.find('\0'); zero != std::string::npos) {
+      const auto *tail = reinterpret_cast<const uint8_t *>(request.mtpDumpPath.data()) + zero + 1;
+      const size_t bytes = request.mtpDumpPath.size() - zero - 1;
+      Reader positions(std::span(tail, bytes));
+      if (!bytes || bytes % sizeof(uint32_t) ||
+          !positions.words(static_cast<uint32_t>(bytes / sizeof(uint32_t)), request.mtpDumpPositions))
+        return failure<ClientMessage>(requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
+                                                   "an ec_dump request's positions are not whole u32 words"));
+      request.mtpDumpPath.resize(zero);
+    }
+  }
   if (auto issue = validateRequest(request, limits)) {
     return failure<ClientMessage>(std::move(*issue));
   }

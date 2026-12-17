@@ -241,6 +241,8 @@ class Job:
     cache_salt: int = 0
     # An ec_dump request's shard path (RequestFlag.MTP_DUMP); empty without.
     mtp_dump_path: str = ""
+    # Its hidden-only positions; empty for a whole dump.
+    mtp_dump_positions: tuple[int, ...] = ()
     latency: RequestLatency | None = None
 
     @property
@@ -1282,6 +1284,7 @@ class NativeBackend:
             thinking_budget=budget,
             head_tokens=job.head_tokens,
             mtp_dump_path=job.mtp_dump_path,
+            mtp_dump_positions=job.mtp_dump_positions,
         )
         return engine_runtime.GenerationRequest(
             frame,

@@ -1700,6 +1700,25 @@ struct Runtime::Impl {
     if (!(request.flags & RequestMtpDump) || request.mtpDumpPath.empty())
       return;
     const kv::Layout &layout = kvPages.layout();
+    const MtpDumpIdentity identity{.model = model.name() + " sha256:" + model.manifestFingerprintSha256,
+                                   .engine = buildId,
+                                   .kvFormat = std::string(kv::formatName(layout.format))};
+    // Listed positions: their final-normed hidden rows alone, of any target whose head reads a final RMS norm.
+    if (!request.mtpDumpPositions.empty()) {
+      if (!targetModel->finalNorm()) {
+        logLine("ec_dump · request ", request.id, " · no shard: the target's head reads no final RMS norm");
+        return;
+      }
+      try {
+        entry.mtpDump = std::make_shared<MtpDumpShard>(
+            std::filesystem::path(std::string(request.mtpDumpPath)),
+            MtpDumpShape{.hidden = geometry.target.hiddenSize, .hiddenOnly = true}, request.prompt, identity,
+            request.mtpDumpPositions);
+      } catch (const std::exception &error) {
+        logLine("ec_dump · request ", request.id, " · no shard: ", error.what());
+      }
+      return;
+    }
     uint32_t sliding = ~0u, full = ~0u;
     for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
       (layout.windowed(layer) ? sliding : full) = layer;
@@ -1718,10 +1737,7 @@ struct Runtime::Impl {
                        .fullLayer = full,
                        .fullHeads = f.kvHeads,
                        .fullDimension = f.headDimension},
-          request.prompt,
-          MtpDumpIdentity{.model = model.name() + " sha256:" + model.manifestFingerprintSha256,
-                          .engine = buildId,
-                          .kvFormat = std::string(kv::formatName(layout.format))});
+          request.prompt, identity);
     } catch (const std::exception &error) {
       logLine("ec_dump · request ", request.id, " · no shard: ", error.what());
     }
@@ -1742,13 +1758,50 @@ struct Runtime::Impl {
         const std::shared_ptr<MtpDumpShard> shard = sequence.entry->mtpDump;
         if (!shard || shard->finished())
           continue;
-        if (!mtpDumpLogits) {
+        if (!mtpDumpHidden)
           mtpDumpHidden = backend.allocateBuffer(bytesFor<uint16_t>(uint64_t{kMtpDumpStorageRows} * hidden),
                                                  metal::BufferStorage::Shared, "ec_dump final hidden");
+        const ModelBatchItem &part = sequence.part;
+        const uint64_t requestId = sequence.entry->id;
+        const auto finishWhenWhole = [shard, requestId] {
+          if (shard->written() == shard->records()) {
+            shard->finish();
+            logLine("ec_dump · request ", requestId, " · ", shard->records(), " positions written");
+          }
+        };
+        const auto stopAt = [shard, requestId](uint32_t position, const std::exception &error) {
+          logLine("ec_dump · request ", requestId, " · stopped at position ", position, ": ", error.what());
+          try {
+            shard->finish();
+          } catch (const std::exception &) {
+          }
+        };
+        // Hidden only: the final norm alone (no head, no organ) over the batches that hold a listed position, a
+        // storage buffer's rows at a time, and a host step that writes the listed rows.
+        if (shard->shape().hiddenOnly) {
+          for (uint32_t first = 0; first < part.tokenCount; first += kMtpDumpStorageRows) {
+            const uint32_t rows = std::min(kMtpDumpStorageRows, part.tokenCount - first);
+            const auto position = static_cast<uint32_t>(part.logicalPosition + first);
+            if (!shard->wants(position, rows))
+              continue;
+            ops::Normalization::addRms(graph, prefillU16(finalHidden[c], sequence.rowBegin + first, rows, hidden),
+                                       *targetModel->finalNorm(), mtpDumpHidden, hidden, rows);
+            graph.host([this, shard, rows, position, finishWhenWhole, stopAt] {
+              if (shard->finished())
+                return;
+              try {
+                writeMtpDumpHidden(*shard, position, rows, contents<uint16_t>(mtpDumpHidden, "ec_dump final hidden"));
+                finishWhenWhole();
+              } catch (const std::exception &error) {
+                stopAt(position, error);
+              }
+            });
+          }
+          continue;
+        }
+        if (!mtpDumpLogits)
           mtpDumpLogits = backend.allocateBuffer(bytesFor<float>(uint64_t{kMtpDumpStorageRows} * vocabulary),
                                                  metal::BufferStorage::Shared, "ec_dump logits");
-        }
-        const ModelBatchItem &part = sequence.part;
         const kv::Layout &layout = kvPages.layout();
         const auto table = [&](uint32_t layer) {
           const uint32_t page = layout.blockPage(layer);
@@ -1758,14 +1811,13 @@ struct Runtime::Impl {
         };
         const auto tables = std::make_shared<const MtpDumpPages>(
             MtpDumpPages{.sliding = table(shard->shape().slidingLayer), .full = table(shard->shape().fullLayer)});
-        const uint64_t requestId = sequence.entry->id;
         for (uint32_t first = 0; first < part.tokenCount; first += kMtpDumpRows) {
           const uint32_t rows = std::min(kMtpDumpRows, part.tokenCount - first);
           if (part.logicalPosition + first >= shard->positions())
             break;
           targetModel->addHeadBatch(graph, prefillU16(finalHidden[c], sequence.rowBegin + first, rows, hidden),
                                     mtpDumpHidden, mtpDumpLogits, rows, decodeArena->linearScratch());
-          graph.host([this, shard, tables, requestId, rows, vocabulary,
+          graph.host([this, shard, tables, rows, vocabulary, finishWhenWhole, stopAt,
                       position = static_cast<uint32_t>(part.logicalPosition + first)] {
             if (shard->finished())
               return;
@@ -1773,16 +1825,9 @@ struct Runtime::Impl {
               writeMtpDumpRows(*shard, kvPages, kvPages.layout(), *tables, position, rows,
                                contents<uint16_t>(mtpDumpHidden, "ec_dump final hidden"),
                                contents<float>(mtpDumpLogits, "ec_dump logits"), vocabulary);
-              if (shard->written() == shard->positions()) {
-                shard->finish();
-                logLine("ec_dump · request ", requestId, " · ", shard->positions(), " positions written");
-              }
+              finishWhenWhole();
             } catch (const std::exception &error) {
-              logLine("ec_dump · request ", requestId, " · stopped at position ", position, ": ", error.what());
-              try {
-                shard->finish();
-              } catch (const std::exception &) {
-              }
+              stopAt(position, error);
             }
           });
         }

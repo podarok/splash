@@ -1137,6 +1137,20 @@ class ProtocolPythonTests(unittest.TestCase):
                     p.IssueCode.INVALID_COUNT,
                     lambda invalid=invalid: p.serialize_message(invalid),
                 )
+        # Its hidden-only mode lists ascending prompt positions after the path.
+        last = len(request.prompt_tokens) - 1
+        listed = replace(request, mtp_dump_positions=(0, 1, last))
+        self.assertEqual(decode_client(p.serialize_message(listed)), listed)
+        for at in ((1, 1), (1, 0), (last + 1,), (-1,)):
+            with self.subTest(positions=at):
+                self.assert_protocol_error(
+                    p.FailureClass.REQUEST_ERROR,
+                    p.IssueCode.INVALID_COUNT,
+                    lambda at=at: p.serialize_message(
+                        replace(listed, mtp_dump_positions=at)
+                    ),
+                )
+        self.assertNotEqual(p.request_fingerprint(listed), p.request_fingerprint(request))
         # Its path is part of what its retries share.
         self.assertNotEqual(
             p.request_fingerprint(

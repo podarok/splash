@@ -196,6 +196,8 @@ public:
                  scratch);
   }
 
+  [[nodiscard]] const ops::NormWeights *finalNorm() const noexcept override { return &weights_.finalNorm; }
+
 private:
   friend class QwenTarget;
 

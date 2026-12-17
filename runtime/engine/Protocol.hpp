@@ -204,6 +204,11 @@ struct RequestFrame {
   // With RequestMtpDump, the shard's path: the payload's last bytes, after
   // the thinking start tokens, 1 to kMaximumMtpDumpPathBytes of them.
   std::string mtpDumpPath;
+  // With RequestMtpDump, the positions of its hidden-only mode: after the
+  // path, a zero byte and their u32 words, ascending, each inside the prompt,
+  // 1 to kMaximumMtpDumpPositions of them; none (and no zero byte) for a
+  // whole dump.
+  std::vector<uint32_t> mtpDumpPositions;
 
   bool operator==(const RequestFrame &) const = default;
 };

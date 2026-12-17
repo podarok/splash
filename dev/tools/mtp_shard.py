@@ -5,6 +5,10 @@ turns a field into an array (MtpShard.array).
     shard = MtpShard.open(path)
     shard.header["tokens"]          # the prompt's token ids
     shard.record(7)["top_ids"]      # position 7's fields, bf16 as floats
+
+A hidden-only shard (version 2, ec_dump "positions") holds the listed
+positions' hidden rows alone, record i of position header["at"][i]; record()
+takes the position, array() gives the rows in list order.
 """
 
 import json
@@ -13,7 +17,7 @@ import sys
 from dataclasses import dataclass
 
 MAGIC = b"ECMTPDMP"
-VERSION = 1
+VERSIONS = (1, 2)
 PRELUDE = struct.Struct("<8sIIQQ")
 CODES = {"bf16": ("H", 2), "u32": ("I", 4), "f32": ("f", 4)}
 
@@ -33,8 +37,8 @@ class MtpShard:
         with open(path, "rb") as file:
             data = file.read()
         magic, version, header_bytes, data_offset, written = PRELUDE.unpack_from(data)
-        if magic != MAGIC or version != VERSION:
-            raise ValueError(f"{path}: not an ec-mtp-dump shard of version {VERSION}")
+        if magic != MAGIC or version not in VERSIONS:
+            raise ValueError(f"{path}: not an ec-mtp-dump shard of version {VERSIONS}")
         header = json.loads(data[PRELUDE.size : PRELUDE.size + header_bytes])
         if header["data_offset"] != data_offset:
             raise ValueError(
@@ -62,6 +66,8 @@ class MtpShard:
             + position * self.header["record_bytes"]
             + spec["offset"]
         )
+        if "at" in self.header:  # a hidden-only shard: its record of the position
+            start += (self.header["at"].index(position) - position) * self.header["record_bytes"]
         values = struct.unpack_from(f"<{count}{code}", self.data, start)
         return (
             [widen_bfloat16(v) for v in values]

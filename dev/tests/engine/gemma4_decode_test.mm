@@ -43,7 +43,10 @@
 // - Organs (--organs, --organs-observe, runOrgans): the kernel against the reference math, and decodes with
 //   observing organs bit for bit as without.
 //
-//   gemma4-decode METALLIB [mtp|keep|rows|experts|organs|digest]
+// - ec_dump (runDump): a whole dump and a hidden-only dump of listed positions agree row for row and leave the
+//   decode as it was; hidden-only rows take the final norm alone, whatever organs run.
+//
+//   gemma4-decode METALLIB [mtp|keep|rows|experts|organs|dump|digest]
 
 #include "TestCheckpoint.hpp"
 #include "engine/MemoryGovernor.hpp"
@@ -80,6 +83,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -87,6 +91,7 @@
 #include <ranges>
 #include <set>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -199,6 +204,9 @@ struct Request final {
   // admits every token, whose masks change nothing.
   bool parity = false;
   bool admitsAll = false;
+  // An ec_dump request's shard (RequestMtpDump) and its hidden-only positions.
+  std::filesystem::path dump{};
+  std::vector<uint32_t> dumpPositions{};
   [[nodiscard]] bool constrained() const noexcept { return parity || admitsAll; }
 };
 
@@ -341,6 +349,11 @@ public:
       request.flags = requests[lane].ignoreStops ? RequestIgnoreEndOfSequence : 0;
       request.thinkingBudget = requests[lane].thinking;
       if (requests[lane].constrained()) request.constraint = ConstraintMode::TokenMask;
+      if (!requests[lane].dump.empty()) {
+        request.flags |= RequestMtpDump;
+        request.mtpDumpPath = requests[lane].dump;
+        request.mtpDumpPositions = requests[lane].dumpPositions;
+      }
       executor.beginColdRequest(request.modelView(), lane);
       tables[lane].resize(lanePages_);
       std::iota(tables[lane].begin(), tables[lane].end(), lane * lanePages_);
@@ -2497,13 +2510,130 @@ int runOrgans(const char *metallib) {
   return failures;
 }
 
+// An ec_dump shard read back (model/MtpDump.hpp): its version, records written, listed positions (version 2) and
+// each record's hidden row (the record's first field).
+struct DumpShard final {
+  uint32_t version = 0;
+  uint64_t written = 0;
+  std::vector<uint32_t> at;
+  std::vector<std::vector<uint16_t>> hidden;
+};
+
+DumpShard readDump(const std::filesystem::path &path, uint32_t width) {
+  std::ifstream in(path, std::ios::binary);
+  const std::vector<char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  require(bytes.size() > 32 && std::string(bytes.data(), 8) == "ECMTPDMP", "an ec_dump shard starts with its magic");
+  DumpShard shard;
+  uint32_t headerBytes = 0;
+  uint64_t data = 0;
+  std::memcpy(&shard.version, bytes.data() + 8, 4);
+  std::memcpy(&headerBytes, bytes.data() + 12, 4);
+  std::memcpy(&data, bytes.data() + 16, 8);
+  std::memcpy(&shard.written, bytes.data() + 24, 8);
+  const std::string header(bytes.data() + 32, headerBytes);
+  const auto number = [&](const std::string &key) {
+    const size_t at = header.find("\"" + key + "\":");
+    require(at != std::string::npos, "the shard's header names " + key);
+    return std::stoull(header.substr(at + key.size() + 3));
+  };
+  const uint64_t records = number("positions"), recordBytes = number("record_bytes");
+  if (const size_t list = header.find("\"at\":["); list != std::string::npos) {
+    std::istringstream values(header.substr(list + 6, header.find(']', list) - list - 6));
+    for (std::string value; std::getline(values, value, ',');) shard.at.push_back(std::stoul(value));
+  }
+  require(bytes.size() == data + records * recordBytes, "the shard holds its records");
+  for (uint64_t record = 0; record < records; ++record) {
+    std::vector<uint16_t> &row = shard.hidden.emplace_back(width);
+    std::memcpy(row.data(), bytes.data() + data + record * recordBytes, uint64_t{width} * 2);
+  }
+  return shard;
+}
+
+// ec_dump on the small Gemma 4 with its MTP drafter (runDump):
+// - A whole dump (version 1) and a hidden-only dump of listed positions (version 2, ModelRequest::mtpDumpPositions)
+//   decode the tokens the plain decode does; the hidden-only shard holds the listed positions alone, in order, each
+//   row bit for bit the whole shard's row of that position, over prompt batches past one storage buffer of rows.
+// - Its rows take the final norm alone: under a writing organ that fires everywhere with a large B, and under an
+//   observing one, they are the organ-free rows bit for bit, and an observing organ counts no dump row.
+int runDump(const char *metallib) {
+  int failures = 0;
+  const auto fail = [&](const std::string &message) {
+    std::printf("FAILED: dump %s\n", message.c_str());
+    ++failures;
+  };
+  const std::filesystem::path directory =
+      std::filesystem::temp_directory_path() / ("gemma4-decode-test-" + std::to_string(getpid()) + "-dump");
+  std::filesystem::create_directories(directory);
+  const std::vector<test::SyntheticTensor> drafterTensors = tensors(drafter(
+      Harness::layout(), 77, [](const std::string &, uint64_t, uint64_t) -> std::optional<double> { return std::nullopt; },
+      0.5));
+  const uint32_t width = Harness::layout().hiddenSize;
+  const std::filesystem::path always =
+      writeOrgan(directory, "always", seededOrgan(width, 4, 0.5F, 5.0F, 6.0F, false, 11), width);
+  const std::filesystem::path strong =
+      writeOrgan(directory, "strong", seededOrgan(width, 4, 4.0F, 5.0F, 6.0F, false, 14), width);
+  const auto decodeWith = [&](const std::string &name, std::vector<std::filesystem::path> applied,
+                              std::vector<std::filesystem::path> observed, Request request,
+                              std::shared_ptr<const model::OrganTelemetry> *organs = nullptr) {
+    Harness harness(metallib, drafterTensors, false, "-dump-" + name, {}, {}, Harness::layout(), 0, false, fourBits,
+                    std::move(applied), std::move(observed));
+    const std::unique_ptr<model::Runtime> own = harness.runtime();
+    Decoded decoded = harness.decode(*own, request, Rows::Chosen, 8);
+    if (organs) *organs = own->telemetry().organs;
+    return decoded;
+  };
+  Request plain{novel(300, Harness::layout().vocabularySize, 41), true};
+  const std::vector<uint32_t> listed{0, 1, 31, 32, 63, 64, 65, 150, 299};
+  Request whole = plain, hidden = plain;
+  whole.dump = directory / "whole.mtpd";
+  hidden.dump = directory / "hidden.mtpd";
+  hidden.dumpPositions = listed;
+  const Decoded base = decodeWith("plain", {}, {}, plain);
+  const Decoded wholeDecode = decodeWith("whole", {}, {}, whole);
+  const Decoded hiddenDecode = decodeWith("hidden", {}, {}, hidden);
+  const DumpShard w = readDump(whole.dump, width), h = readDump(hidden.dump, width);
+  uint32_t equal = 0;
+  for (size_t i = 0; i < std::min(h.hidden.size(), listed.size()); ++i)
+    equal += listed[i] < w.hidden.size() && h.hidden[i] == w.hidden[listed[i]];
+  std::printf("dump whole: version %u, %llu of %zu positions; hidden-only: version %u, %llu records at %zu listed, "
+              "%u rows bit for bit the whole shard's; tokens as plain: whole %d, hidden %d\n",
+              w.version, static_cast<unsigned long long>(w.written), plain.prompt.size(), h.version,
+              static_cast<unsigned long long>(h.written), listed.size(), equal, wholeDecode.tokens == base.tokens,
+              hiddenDecode.tokens == base.tokens);
+  if (w.version != 1 || w.written != plain.prompt.size()) fail("the whole shard is not every position's");
+  if (h.version != 2 || h.written != listed.size() || h.at != listed || h.hidden.size() != listed.size())
+    fail("the hidden-only shard does not hold the listed positions alone");
+  if (equal != listed.size()) fail("a hidden-only row is not the whole shard's row of its position");
+  if (wholeDecode.tokens != base.tokens || hiddenDecode.tokens != base.tokens) fail("a dump changed the decode");
+  if (std::ranges::all_of(h.hidden, [&](const std::vector<uint16_t> &row) { return row == h.hidden[0]; }))
+    fail("every listed row is the same: the test shows nothing");
+  // Organs: the hidden-only rows are the organ-free ones; an observing organ counts no dump row.
+  std::shared_ptr<const model::OrganTelemetry> plainSeen, dumpSeen;
+  Request strongDump = hidden, observedDump = hidden;
+  strongDump.dump = directory / "strong.mtpd";
+  observedDump.dump = directory / "observed.mtpd";
+  static_cast<void>(decodeWith("strong", {strong}, {}, strongDump));
+  static_cast<void>(decodeWith("observe-plain", {}, {always}, plain, &plainSeen));
+  static_cast<void>(decodeWith("observe-dump", {}, {always}, observedDump, &dumpSeen));
+  const DumpShard s = readDump(strongDump.dump, width), o = readDump(observedDump.dump, width);
+  const uint64_t seenPlain = plainSeen ? plainSeen->positionsSeen : 0, seenDump = dumpSeen ? dumpSeen->positionsSeen : 0;
+  std::printf("dump under organs: writing rows bit for bit=%d, observing rows bit for bit=%d, observed positions %llu "
+              "(plain %llu)\n",
+              s.hidden == h.hidden, o.hidden == h.hidden, static_cast<unsigned long long>(seenDump),
+              static_cast<unsigned long long>(seenPlain));
+  if (s.hidden != h.hidden || o.hidden != h.hidden) fail("an organ changed a hidden-only row");
+  if (!seenPlain || seenDump != seenPlain) fail("an observing organ counted dump rows");
+  std::filesystem::remove_all(directory);
+  return failures;
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
       const std::string_view only = argc == 3 ? argv[2] : "";
       if (argc != 2 && only != "mtp" && only != "keep" && only != "rows" && only != "experts" && only != "digest" &&
-          only != "ane" && only != "ane-startup" && only != "organs") {
-        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|organs|digest|ane|ane-startup]\n";
+          only != "ane" && only != "ane-startup" && only != "organs" && only != "dump") {
+        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|organs|dump|digest|ane|ane-startup]\n";
         return 2;
       }
       if (only == "ane-startup") {
@@ -2534,10 +2664,12 @@ int main(int argc, char **argv) {
       if (all || only == "experts") std::printf("gemma4-decode served experts: %d failures\n", experts);
       const int organs = all || only == "organs" ? runOrgans(argv[1]) : 0;
       if (all || only == "organs") std::printf("gemma4-decode organs: %d failures\n", organs);
+      const int dump = all || only == "dump" ? runDump(argv[1]) : 0;
+      if (all || only == "dump") std::printf("gemma4-decode ec_dump: %d failures\n", dump);
       // The split's start runs no command, so the full run takes it.
       const int startup = all ? runAneDenseStartup(argv[1]) : 0;
       if (all) std::printf("gemma4-decode ane dense FFN startup: %d failures\n", startup);
-      return (all ? run(argv[1]) : 0) || mtp || keep || rows || experts || organs || startup ? 1 : 0;
+      return (all ? run(argv[1]) : 0) || mtp || keep || rows || experts || organs || dump || startup ? 1 : 0;
     } catch (const std::exception &error) {
       std::cerr << "gemma4-decode: " << error.what() << '\n';
       return 1;

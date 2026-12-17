@@ -262,6 +262,8 @@ _REQUEST_FLAG_BITS = int(
 # The longest ec_dump path a frame carries, in UTF-8 bytes
 # (kMaximumMtpDumpPathBytes).
 MAX_MTP_DUMP_PATH_BYTES = 4096
+# The most positions an ec_dump request lists (kMaximumMtpDumpPositions).
+MAX_MTP_DUMP_POSITIONS = 1 << 16
 
 
 @dataclass(slots=True, frozen=True)
@@ -376,6 +378,9 @@ class RequestFrame:
     # With RequestFlag.MTP_DUMP, the absolute path of the shard the engine
     # writes (ec_dump); empty without it.
     mtp_dump_path: str = ""
+    # Its hidden-only mode's prompt positions, ascending (ec_dump
+    # "positions"); empty for a whole dump.
+    mtp_dump_positions: tuple[int, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -1110,6 +1115,22 @@ def _validated_request(
             "an ec_dump request is a text generation request",
             request_id,
         )
+    # Its hidden-only mode lists ascending prompt positions.
+    at = request.mtp_dump_positions
+    if at and (
+        not dump_path
+        or len(at) > MAX_MTP_DUMP_POSITIONS
+        or any(type(p) is not int for p in at)
+        or at[0] < 0
+        or any(b <= a for a, b in zip(at, at[1:]))
+        or at[-1] >= len(request.prompt_tokens)
+    ):
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            f"an ec_dump request lists 1 to {MAX_MTP_DUMP_POSITIONS} "
+            "ascending prompt positions",
+            request_id,
+        )
     # Thinking opens again where the budget's start does.
     if flags & RequestFlag.THINKING_RETURNS and not start:
         _fail_request(
@@ -1153,6 +1174,9 @@ def _request_frame(request: RequestFrame) -> bytearray:
     start_offset = end_offset + 4 * len(end)
     path_offset = start_offset + 4 * len(start)
     dump_path = request.mtp_dump_path.encode("utf-8", "surrogatepass")
+    # A hidden-only dump's positions follow its path after a zero byte.
+    if request.mtp_dump_positions:
+        dump_path += b"\0" + array.array("I", request.mtp_dump_positions).tobytes()
     payload_bytes = path_offset + len(dump_path) - FRAME_HEADER_BYTES
     if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
         _fail_request(issue.code, issue.message, request.request_id)
@@ -1343,7 +1367,7 @@ def request_fingerprint(request: RequestFrame) -> bytes:
         # A request without an ec_dump path keeps the digest it had before
         # the field.
         if field.name in _UNFINGERPRINTED or (
-            field.name == "mtp_dump_path" and not value
+            field.name in ("mtp_dump_path", "mtp_dump_positions") and not value
         ):
             continue
         if field.name in _TOKEN_FIELDS:

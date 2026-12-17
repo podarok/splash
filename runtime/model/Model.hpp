@@ -83,6 +83,9 @@ inline constexpr uint32_t kRequestFlagBits =
     RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns | RequestMtpDump;
 // The longest ec_dump path a request frame carries, in bytes.
 inline constexpr uint32_t kMaximumMtpDumpPathBytes = 4096;
+// The most prompt positions an ec_dump request may list (its hidden-only mode,
+// ModelRequest::mtpDumpPositions).
+inline constexpr uint32_t kMaximumMtpDumpPositions = 1U << 16;
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.
@@ -203,6 +206,10 @@ struct ModelRequest final {
   uint32_t restoredTokens = 0;
   // Where a RequestMtpDump request writes its shard; empty without one.
   std::string_view mtpDumpPath{};
+  // The prompt positions, ascending, whose final-normed hidden rows alone its
+  // shard holds (model/MtpDump.hpp, version 2); none: every position's whole
+  // record.
+  std::span<const uint32_t> mtpDumpPositions{};
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per

@@ -47,6 +47,14 @@ def main():
         path = Path(directory) / "int8.mtpd"
         subprocess.run([binary, "--write", str(path)], check=True)
         shard = MtpShard.open(path)
+        hidden = MtpShard.open(f"{path}.hidden")
+    # The hidden-only shard: its listed positions' hidden rows alone.
+    listed = [0, 5, 31, 32, 63, 69]
+    assert hidden.complete and hidden.header["version"] == 2
+    assert hidden.header["at"] == listed
+    assert [f["name"] for f in hidden.header["fields"]] == ["hidden"]
+    for p in listed:
+        assert hidden.record(p) == {"hidden": [bfloat16(p + i / 8) for i in range(HIDDEN)]}, p
     assert shard.complete, "the shard is finished with every position"
     assert shard.header["tokens"] == [100 + p for p in range(POSITIONS)]
     assert shard.header["layers"] == {"sliding": SLIDING, "full": FULL}

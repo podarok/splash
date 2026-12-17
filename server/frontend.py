@@ -200,6 +200,9 @@ class GenerationOptions:
     # An ec_dump request's shard path (request_fields.mtp_dump_path); empty
     # without one.
     mtp_dump_path: str = ""
+    # Its hidden-only positions (request_fields.mtp_dump_positions); empty
+    # for a whole dump.
+    mtp_dump_positions: tuple[int, ...] = ()
 
 
 class Frontend:
@@ -1253,6 +1256,7 @@ class Frontend:
             request_fields.cache_salt(body),
             budget,
             request_fields.mtp_dump_path(body),
+            request_fields.mtp_dump_positions(body),
         )
 
     def _output_budget(self, requested, prompt_tokens, field):
@@ -1278,6 +1282,10 @@ class Frontend:
         if options.mtp_dump_path:
             flags |= wire.RequestFlag.MTP_DUMP
             fields["mtp_dump_path"] = options.mtp_dump_path
+        if options.mtp_dump_positions:
+            if options.mtp_dump_positions[-1] >= len(prompt_tokens):
+                raise APIError(400, "ec_dump's positions must lie inside the prompt")
+            fields["mtp_dump_positions"] = options.mtp_dump_positions
         return Job(
             request_id=next(self.ids),
             prompt_tokens=prompt_tokens,

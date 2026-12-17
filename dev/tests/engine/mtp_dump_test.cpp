@@ -335,6 +335,69 @@ void testRefusals(const std::filesystem::path &directory) {
 
 } // namespace
 
+// A hidden-only shard (version 2) of listed positions: written as a runtime writes it, batches of rows of which
+// only the listed are kept, one batch again; its header lists them and its records hold their hidden rows alone,
+// in list order. Unlisted writes, positions not ascending or past the prompt, and a mode mismatch are refused.
+const std::vector<uint32_t> kListed{0, 5, 31, 32, 63, 69};
+
+void writeHiddenShard(const std::filesystem::path &path) {
+  const std::vector<uint32_t> prompt = tokens();
+  model::MtpDumpShard shard(path, {.hidden = kHidden, .hiddenOnly = true}, prompt,
+                            {.model = "synthetic", .engine = "test", .kvFormat = "bf16"}, kListed);
+  require(shard.records() == kListed.size() && shard.positions() == kPositions, "one record a listed position");
+  require(shard.wants(1, 5) && !shard.wants(1, 4) && !shard.wants(33, 30) && shard.wants(33, 31),
+          "a batch is wanted where it holds a listed position");
+  const auto batch = [&](uint32_t first, uint32_t rows) {
+    std::vector<uint16_t> hidden;
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t i = 0; i < kHidden; ++i) hidden.push_back(model::roundBfloat16(hiddenValue(first + r, i)));
+    model::writeMtpDumpHidden(shard, first, rows, hidden.data());
+  };
+  batch(0, 64);
+  batch(64, 6);
+  batch(64, 6);
+  require(shard.written() == kListed.size(), "a listed position written twice counts once");
+  const uint16_t one = 0;
+  rejects([&] { shard.write(6, {.hidden = std::span(&one, 1)}); }, "does not list",
+          "a hidden-only shard refuses a position it does not list");
+  shard.finish();
+}
+
+void checkHiddenShard(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  const std::vector<char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  require(at<uint32_t>(bytes, 8) == model::MtpDumpShard::kHiddenVersion, "a hidden-only shard is version 2");
+  const uint32_t headerBytes = at<uint32_t>(bytes, 12);
+  const uint64_t data = at<uint64_t>(bytes, 16);
+  require(at<uint64_t>(bytes, 24) == kListed.size(), "a finished hidden-only shard counts its records");
+  const std::string header(bytes.data() + 32, headerBytes);
+  for (const char *expected : {"\"version\":2", "\"positions\":6", "\"at\":[0,5,31,32,63,69]", "\"tokens\":[100,101,",
+                               "\"fields\":[{\"name\":\"hidden\""})
+    require(header.find(expected) != std::string::npos, std::string("the header holds ") + expected);
+  require(header.find("top_ids") == std::string::npos, "a hidden-only shard holds no logits");
+  require(bytes.size() == data + kListed.size() * kHidden * 2, "a record of its hidden alone a listed position");
+  for (size_t index = 0; index < kListed.size(); ++index)
+    for (uint32_t i = 0; i < kHidden; ++i)
+      require(at<uint16_t>(bytes, data + (index * kHidden + i) * 2) ==
+                  model::roundBfloat16(hiddenValue(kListed[index], i)),
+              "the hidden row of listed position " + std::to_string(kListed[index]));
+}
+
+void testHiddenRefusals(const std::filesystem::path &directory) {
+  const std::vector<uint32_t> prompt = tokens();
+  const model::MtpDumpIdentity identity{.model = "m", .engine = "e", .kvFormat = "bf16"};
+  for (const auto &[what, listed, hiddenOnly] :
+       {std::tuple{"unsorted", std::vector<uint32_t>{3, 2}, true}, std::tuple{"repeated", std::vector<uint32_t>{2, 2}, true},
+        std::tuple{"past the prompt", std::vector<uint32_t>{kPositions}, true},
+        std::tuple{"unlisted hidden-only", std::vector<uint32_t>{}, true},
+        std::tuple{"listed whole", std::vector<uint32_t>{1}, false}})
+    rejects([&] {
+      model::MtpDumpShape s{.hidden = kHidden, .slidingHeads = 1, .slidingDimension = 1, .fullHeads = 1,
+                            .fullDimension = 1, .hiddenOnly = hiddenOnly};
+      model::MtpDumpShard shard(directory / "refused.mtpd", s, prompt, identity, listed);
+    }, "ascending prompt positions", std::string("a hidden-only shard ") + what + " is refused");
+}
+
 int main(int argc, char **argv) {
   try {
     const std::filesystem::path directory = std::filesystem::temp_directory_path() / "splash-mtp-dump-test";
@@ -348,10 +411,14 @@ int main(int argc, char **argv) {
       checkShard(path, format);
     }
     testRefusals(directory);
+    writeHiddenShard(directory / "hidden.mtpd");
+    checkHiddenShard(directory / "hidden.mtpd");
+    testHiddenRefusals(directory);
     std::filesystem::remove_all(directory);
-    if (argc == 3 && std::string(argv[1]) == "--write")
+    if (argc == 3 && std::string(argv[1]) == "--write") {
       writeShard(argv[2], kv::Format::Int8);
-    else if (argc != 1)
+      writeHiddenShard(std::string(argv[2]) + ".hidden");
+    } else if (argc != 1)
       throw std::invalid_argument("usage: mtp_dump_test [--write <shard>]");
   } catch (const std::exception &error) {
     std::cerr << "mtp_dump_test: FAIL: " << error.what() << '\n';

@@ -143,3 +143,26 @@ def mtp_dump_path(body):
     if not os.path.isdir(os.path.dirname(path)):
         raise APIError(400, "ec_dump's path must be in a directory that exists")
     return path
+
+
+def mtp_dump_positions(body):
+    """An ec_dump request's "positions": prompt positions, ascending, whose
+    final-normed hidden rows alone its shard holds (a hidden-only shard,
+    version 2: no K/V, no logits, no head); empty without them (every
+    position's whole record)."""
+    dump = body.get("ec_dump")
+    at = dump.get("positions") if isinstance(dump, dict) else None
+    if at is None:
+        return ()
+    if (
+        not isinstance(at, list)
+        or not 0 < len(at) <= wire.MAX_MTP_DUMP_POSITIONS
+        or any(type(p) is not int or p < 0 for p in at)
+        or any(b <= a for a, b in zip(at, at[1:]))
+    ):
+        raise APIError(
+            400,
+            "ec_dump's positions must be 1 to "
+            f"{wire.MAX_MTP_DUMP_POSITIONS} ascending prompt positions",
+        )
+    return tuple(at)

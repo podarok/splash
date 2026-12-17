@@ -1052,15 +1052,31 @@ void testRequestFlags() {
   dump.flags = RequestMtpDump;
   dump.mtpDumpPath = "/tmp/a shard.mtpd";
   CHECK(test, roundTrip(dump) == dump);
-  for (const std::string &path : {std::string(), std::string("relative.mtpd"), std::string("/a\0b", 4),
+  for (const std::string &path : {std::string(), std::string("relative.mtpd"),
                                   "/" + std::string(kMaximumMtpDumpPathBytes, 'x')}) {
     RequestFrame bad = dump;
     bad.mtpDumpPath = path;
     expectRequestIssue(test, bad, IssueCode::InvalidCount);
   }
+  // A zero byte ends the path and starts the hidden-only positions: bytes after it that are not whole u32 words
+  // are refused.
+  RequestFrame stray = dump;
+  stray.mtpDumpPath = std::string("/a\0b", 4);
+  expectRequestIssue(test, stray, IssueCode::InvalidPayloadLength);
   RequestFrame unflagged = request;
   unflagged.mtpDumpPath = dump.mtpDumpPath;
   expectRequestIssue(test, unflagged, IssueCode::InvalidPayloadLength);
+  // Its hidden-only mode lists ascending prompt positions after the path.
+  RequestFrame listed = dump;
+  listed.mtpDumpPositions = {0, 1, static_cast<uint32_t>(request.promptTokens.size() - 1)};
+  CHECK(test, roundTrip(listed) == listed);
+  for (const std::vector<uint32_t> &at :
+       {std::vector<uint32_t>{1, 1}, std::vector<uint32_t>{1, 0},
+        std::vector<uint32_t>{static_cast<uint32_t>(request.promptTokens.size())}}) {
+    RequestFrame bad = listed;
+    bad.mtpDumpPositions = at;
+    expectRequestIssue(test, bad, IssueCode::InvalidCount);
+  }
   RequestFrame scoreDump = exampleScoreRequest();
   scoreDump.flags = RequestMtpDump;
   scoreDump.mtpDumpPath = dump.mtpDumpPath;

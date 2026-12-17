@@ -626,6 +626,9 @@ public:
   [[nodiscard]] virtual uint32_t headDraftDepth() const noexcept { return 0; }
   // The organs its head's rows pass (--organ, ops::OrganSet); none for most targets.
   [[nodiscard]] virtual const ops::OrganSet *organs() const noexcept { return nullptr; }
+  // The final RMS norm its head reads the last layer's rows through, which an ec_dump's hidden-only rows take alone
+  // (Runtime encodeMtpDumps); none where the family has not named it.
+  [[nodiscard]] virtual const ops::NormWeights *finalNorm() const noexcept { return nullptr; }
   virtual bool addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
                             const QwenHeadDraftLane &lane) const;
   // The inputs the target makes itself of a step's verify input, which the

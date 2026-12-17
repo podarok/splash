@@ -27,6 +27,13 @@
 // drafter's attention reads them. A record is written whole at its offset,
 // so a prefill that runs a position twice (a resumed request) writes it
 // again with no harm.
+//
+// Version 2, hidden only (a request that lists its positions,
+// ModelRequest::mtpDumpPositions): the same prelude and header, the header's
+// "at" the listed prompt positions, ascending, "positions" their count, and
+// one record of `hidden` alone a listed position, record i (position at[i])
+// at data offset + i * record_bytes. Its rows take the final norm alone: no
+// head, no organ (a CORTEX organ trains on what it reads).
 
 #include "ops/KvSlotFormat.hpp"
 #include "ops/PagedKv.hpp"
@@ -51,11 +58,14 @@ struct MtpDumpShape final {
   uint32_t fullLayer = 0;
   uint32_t fullHeads = 0;
   uint32_t fullDimension = 0;
+  // A version 2 shard's: the hidden row alone.
+  bool hiddenOnly = false;
 
   [[nodiscard]] uint64_t slidingWidth() const noexcept { return uint64_t{slidingHeads} * slidingDimension; }
   [[nodiscard]] uint64_t fullWidth() const noexcept { return uint64_t{fullHeads} * fullDimension; }
   [[nodiscard]] uint64_t recordBytes() const noexcept {
-    return 2 * (hidden + 2 * slidingWidth() + 2 * fullWidth()) + uint64_t{kTopLogits} * 8;
+    return hiddenOnly ? 2 * uint64_t{hidden}
+                      : 2 * (hidden + 2 * slidingWidth() + 2 * fullWidth()) + uint64_t{kTopLogits} * 8;
   }
 };
 
@@ -80,24 +90,32 @@ struct MtpDumpRecord final {
 class MtpDumpShard final {
 public:
   static constexpr uint32_t kVersion = 1;
+  static constexpr uint32_t kHiddenVersion = 2;
   static constexpr uint64_t kPreludeBytes = 32;
 
-  // Creates (or truncates) the file at `path` for `tokens`, one record each.
+  // Creates (or truncates) the file at `path` for `tokens`, one record each,
+  // or, with `at` (a hidden-only shape's), one a listed position.
+  // std::invalid_argument for positions not ascending or past the prompt,
   // std::system_error where it cannot be written.
   MtpDumpShard(const std::filesystem::path &path, const MtpDumpShape &shape, std::span<const uint32_t> tokens,
-               const MtpDumpIdentity &identity);
+               const MtpDumpIdentity &identity, std::span<const uint32_t> at = {});
   ~MtpDumpShard();
   MtpDumpShard(const MtpDumpShard &) = delete;
   MtpDumpShard &operator=(const MtpDumpShard &) = delete;
 
   [[nodiscard]] const MtpDumpShape &shape() const noexcept { return shape_; }
-  [[nodiscard]] uint32_t positions() const noexcept { return static_cast<uint32_t>(written_.size()); }
+  // The prompt's positions; the records it holds.
+  [[nodiscard]] uint32_t positions() const noexcept { return positions_; }
+  [[nodiscard]] uint32_t records() const noexcept { return static_cast<uint32_t>(written_.size()); }
   [[nodiscard]] uint32_t written() const noexcept { return writtenCount_; }
   [[nodiscard]] bool finished() const noexcept { return fd_ < 0; }
+  // Whether it keeps a record of a position in [first, first + rows).
+  [[nodiscard]] bool wants(uint32_t first, uint32_t rows) const noexcept;
 
-  // Writes position `position`'s record; std::invalid_argument for a
-  // position past the prompt or a field of another length, std::system_error
-  // for a failed write.
+  // Writes position `position`'s record (of a hidden-only shard, its hidden
+  // alone); std::invalid_argument for a position past the prompt or not
+  // listed, or a field of another length, std::system_error for a failed
+  // write.
   void write(uint32_t position, const MtpDumpRecord &record);
   // Records the count of positions written and closes the file; again does
   // nothing.
@@ -105,12 +123,18 @@ public:
 
 private:
   MtpDumpShape shape_;
+  uint32_t positions_ = 0;
+  std::vector<uint32_t> at_;
   int fd_ = -1;
   uint64_t dataOffset_ = 0;
   std::vector<bool> written_;
   uint32_t writtenCount_ = 0;
   std::vector<std::byte> scratch_;
 };
+
+// Writes the hidden rows of a hidden-only shard's listed positions in [first,
+// first + rows): row r's final-normed hidden row at hidden + r * shape hidden.
+void writeMtpDumpHidden(MtpDumpShard &shard, uint32_t first, uint32_t rows, const uint16_t *hidden);
 
 // Token `token` of a page's K/V of one layer (`spans`, as
 // kv::PageStorage::layerSpans gives them), in `layout`, the layout the layer

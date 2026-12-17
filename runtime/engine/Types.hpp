@@ -100,12 +100,14 @@ struct EngineRequest final {
   // Where a RequestMtpDump request writes its shard (model/MtpDump.hpp).
   // Such a request neither reads nor writes the cache (Engine::uncached).
   std::string mtpDumpPath;
+  // Its listed positions (ModelRequest::mtpDumpPositions); none for a whole dump.
+  std::vector<uint32_t> mtpDumpPositions;
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
             flags,        thinkingBudget ? &*thinkingBudget : nullptr,
-            0,            mtpDumpPath};
+            0,            mtpDumpPath, mtpDumpPositions};
   }
 };
 

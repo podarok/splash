@@ -1,6 +1,5 @@
 #include "model/MtpDump.hpp"
 
-#include "engine/Json.hpp"
 #include "metal/abi/KvExtent.h"
 #include "model/Bfloat16.hpp"
 
@@ -12,6 +11,7 @@
 #include <cerrno>
 #include <exception>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
@@ -47,55 +47,81 @@ void writeAt(int fd, const void *data, size_t bytes, uint64_t offset) {
   }
 }
 
+// A JSON string: quotes, backslashes and control bytes escaped (model/ does not reach engine/'s JSON writer).
+std::string jsonString(std::string_view text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else if (static_cast<unsigned char>(c) < 0x20) {
+      char escape[8];
+      std::snprintf(escape, sizeof escape, "\\u%04x", static_cast<unsigned>(c));
+      out += escape;
+    } else {
+      out += c;
+    }
+  }
+  return out + "\"";
+}
+
+std::string numbers(std::span<const uint32_t> values) {
+  std::string out = "[";
+  for (size_t i = 0; i < values.size(); ++i) out += (i ? "," : "") + std::to_string(values[i]);
+  return out + "]";
+}
+
 std::string header(const MtpDumpShape &shape, std::span<const uint32_t> tokens, const MtpDumpIdentity &identity,
-                   uint64_t dataOffset) {
-  json::Writer out;
+                   uint64_t dataOffset, std::span<const uint32_t> at) {
   uint64_t offset = 0;
-  const auto field = [&](std::string_view name, std::string_view dtype, std::initializer_list<uint64_t> dims,
+  std::string fields;
+  const auto field = [&](std::string_view name, std::string_view dtype, std::initializer_list<uint32_t> dims,
                          uint64_t elementBytes) {
-    out.object([&] {
-      out.field("name", name).field("dtype", dtype);
-      out.array("shape", [&] {
-        for (const uint64_t dim : dims) out.value(dim);
-      });
-      out.field("offset", offset);
-    });
+    fields += std::string(fields.empty() ? "" : ",") + "{\"name\":" + jsonString(name) + ",\"dtype\":" + jsonString(dtype) +
+              ",\"shape\":" + numbers(std::span(dims.begin(), dims.size())) + ",\"offset\":" + std::to_string(offset) +
+              "}";
     offset += std::accumulate(dims.begin(), dims.end(), elementBytes, std::multiplies<>());
   };
-  out.object([&] {
-    out.field("format", "ec-mtp-dump").field("version", MtpDumpShard::kVersion);
-    out.field("positions", tokens.size()).field("record_bytes", shape.recordBytes()).field("data_offset", dataOffset);
-    out.array("tokens", [&] {
-      for (const uint32_t token : tokens) out.value(token);
-    });
-    out.array("fields", [&] {
-      field("hidden", "bf16", {shape.hidden}, 2);
-      field("sliding_keys", "bf16", {shape.slidingHeads, shape.slidingDimension}, 2);
-      field("sliding_values", "bf16", {shape.slidingHeads, shape.slidingDimension}, 2);
-      field("full_keys", "bf16", {shape.fullHeads, shape.fullDimension}, 2);
-      field("full_values", "bf16", {shape.fullHeads, shape.fullDimension}, 2);
-      field("top_ids", "u32", {MtpDumpShape::kTopLogits}, 4);
-      field("top_logits", "f32", {MtpDumpShape::kTopLogits}, 4);
-    });
-    out.object("layers", [&] { out.field("sliding", shape.slidingLayer).field("full", shape.fullLayer); });
-    out.field("top_logits", MtpDumpShape::kTopLogits);
-    out.field("model", identity.model).field("engine", identity.engine).field("kv_format", identity.kvFormat);
-  });
-  return out.str();
+  field("hidden", "bf16", {shape.hidden}, 2);
+  if (!shape.hiddenOnly) {
+    field("sliding_keys", "bf16", {shape.slidingHeads, shape.slidingDimension}, 2);
+    field("sliding_values", "bf16", {shape.slidingHeads, shape.slidingDimension}, 2);
+    field("full_keys", "bf16", {shape.fullHeads, shape.fullDimension}, 2);
+    field("full_values", "bf16", {shape.fullHeads, shape.fullDimension}, 2);
+    field("top_ids", "u32", {MtpDumpShape::kTopLogits}, 4);
+    field("top_logits", "f32", {MtpDumpShape::kTopLogits}, 4);
+  }
+  const uint32_t version = shape.hiddenOnly ? MtpDumpShard::kHiddenVersion : MtpDumpShard::kVersion;
+  std::string out = "{\"format\":\"ec-mtp-dump\",\"version\":" + std::to_string(version) +
+                    ",\"positions\":" + std::to_string(shape.hiddenOnly ? at.size() : tokens.size()) +
+                    ",\"record_bytes\":" + std::to_string(shape.recordBytes()) +
+                    ",\"data_offset\":" + std::to_string(dataOffset) + ",\"tokens\":" + numbers(tokens);
+  if (shape.hiddenOnly)
+    return out + ",\"at\":" + numbers(at) + ",\"fields\":[" + fields + "],\"model\":" + jsonString(identity.model) +
+           ",\"engine\":" + jsonString(identity.engine) + "}";
+  return out + ",\"fields\":[" + fields + "],\"layers\":{\"sliding\":" + std::to_string(shape.slidingLayer) +
+         ",\"full\":" + std::to_string(shape.fullLayer) + "},\"top_logits\":" +
+         std::to_string(MtpDumpShape::kTopLogits) + ",\"model\":" + jsonString(identity.model) +
+         ",\"engine\":" + jsonString(identity.engine) + ",\"kv_format\":" + jsonString(identity.kvFormat) + "}";
 }
 
 } // namespace
 
 MtpDumpShard::MtpDumpShard(const std::filesystem::path &path, const MtpDumpShape &shape,
-                           std::span<const uint32_t> tokens, const MtpDumpIdentity &identity)
-    : shape_(shape), written_(tokens.size(), false) {
-  if (tokens.empty() || !shape.hidden || !shape.slidingWidth() || !shape.fullWidth())
+                           std::span<const uint32_t> tokens, const MtpDumpIdentity &identity,
+                           std::span<const uint32_t> at)
+    : shape_(shape), positions_(static_cast<uint32_t>(tokens.size())), at_(at.begin(), at.end()),
+      written_(shape.hiddenOnly ? at.size() : tokens.size(), false) {
+  if (tokens.empty() || !shape.hidden || (!shape.hiddenOnly && (!shape.slidingWidth() || !shape.fullWidth())))
     throw std::invalid_argument("an MTP dump needs tokens and a whole shape");
+  if (shape.hiddenOnly != !at.empty() ||
+      std::ranges::adjacent_find(at, std::greater_equal<>()) != at.end() || (!at.empty() && at.back() >= tokens.size()))
+    throw std::invalid_argument("a hidden-only MTP dump lists ascending prompt positions, and only it does");
   // The header's data offset depends on the header's length: twice, the
   // second with the offset the first one's length needs.
-  std::string text = header(shape, tokens, identity, 0);
+  std::string text = header(shape, tokens, identity, 0, at);
   dataOffset_ = (kPreludeBytes + text.size() + 32 + kDataAlignment - 1) / kDataAlignment * kDataAlignment;
-  text = header(shape, tokens, identity, dataOffset_);
+  text = header(shape, tokens, identity, dataOffset_, at);
   if (kPreludeBytes + text.size() > dataOffset_)
     throw std::logic_error("the MTP dump header outgrew its room");
   fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -103,7 +129,8 @@ MtpDumpShard::MtpDumpShard(const std::filesystem::path &path, const MtpDumpShape
     fail("MTP dump open");
   try {
     std::array<std::byte, kPreludeBytes> prelude{};
-    const uint32_t version = kVersion, headerBytes = static_cast<uint32_t>(text.size());
+    const uint32_t version = shape.hiddenOnly ? kHiddenVersion : kVersion,
+                   headerBytes = static_cast<uint32_t>(text.size());
     const uint64_t none = 0;
     std::memcpy(prelude.data(), kMagic.data(), kMagic.size());
     std::memcpy(prelude.data() + 8, &version, 4);
@@ -112,7 +139,7 @@ MtpDumpShard::MtpDumpShard(const std::filesystem::path &path, const MtpDumpShape
     std::memcpy(prelude.data() + 24, &none, 8);
     writeAt(fd_, prelude.data(), prelude.size(), 0);
     writeAt(fd_, text.data(), text.size(), kPreludeBytes);
-    if (::ftruncate(fd_, static_cast<off_t>(dataOffset_ + tokens.size() * shape.recordBytes())))
+    if (::ftruncate(fd_, static_cast<off_t>(dataOffset_ + written_.size() * shape.recordBytes())))
       fail("MTP dump size");
   } catch (...) {
     ::close(fd_);
@@ -128,9 +155,28 @@ MtpDumpShard::~MtpDumpShard() {
   }
 }
 
+bool MtpDumpShard::wants(uint32_t first, uint32_t rows) const noexcept {
+  if (!shape_.hiddenOnly)
+    return first < positions_;
+  const auto next = std::ranges::lower_bound(at_, first);
+  return next != at_.end() && *next - first < rows;
+}
+
 void MtpDumpShard::write(uint32_t position, const MtpDumpRecord &record) {
   if (fd_ < 0)
     throw std::logic_error("the MTP dump is finished");
+  if (shape_.hiddenOnly) {
+    const auto listed = std::ranges::lower_bound(at_, position);
+    if (listed == at_.end() || *listed != position || record.hidden.size() != shape_.hidden)
+      throw std::invalid_argument("a hidden-only MTP dump record of a position it does not list or of another width");
+    const auto index = static_cast<uint64_t>(listed - at_.begin());
+    writeAt(fd_, record.hidden.data(), record.hidden.size_bytes(), dataOffset_ + index * shape_.recordBytes());
+    if (!written_[index]) {
+      written_[index] = true;
+      ++writtenCount_;
+    }
+    return;
+  }
   if (position >= written_.size() || record.hidden.size() != shape_.hidden ||
       record.slidingKeys.size() != shape_.slidingWidth() || record.slidingValues.size() != shape_.slidingWidth() ||
       record.fullKeys.size() != shape_.fullWidth() || record.fullValues.size() != shape_.fullWidth() ||
@@ -168,6 +214,13 @@ void MtpDumpShard::finish() {
   }
   if (::close(fd))
     fail("MTP dump close");
+}
+
+void writeMtpDumpHidden(MtpDumpShard &shard, uint32_t first, uint32_t rows, const uint16_t *hidden) {
+  const uint32_t width = shard.shape().hidden;
+  for (uint32_t row = 0; row < rows; ++row)
+    if (shard.wants(first + row, 1))
+      shard.write(first + row, {.hidden = {hidden + uint64_t{row} * width, width}});
 }
 
 void readMtpDumpKv(const kv::SlotFormat::LayerSpans &spans, const kv::Layout &layout, uint32_t token,
