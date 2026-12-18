@@ -972,7 +972,7 @@ struct OrganTelemetry final {
     std::string path, run;
     uint32_t rank = 0;
     uint64_t parameters = 0;
-    bool standardized = false, observe = false;
+    bool standardized = false, observe = false, tokenGate = false;
     uint64_t positionsFired = 0, requestsWithFire = 0;
   };
   struct Request final {

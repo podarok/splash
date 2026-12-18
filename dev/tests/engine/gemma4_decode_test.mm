@@ -41,7 +41,7 @@
 //   as its routing, 4 raw and 4 mass decode apart, 12 and 16 run, and each
 //   prints the routed experts' share of a decode cycle's GPU time.
 // - Organs (--organs, --organs-observe, runOrgans): the kernel against the reference math, and decodes with
-//   observing organs bit for bit as without.
+//   observing organs bit for bit as without; token gates (E_vocab) fire at their token's rows alone.
 //
 // - ec_dump (runDump): a whole dump and a hidden-only dump of listed positions agree row for row and leave the
 //   decode as it was; hidden-only rows take the final norm alone, whatever organs run.
@@ -2134,10 +2134,11 @@ int runAneDenseStartup(const char *metallib) {
   return failures;
 }
 
-// An organ's values (ops/Organ.hpp): A [width][rank], b [rank], B [rank][width], mu and sd [width] or none.
+// An organ's values (ops/Organ.hpp): A [width][rank], b [rank], B [rank][width], mu and sd [width] or none,
+// E_vocab [vocab][rank] or none.
 struct OrganValues final {
   uint32_t rank = 0;
-  std::vector<float> a, b, bOut, mu, sd;
+  std::vector<float> a, b, bOut, mu, sd, eVocab;
 };
 
 float bf16Rounded(float value) {
@@ -2177,6 +2178,8 @@ std::filesystem::path writeOrgan(const std::filesystem::path &directory, const s
     tensors.push_back(f32("mu", {width}, organ.mu));
     tensors.push_back(f32("sd", {width}, organ.sd));
   }
+  if (!organ.eVocab.empty())
+    tensors.push_back(f32("E_vocab", {organ.eVocab.size() / organ.rank, organ.rank}, organ.eVocab));
   tensors.insert(tensors.end(), more.begin(), more.end());
   const std::filesystem::path path = directory / ("cortex-" + run) / "organ.safetensors";
   test::writeSyntheticShard(path, tensors);
@@ -2184,9 +2187,11 @@ std::filesystem::path writeOrgan(const std::filesystem::path &directory, const s
 }
 
 // ec_tool_paths.py organ_apply in double precision: each organ's fire scores of a row and the rows after them, the
-// writes of the organs not `observe`d added to h, then rounded to bf16 as the engine stores them.
+// writes of the organs not `observe`d added to h, then rounded to bf16 as the engine stores them. A token-gated
+// organ adds E_vocab's row of the row's input token in `tokens` to z (organ_z), none for a token past its rows.
 std::vector<float> referenceOrgans(const std::vector<OrganValues> &organs, const std::vector<bool> &observe,
-                                   const std::vector<float> &h, uint32_t width, std::vector<std::vector<double>> &z) {
+                                   const std::vector<float> &h, uint32_t width, std::vector<std::vector<double>> &z,
+                                   const std::vector<uint32_t> &tokens = {}) {
   const size_t rows = h.size() / width;
   std::vector<float> result = h;
   z.assign(rows * organs.size(), {});
@@ -2206,6 +2211,8 @@ std::vector<float> referenceOrgans(const std::vector<OrganValues> &organs, const
           const double r = organ.mu.empty() ? x[c] * inverseRms : (x[c] - double(organ.mu[c])) / organ.sd[c];
           sum += r * organ.a[uint64_t{c} * organ.rank + k];
         }
+        if (!organ.eVocab.empty() && tokens.at(row) < organ.eVocab.size() / organ.rank)
+          sum += organ.eVocab[uint64_t{tokens[row]} * organ.rank + k];
         scores.push_back(sum);
         if (sum > 0.0 && !observe[o]) {
           writes = true;
@@ -2219,16 +2226,23 @@ std::vector<float> referenceOrgans(const std::vector<OrganValues> &organs, const
   return result;
 }
 
-// The rows `h` (bf16 values) after the organs of `set` on the GPU, and the set's counts.
+// The rows `h` (bf16 values) after the organs of `set` on the GPU, each row's input token in `tokens` (none: no
+// token buffer), and the set's counts.
 std::vector<float> gpuOrgans(metal::MetalBackend &backend, const ops::OrganSet &set, const std::vector<float> &h,
-                             uint32_t width) {
+                             uint32_t width, const std::vector<uint32_t> &tokens = {}) {
   const auto rows = static_cast<uint32_t>(h.size() / width);
   const metal::MetalBuffer buffer =
       backend.allocateBuffer(h.size() * sizeof(uint16_t), metal::BufferStorage::Shared, "organ test rows");
   auto *values = static_cast<uint16_t *>(buffer.contents());
   for (size_t at = 0; at < h.size(); ++at) values[at] = static_cast<uint16_t>(std::bit_cast<uint32_t>(h[at]) >> 16);
+  metal::MetalBuffer tokenBuffer;
+  if (!tokens.empty()) {
+    tokenBuffer = backend.allocateBuffer(tokens.size() * sizeof(uint32_t), metal::BufferStorage::Shared,
+                                         "organ test tokens");
+    std::memcpy(tokenBuffer.contents(), tokens.data(), tokens.size() * sizeof(uint32_t));
+  }
   metal::CommandGraph graph;
-  set.add(graph, buffer, rows);
+  set.add(graph, buffer, rows, tokenBuffer);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   std::vector<float> result(h.size());
   for (size_t at = 0; at < h.size(); ++at) result[at] = std::bit_cast<float>(uint32_t{values[at]} << 16);
@@ -2245,6 +2259,9 @@ std::vector<float> gpuOrgans(metal::MetalBackend &backend, const ops::OrganSet &
 // - The small Gemma 4 decodes with observing organs as without, tokens and logits bit for bit, and counts their fires;
 //   so does a writing organ that never fires, and one that fires everywhere with B = 0 decodes the same tokens; one
 //   that fires with a large B decodes others. A soft-gate file, a misshapen one and a missing one are refused.
+// - Token gates (E_vocab): the kernel against the reference with each row's input token, a gate of one token firing
+//   at its rows alone, a gate of zeros and an organ of none bit for bit the organs without; through the engine an
+//   observing gate fires at the head rows of its token alone, and a writing one leaves the logits before them.
 int runOrgans(const char *metallib) {
   int failures = 0;
   const auto fail = [&](const std::string &message) {
@@ -2331,6 +2348,100 @@ int runOrgans(const char *metallib) {
       std::printf("organs kernel %s: rows bit for bit=%d, fired %llu\n", zeroB ? "B = 0" : "observing",
                   same, static_cast<unsigned long long>(quiet.counts()[1]));
       if (!same || !quiet.counts()[1]) fail(std::string(zeroB ? "B = 0" : "observing") + " organs changed a row");
+    }
+    // Token gates (E_vocab, organ_z's E): each row's input token of 16 ids, one past them, which takes no bias.
+    {
+      constexpr uint32_t kVocab = 16, kToken = 5;
+      std::mt19937 draw(9);
+      std::vector<uint32_t> tokens(kRows);
+      for (uint32_t &token : tokens) token = draw() % kVocab;
+      tokens[0] = kToken;
+      tokens[1] = kVocab + 3;
+      const auto keyRows = static_cast<uint64_t>(std::ranges::count(tokens, kToken));
+      const auto tensorsOf = [](const std::vector<OrganValues> &values, const std::vector<bool> &observing) {
+        std::vector<ops::OrganTensors> result;
+        for (size_t o = 0; o < values.size(); ++o)
+          result.push_back({.path = "gated" + std::to_string(o), .run = "r", .rank = values[o].rank,
+                            .observe = observing[o], .a = values[o].a, .b = values[o].b, .bOut = values[o].bOut,
+                            .mu = values[o].mu, .sd = values[o].sd, .eVocab = values[o].eVocab});
+        return result;
+      };
+      const auto worst = [&](const std::vector<float> &left, const std::vector<float> &right) {
+        double largest = 0.0;
+        for (size_t at = 0; at < left.size(); ++at)
+          largest = std::max(largest, std::abs(double(left[at]) - right[at]) / std::max(1.0, std::abs(double(right[at]))));
+        return largest;
+      };
+      // keyed: b about -60 never fires alone; E_vocab's row of kToken lifts every score by 100, the others lie in +-1.
+      OrganValues keyed = seededOrgan(kWidth, 4, 0.05F, -61.0F, -59.0F, false, 21);
+      std::uniform_real_distribution<float> small(-1.0F, 1.0F);
+      for (uint32_t token = 0; token < kVocab; ++token)
+        for (uint32_t k = 0; k < keyed.rank; ++k) keyed.eVocab.push_back(token == kToken ? 100.0F : small(draw));
+      for (const bool observing : {false, true}) {
+        const ops::OrganSet set(backend, tensorsOf({keyed}, {observing}), kWidth);
+        std::vector<std::vector<double>> scores;
+        const std::vector<float> want = referenceOrgans({keyed}, {observing}, h, kWidth, scores, tokens);
+        const std::vector<float> engine = gpuOrgans(backend, set, h, kWidth, tokens);
+        uint32_t exact = 0;
+        for (uint32_t row = 0; row < kRows; ++row) {
+          const bool changed =
+              std::memcmp(engine.data() + uint64_t{row} * kWidth, h.data() + uint64_t{row} * kWidth, kWidth * 4) != 0;
+          exact += changed == (!observing && tokens[row] == kToken);
+        }
+        const double error = worst(engine, want);
+        std::printf("organs token gate %s: fired %llu of %u rows, rows of token %u %llu, rows written as the token "
+                    "says %u of %u, largest error %.3g\n",
+                    observing ? "observing" : "writing", static_cast<unsigned long long>(set.counts()[2]), kRows,
+                    kToken, static_cast<unsigned long long>(keyRows), exact, kRows, error);
+        if (set.counts()[2] != keyRows || exact != kRows || error > 1.0 / 128)
+          fail(std::string("a token gate ") + (observing ? "observing" : "writing") +
+               " fires elsewhere than at its token's rows");
+      }
+      // With an organ of no gate and a standardized one whose E_vocab spreads +-3, against the reference.
+      OrganValues mixed = seededOrgan(kWidth, 3, 0.05F, -9.0F, -6.0F, true, 22);
+      std::normal_distribution<float> spread(0.0F, 3.0F);
+      for (uint32_t at = 0; at < kVocab * mixed.rank; ++at) mixed.eVocab.push_back(spread(draw));
+      const std::vector<OrganValues> trio{keyed, mixed, organs[0]};
+      const ops::OrganSet gated(backend, tensorsOf(trio, {false, false, false}), kWidth);
+      std::vector<std::vector<double>> scores;
+      const std::vector<float> want = referenceOrgans(trio, {false, false, false}, h, kWidth, scores, tokens);
+      const std::vector<float> engine = gpuOrgans(backend, gated, h, kWidth, tokens);
+      std::array<uint64_t, 3> reference{};
+      bool close = false;
+      for (uint32_t row = 0; row < kRows; ++row)
+        for (size_t o = 0; o < trio.size(); ++o) {
+          const std::vector<double> &rowScores = scores[row * trio.size() + o];
+          reference[o] += std::ranges::any_of(rowScores, [](double score) { return score > 0.0; });
+          close = close || std::ranges::any_of(rowScores, [](double score) { return std::abs(score) < 1e-4; });
+        }
+      const std::vector<uint64_t> fires = gated.counts();
+      const double error = worst(engine, want);
+      std::printf("organs token gates with one of none: fired %llu/%llu/%llu (reference %llu/%llu/%llu), largest "
+                  "error %.3g\n",
+                  static_cast<unsigned long long>(fires[2]), static_cast<unsigned long long>(fires[3]),
+                  static_cast<unsigned long long>(fires[4]), static_cast<unsigned long long>(reference[0]),
+                  static_cast<unsigned long long>(reference[1]), static_cast<unsigned long long>(reference[2]), error);
+      if ((!close && (fires[2] != reference[0] || fires[3] != reference[1] || fires[4] != reference[2])) ||
+          error > 1.0 / 128)
+        fail("token-gated organs are not the reference's");
+      if (!reference[1] || reference[1] == kRows) fail("the spread token gate fires in every row or none");
+      // A gate of zeros is no gate, and an organ of none reads no token: both bit for bit the organs without.
+      std::vector<OrganValues> zeroed = organs;
+      for (OrganValues &organ : zeroed) organ.eVocab.assign(uint64_t{kVocab} * organ.rank, 0.0F);
+      const ops::OrganSet zeroSet(backend, tensorsOf(zeroed, observe), kWidth);
+      const bool zeroSame = gpuOrgans(backend, zeroSet, h, kWidth, tokens) == got && zeroSet.counts() == counts;
+      const ops::OrganSet plainSet(backend, tensors, kWidth);
+      const bool plainSame = gpuOrgans(backend, plainSet, h, kWidth, tokens) == got;
+      std::printf("organs token gate of zeros: rows bit for bit=%d; no gate given tokens: rows bit for bit=%d\n",
+                  zeroSame, plainSame);
+      if (!zeroSame || !plainSame) fail("a gate of zeros or an organ of none changed a row");
+      bool refused = false;
+      try {
+        static_cast<void>(gpuOrgans(backend, gated, h, kWidth));
+      } catch (const std::logic_error &) {
+        refused = true;
+      }
+      if (!refused) fail("a token-gated organ ran without input tokens");
     }
     // A trained organ file (SPLASH_ORGAN_FILE, ec_tool_paths.py organ's), read by the engine's loader: as it is,
     // and with its b moved so that about half the rows fire, against the reference on the same rows.
@@ -2428,6 +2539,7 @@ int runOrgans(const char *metallib) {
                 organs ? static_cast<unsigned long long>(organs->requestsWithFire) : 0ULL);
     if (!same) fail("observing organs changed a decode");
     if (!organs || organs->organs.size() != 2 || !organs->organs[0].observe || organs->organs[0].run != "always" ||
+        organs->organs[0].tokenGate || organs->organs[1].tokenGate ||
         !organs->positionsSeen || organs->organs[0].positionsFired != organs->positionsSeen ||
         organs->organs[1].positionsFired || organs->requests != 2 || organs->requestsWithFire != 2 ||
         organs->recent.size() != 2 || organs->requestPositions < expected[0].tokens.size() + expected[1].tokens.size())
@@ -2462,6 +2574,59 @@ int runOrgans(const char *metallib) {
     std::printf("organs writing a large B: %zu of %zu tokens differ\n", differ, expected[0].tokens.size());
     if (!differ) fail("a writing organ that fires everywhere with a large B changed no token");
   }
+  // A token gate: E_vocab's row of one token lifts an organ that never fires alone. A plain decode's head rows take
+  // as input token the prompt's last, then each token but the last. Observing, it fires at the rows of that token
+  // alone, bit for bit the decode without; writing with a large B, the logits are the plain decode's bit for bit
+  // up to its first such row, whose logits it changes.
+  {
+    std::vector<uint32_t> inputs{plain.prompt.back()};
+    inputs.insert(inputs.end(), expected[0].tokens.begin(), expected[0].tokens.end() - 1);
+    uint32_t key = inputs[1];
+    for (size_t at = 1; at < inputs.size(); ++at)
+      if (std::ranges::count(inputs, inputs[at]) > std::ranges::count(inputs, key)) key = inputs[at];
+    const auto first = static_cast<size_t>(std::ranges::find(inputs, key) - inputs.begin());
+    const auto keyRows = static_cast<uint64_t>(std::ranges::count(inputs, key));
+    const auto gate = [&](const std::string &run, float scale, uint32_t seed) {
+      OrganValues organ = seededOrgan(width, 4, scale, -61.0F, -59.0F, false, seed);
+      organ.eVocab.assign(uint64_t{vocabulary} * organ.rank, 0.0F);
+      std::fill_n(organ.eVocab.begin() + uint64_t{key} * organ.rank, organ.rank, 100.0F);
+      return writeOrgan(directory, run, organ, width);
+    };
+    const auto gated = [&](const std::string &name, std::vector<std::filesystem::path> applied,
+                           std::vector<std::filesystem::path> observed,
+                           std::shared_ptr<const model::OrganTelemetry> &organs) {
+      Harness harness(metallib, {}, false, "-organs-" + name, {}, {}, Harness::layout(), 0, false, fourBits,
+                      std::move(applied), std::move(observed));
+      const std::unique_ptr<model::Runtime> own = harness.runtime();
+      const Decoded result = harness.decode(*own, plain, Rows::Anchors);
+      organs = own->telemetry().organs;
+      return result;
+    };
+    std::shared_ptr<const model::OrganTelemetry> organs;
+    const Decoded observed = gated("gate-observe", {}, {gate("gate-observe", 0.5F, 17)}, organs);
+    const model::OrganTelemetry::Request *request = organs && !organs->recent.empty() ? &organs->recent.back() : nullptr;
+    std::printf("organs token gate observing: token %u, %zu head rows, %llu of its token (first %zu); request "
+                "positions %llu, fired %llu; token_gate=%d; tokens and logits bit for bit=%d\n",
+                key, inputs.size(), static_cast<unsigned long long>(keyRows), first,
+                request ? static_cast<unsigned long long>(request->positions) : 0ULL,
+                request ? static_cast<unsigned long long>(request->fired) : 0ULL,
+                organs && !organs->organs.empty() && organs->organs[0].tokenGate, bitwise(observed, expected[0]));
+    if (!request || request->positions != inputs.size() || request->fired != keyRows || !organs->organs[0].tokenGate ||
+        !bitwise(observed, expected[0]))
+      fail("an observing token gate fires elsewhere than at its token's head rows");
+    if (keyRows == inputs.size()) fail("every head row takes the gate's token: the test shows nothing");
+    const Decoded written = gated("gate-apply", {gate("gate-apply", 4.0F, 18)}, {}, organs);
+    bool before = written.logits.size() > first;
+    for (size_t row = 0; before && row < first; ++row)
+      before = std::memcmp(written.logits[row].data(), expected[0].logits[row].data(),
+                           expected[0].logits[row].size() * 4) == 0;
+    const bool changed = written.logits.size() > first &&
+                         std::memcmp(written.logits[first].data(), expected[0].logits[first].data(),
+                                     expected[0].logits[first].size() * 4) != 0;
+    std::printf("organs token gate writing: logits bit for bit before row %zu=%d, row %zu changed=%d, token_gate=%d\n",
+                first, before, first, changed, organs && !organs->organs.empty() && organs->organs[0].tokenGate);
+    if (!before || !changed) fail("a writing token gate changed other rows than its token's");
+  }
   // With the MTP drafter, whose chains the target verifies in a step's rows and which reads the rows the organs
   // leave: observing organs and a writing one of B = 0 decode the same tokens from the same drafts.
   {
@@ -2495,6 +2660,9 @@ int runOrgans(const char *metallib) {
             "soft-gate"},
            {"misshapen", writeOrgan(directory, "wide", seededOrgan(width * 2, 2, 0.1F, 0.0F, 0.0F, false, 16), width * 2),
             "are not"},
+           {"misshapen token gate", writeOrgan(directory, "badgate", seededOrgan(width, 4, 0.1F, 0.0F, 0.0F, false, 19),
+                                               width, {test::SyntheticTensor{"E_vocab", "F32", {8, 2}, std::vector<uint8_t>(64)}}),
+            "E_vocab is not"},
            {"missing", directory / "cortex-none" / "organ.safetensors", "is not a .safetensors file"}}) {
     try {
       Harness refused(metallib, {}, false, "-organs-refused", {}, {}, Harness::layout(), 0, false, fourBits, {path});

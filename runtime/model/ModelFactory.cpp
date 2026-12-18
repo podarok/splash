@@ -136,6 +136,9 @@ std::shared_ptr<const ops::OrganSet> loadOrgans(metal::MetalBackend &backend,
       return values;
     };
     const SourceTensor &a = file.require("A");
+    if (const SourceTensor *gate = file.find("E_vocab");
+        gate && (gate->shape.size() != 2 || a.shape.size() != 2 || gate->shape[1] != a.shape[1]))
+      throw WeightStoreError("organ " + path.string() + ": E_vocab is not [vocab][rank]");
     organs.push_back({.path = path.string(),
                       .run = organRun(path),
                       .rank = a.shape.size() == 2 ? static_cast<uint32_t>(a.shape[1]) : 0,
@@ -144,15 +147,16 @@ std::shared_ptr<const ops::OrganSet> loadOrgans(metal::MetalBackend &backend,
                       .b = read("b", true),
                       .bOut = read("B", true),
                       .mu = read("mu", false),
-                      .sd = read("sd", false)});
+                      .sd = read("sd", false),
+                      .eVocab = read("E_vocab", false)});
   }
   try {
     auto set = std::make_shared<const ops::OrganSet>(backend, std::move(organs), width);
     for (const ops::OrganSet::Info &organ : set->info())
       logLine("Organ · ", organ.observe ? "observe" : "apply", " · ", organ.path, " · run ", organ.run, " · rank ",
               organ.rank,
-              " · form threshold, r = ", organ.standardized ? "(h - mu) / sd" : "rms(h)", " · params ",
-              organ.parameters);
+              " · form threshold, r = ", organ.standardized ? "(h - mu) / sd" : "rms(h)",
+              organ.tokenGate ? " · token gate E_vocab" : "", " · params ", organ.parameters);
     return set;
   } catch (const std::invalid_argument &error) {
     throw WeightStoreError(error.what());

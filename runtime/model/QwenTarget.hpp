@@ -385,6 +385,8 @@ struct QwenTargetDecodeBuffers final {
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
   metal::MetalBuffer logits;
+  // The step's rows' input tokens, as its embedding read them (a token-gated organ's).
+  metal::MetalBuffer inputTokens;
 };
 
 // A chunk of a prefill command: `rows` rows of its lanes' sequences, packed
@@ -615,10 +617,12 @@ public:
   // The head over `rows` rows of the last layer's output: one sweep of the
   // vocabulary projection, over the rows of the first tokens after prompts
   // (Runtime's initial selections), not a decode step's, whose forward ends
-  // in a head of its own (addPrefill with a decode chunk).
+  // in a head of its own (addPrefill with a decode chunk). `tokens`, each
+  // row's input token (uint32), which a token-gated organ reads (organs()).
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
-                            uint32_t rows, ops::LinearScratch scratch) const = 0;
+                            uint32_t rows, ops::LinearScratch scratch,
+                            metal::MetalBuffer tokens) const = 0;
   // A proposal head's chain of drafts (Gemma 4's MTP drafter): the tokens it
   // drafts, none for a target without one; and its steps for `lane` into
   // `graph`, which write its tokens into the lane's buffer, and whether they

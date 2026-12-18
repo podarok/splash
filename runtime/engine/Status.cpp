@@ -898,7 +898,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
                   .field("run", organ.run)
                   .field("mode", organ.observe ? "observe" : "apply")
                   .field("form", "threshold")
-                  .field("input", organ.standardized ? "standardized" : "rms")
+                  .field("input", organ.standardized ? "standardized" : "rms").field("token_gate", organ.tokenGate)
                   .field("rank", organ.rank)
                   .field("params", organ.parameters)
                   .field("positions_seen", organs->positionsSeen)

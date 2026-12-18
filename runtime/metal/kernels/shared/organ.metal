@@ -18,13 +18,15 @@ static float organ_sum(float value, threadgroup float *partial, uint tid) {
 }
 
 // One threadgroup a row of the final-normed hidden h (ops::OrganSet): every organ reads
-// r = (h - mu) / sd, or h rsqrt(mean(h^2) + 1e-6) without mu, and z = r A + b; where some z > 0 it
+// r = (h - mu) / sd, or h rsqrt(mean(h^2) + 1e-6) without mu, and z = r A + b, plus E_vocab's row of the row's input
+// token (tokens[row]) where the organ has a token gate; where some z > 0 it
 // writes relu(z) B, unless it only observes. The writes of every organ, each from the same h, add, and the row
 // becomes bf16(h + writes); a row no writing organ fires in is not written, so it stays h bit for bit.
 kernel void organ_apply_bf16(device bfloat *hidden [[buffer(0)]],
                              device const float *weights [[buffer(1)]],
                              device atomic_uint *counters [[buffer(2)]],
-                             constant OrganParams &p [[buffer(3)]],
+                             device const uint *tokens [[buffer(3)]],
+                             constant OrganParams &p [[buffer(4)]],
                              uint row [[threadgroup_position_in_grid]],
                              uint tid [[thread_position_in_threadgroup]]) {
   constexpr uint kColumns = SPLASH_ORGAN_MAXIMUM_WIDTH / SPLASH_ORGAN_THREADS;
@@ -54,7 +56,9 @@ kernel void organ_apply_bf16(device bfloat *hidden [[buffer(0)]],
         const float r = organ.standardized ? (x[i] - mu[c]) / sd[c] : x[i] * inverseRms;
         sum += r * a[ulong(c) * organ.rank + k];
       }
-      const float z = organ_sum(sum, partial, tid) + weights[organ.b + k];
+      float z = organ_sum(sum, partial, tid) + weights[organ.b + k];
+      // A token outside E_vocab's rows takes no gate bias.
+      if (organ.e_rows && tokens[row] < organ.e_rows) z += weights[organ.e + ulong(tokens[row]) * organ.rank + k];
       if (tid == 0) activation[k] = max(z, 0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

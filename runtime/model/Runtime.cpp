@@ -858,6 +858,8 @@ struct Runtime::Impl {
   HeadDraftCounts headTotals;
   // The target's organs (--organs), none without; the ended requests' counts of them, and the requests begun.
   const ops::OrganSet *organs = nullptr;
+  // Each lane's final prompt token where an organ has a token gate; none else.
+  MetalBuffer organPromptTokens;
   OrganTelemetry organTotals;
   uint64_t organBegins = 0;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
@@ -930,7 +932,13 @@ struct Runtime::Impl {
                                       .rank = organ.rank,
                                       .parameters = organ.parameters,
                                       .standardized = organ.standardized,
-                                      .observe = organ.observe});
+                                      .observe = organ.observe,
+                                      .tokenGate = organ.tokenGate});
+      // The input token of each lane's final prompt row, which a token gate reads at its first selection
+      // (finishPrompt, encodeInitialSelections).
+      if (organs->tokenGated())
+        organPromptTokens = backend.allocateBuffer(bytesFor<uint32_t>(kLaneCount), metal::BufferStorage::Shared,
+                                                   "organ prompt tokens");
     }
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
@@ -1815,8 +1823,11 @@ struct Runtime::Impl {
           const uint32_t rows = std::min(kMtpDumpRows, part.tokenCount - first);
           if (part.logicalPosition + first >= shard->positions())
             break;
+          // The rows' input tokens, uint32 each: two bf16 values a row.
           targetModel->addHeadBatch(graph, prefillU16(finalHidden[c], sequence.rowBegin + first, rows, hidden),
-                                    mtpDumpHidden, mtpDumpLogits, rows, decodeArena->linearScratch());
+                                    mtpDumpHidden, mtpDumpLogits, rows, decodeArena->linearScratch(),
+                                    prefillU16(prefillArena->get(PrefillTensor::InputTokens, c),
+                                               sequence.rowBegin + first, rows, 2));
           graph.host([this, shard, tables, rows, vocabulary, finishWhenWhole, stopAt,
                       position = static_cast<uint32_t>(part.logicalPosition + first)] {
             if (shard->finished())
@@ -2241,7 +2252,7 @@ struct Runtime::Impl {
     targetModel->addHeadBatch(graph, decodeArena->lanesRows(TargetTensor::Hidden0, decodeArena->lanes()),
                              decodeArena->all(DecodeTensor::FinalHidden),
                              decodeArena->all(DecodeTensor::Logits), width,
-                             decodeArena->linearScratch());
+                             decodeArena->linearScratch(), organPromptTokens);
     if (std::ranges::none_of(lanes, &InitialSelection::select))
       return;
     std::array<ops::SamplingPolicy, kLaneCount> policies{};
@@ -2286,6 +2297,8 @@ struct Runtime::Impl {
       std::ranges::copy(entry.finalTargetHidden,
                         contents<uint16_t>(decodeArena->rows(TargetTensor::Hidden0, {lane, 1}),
                                            "final prompt hidden"));
+      if (organPromptTokens)
+        contents<uint32_t>(organPromptTokens, "organ prompt tokens")[lane] = entry.tokens[entry.promptTokens - 1];
       if (samplingEnabled(entry))
         uploadInitialUniform(entry, lane);
       uploadConstraintMasks(lane, entry.maskWords);
@@ -3010,6 +3023,11 @@ struct Runtime::Impl {
         const PrefillSequence &last = chunks[c].sequences[s];
         const MetalBuffer lastRow =
             prefillU16(finalHidden[c], last.rowBegin + last.part.tokenCount - 1, 1, geometry.target.hiddenSize);
+        // Its last row's input token (uint32: two bf16 values), which a token-gated organ reads at the first
+        // selection.
+        if (organPromptTokens)
+          ops::RowCopy::add(graph, prefillArena->get(PrefillTensor::InputTokens, c),
+                            {last.rowBegin + last.part.tokenCount - 1, 2, 0}, organPromptTokens, {lane, 2, 0}, 1, 2);
         if (const auto selection = finishPrompt(graph, *entries[lane], items[lane], lastRow, lane))
           selections[selectionCount++] = *selection;
         outputs.lastRows[lane] = lastRow;
@@ -3680,6 +3698,7 @@ struct Runtime::Impl {
     decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
     decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
     decode.logits = decodeArena->all(DecodeTensor::Logits);
+    decode.inputTokens = decodeArena->batchSlice(DecodeTensor::InputTokens, lanes);
     std::array<QwenTargetPrefillSequence, kLaneCount> sequences{};
     for (uint32_t lane = 0; lane < kLaneCount; ++lane) {
       Request &entry = laneEntry(entries, lane);
