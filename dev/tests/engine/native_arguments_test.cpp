@@ -222,6 +222,8 @@ void testServerCommandLines(const char *path) {
        }},
       {"log_reuse_divergence", [](NativeArguments &read) { read.logReuseDivergence = true; }},
       {"log_reuse_divergence_default", [](NativeArguments &read) { read.logReuseDivergence = false; }},
+      {"keep_reply_tails", [](NativeArguments &read) { read.keepReplyTails = 3; }},
+      {"keep_reply_tails_default", [](NativeArguments &read) { read.keepReplyTails = 0; }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -249,7 +251,8 @@ void testServerCommandLines(const char *path) {
            read.weights == meant.weights && read.lanes == meant.lanes && read.mtpDepth == meant.mtpDepth &&
            read.mtpBfloat16 == meant.mtpBfloat16 && read.mtpKeepList == meant.mtpKeepList &&
            read.outputKeepList == meant.outputKeepList && read.organs == meant.organs &&
-           read.observedOrgans == meant.observedOrgans && read.logReuseDivergence == meant.logReuseDivergence;
+           read.observedOrgans == meant.observedOrgans && read.logReuseDivergence == meant.logReuseDivergence &&
+           read.keepReplyTails == meant.keepReplyTails;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -390,6 +393,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
   for (const char *value : {"auto", "ON", "1", ""})
     refuses({"auto", "auto", "--log-reuse-divergence", value}, "--log-reuse-divergence requires on or off");
+  for (const char *value : {"65", "-1", "two", ""})
+    refuses({"auto", "auto", "--keep-reply-tails", value}, "--keep-reply-tails requires an integer in [0, 64]");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

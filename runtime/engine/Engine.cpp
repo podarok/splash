@@ -1287,6 +1287,8 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     active.unprovenState = lookup.state->kvBlock();
     active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
     // A start from a reply's tail goes on from that reply: its tail retires.
+    if (config_.keepReplyTails && !resuming)
+      forgetKeptTail(active.latestCheckpoint.kvBlock);
     const auto tail = std::ranges::find(replyTails_, active.latestCheckpoint.kvBlock,
                                         [](const ReplyTail &each) { return each.point.kvBlock; });
     if (!resuming && tail != replyTails_.end())
@@ -1541,6 +1543,37 @@ void Engine::retireReplyTail(uint64_t request, size_t beyond) {
   const auto own = [&](const ReplyTail &tail) { return tail.request == request; };
   while (static_cast<size_t>(std::ranges::count_if(replyTails_, own)) >= beyond)
     retireTailState(static_cast<size_t>(std::ranges::find_if(replyTails_, own) - replyTails_.begin()));
+}
+
+void Engine::keepReplyTail(uint64_t request, StateCheckpoint last) {
+  for (const ReplyTail &tail : replyTails_)
+    if (tail.request == request)
+      cache_.keepReply(tail.point);
+  if (last)
+    cache_.keepReply(last);
+  keptTails_.push_back({last, request});  if (keptTails_.size() > config_.keepReplyTails)
+    dropKeptTail(0);
+}
+
+void Engine::forgetKeptTail(uint64_t kvBlock) {
+  const auto kept = std::ranges::find_if(keptTails_, [&](const ReplyTail &turn) {
+    return turn.point.kvBlock == kvBlock || std::ranges::any_of(replyTails_, [&](const ReplyTail &tail) {
+             return tail.request == turn.request && tail.point.kvBlock == kvBlock;
+           });
+  });
+  if (kept != keptTails_.end())
+    dropKeptTail(static_cast<size_t>(kept - keptTails_.begin()));
+}
+
+void Engine::dropKeptTail(size_t index) {
+  const ReplyTail turn = keptTails_[index];
+  keptTails_.erase(keptTails_.begin() + static_cast<std::ptrdiff_t>(index));
+  // markReply refuses a state no longer the same reply's checkpoint.
+  for (const ReplyTail &tail : replyTails_)
+    if (tail.request == turn.request)
+      cache_.markReply(tail.point);
+  if (turn.point)
+    cache_.markReply(turn.point);
 }
 
 void Engine::retireTailState(size_t index) {
@@ -2545,6 +2578,8 @@ void Engine::finish(Request &active, EngineFinishReason reason,
   const StateCheckpoint reply = active.latestCheckpoint;
   const uint64_t prompt = active.replayPoint.block();
   release(active);
+  if (config_.keepReplyTails && reason != EngineFinishReason::Cancelled && !uncached(active))
+    keepReplyTail(active.request.id, reply);
   // A state in the shared page would save under 32 tokens at the cost of a write per turn.
   if (!reply || !active.lastTokenMilliseconds || cache_.checkpointState(reply.kvBlock).publication != reply.publication)
     return;

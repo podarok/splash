@@ -381,6 +381,18 @@ def parse_concurrent_requests(value):
     return requests
 
 
+def parse_keep_reply_tails(value):
+    """0 to 64 conversations whose reply tails a reclaim writes rather than
+    drops (EngineConfig::keepReplyTails)."""
+    try:
+        count = int(value)
+    except ValueError:
+        count = -1
+    if not 0 <= count <= 64:
+        raise argparse.ArgumentTypeError("must be a number of conversations from 0 to 64")
+    return count
+
+
 def parse_mtp_depth(value):
     """off, 0, or the tokens a chain of a Gemma 4 MTP drafter drafts, 1 to
     MAX_MTP_DEPTH (model::kMaximumMtpDepth)."""
@@ -936,6 +948,20 @@ SERVE_OPTIONS = (
             "(default: off)",
         ),
         engine=EngineArgument("--log-reuse-divergence"),
+    ),
+    ServeOption(
+        "--keep-reply-tails",
+        "cache",
+        dict(
+            type=parse_keep_reply_tails,
+            default=0,
+            metavar="N",
+            help="keep the reply-tail states of the N conversations that "
+            "completed a turn last: a cache reclaim writes them to the SSD "
+            "cache rather than drop them, so their next turn resumes there "
+            "instead of prefilling the reply again; 0 to 64 (default: 0)",
+        ),
+        engine=EngineArgument("--keep-reply-tails"),
     ),
     ServeOption(
         "--persistent-cache",

@@ -183,6 +183,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "on" && value != "off")
         throw UsageError("--log-reuse-divergence requires on or off");
       result.logReuseDivergence = value == "on";
+    } else if (option == "--keep-reply-tails") {
+      if (value != "0" && (!parsePositive(value, result.keepReplyTails) || result.keepReplyTails > 64))
+        throw UsageError("--keep-reply-tails requires an integer in [0, 64]");
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {

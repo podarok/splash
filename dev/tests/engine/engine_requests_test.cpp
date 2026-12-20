@@ -944,6 +944,65 @@ void testAReplyKeepsATailOfItsStatesOfNoBytes() {
   require(kept == 17 + 48, "17 replies of 5 pages kept " + std::to_string(kept) + " states of no bytes");
 }
 
+// --keep-reply-tails N: a reclaim between a turn and the next writes the tail
+// of a reply of 30 pages whose states hold no bytes (at 960 to 1056) to the
+// SSD tier rather than drop it, so a next turn that renders it back 63 tokens
+// short resumes at 992, where without the flag the tail is dropped and it
+// resumes at the prompt's replay point (64), its whole reply prefilled again.
+// With N = 1 a later conversation's turn takes the place: the first
+// conversation's tail is dropped again, the later one's kept.
+void testKeptReplyTailsSurviveAReclaim() {
+  // Where each conversation's next turn starts after a reclaim, and the
+  // states the reclaim wrote.
+  const auto afterReclaim = [](uint32_t keep, uint32_t conversations) {
+    test::HarnessOptions options{.pages = 512};
+    options.engine.keepReplyTails = keep;
+    test::EngineHarness h(options);
+    h.model.decodeFinishes = false;
+    h.model.lengthStates = true;
+    h.model.offloadTier = std::make_shared<OffloadControl>();
+    h.model.offloadTier->ready = true;
+    h.model.restoreControl->ready = true;
+    double now = 1;
+    std::vector<std::vector<uint32_t>> prompts;
+    for (uint32_t conversation = 0; conversation < conversations; ++conversation) {
+      prompts.emplace_back(97);
+      std::iota(prompts.back().begin(), prompts.back().end(), 1000 * conversation + 1);
+      h.engine.submit(conversationTurn(conversation + 1, prompts.back(), 960));
+      for (uint32_t step = 0; step < 4000 && !idle(h.engine); ++step)
+        static_cast<void>(h.engine.tick(now++));
+      require(idle(h.engine), "a turn did not complete");
+    }
+    // A reclaim writes one state at a time: the next waits for the staging
+    // buffer, which the landed write frees.
+    for (uint32_t round = 0; round < 8; ++round) {
+      reclaimUpToInUse(h.cache);
+      static_cast<void>(h.cache.pollTransfers());
+    }
+    const uint64_t writes = h.cache.snapshot().stateCache.offloads;    std::vector<uint32_t> starts;
+    for (uint32_t conversation = 0; conversation < conversations; ++conversation) {
+      h.engine.submit(conversationTurn(100 + conversation, nextTurn(prompts[conversation], 897), 1));
+      h.runUntil([&] { return idle(h.engine); }, "a next turn did not complete", 100'000);
+      starts.push_back(h.events.starts.at(conversations + conversation));
+    }
+    return std::pair{starts, writes};
+  };
+  const auto [off, offWrites] = afterReclaim(0, 1);
+  // The one write without the flag is the prompt's replay point, an ordinary state.
+  require(off == std::vector<uint32_t>{64} && offWrites == 1,
+          "without the flag a reclaim did not drop the reply's tail (start " + std::to_string(off[0]) + ", " +
+              std::to_string(offWrites) + " writes)");
+  // With it the reply's 4 tail states are written beside it.
+  const auto [kept, keptWrites] = afterReclaim(1, 1);
+  require(kept == std::vector<uint32_t>{992} && keptWrites == offWrites + 4,
+          "a kept tail did not survive the reclaim (start " + std::to_string(kept[0]) + ", " +
+              std::to_string(keptWrites) + " writes)");
+  const auto [two, twoWrites] = afterReclaim(1, 2);
+  require(two == std::vector<uint32_t>{64, 992},
+          "with one kept, the later conversation's tail did not take the earlier one's place (starts " +
+              std::to_string(two[0]) + ", " + std::to_string(two[1]) + ")");
+}
+
 // --log-reuse-divergence on: a prompt that differs from a cached one in one
 // token (at 100, of its fourth page) logs that token, the cached block's ids
 // and the prompt's from there, and the KV end the start reports (96).
@@ -3892,6 +3951,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testReplyStatesFollowSpeculativeCycles", testReplyStatesFollowSpeculativeCycles},
       {"testLengthReplyStatesResumeWhereTheReplyIsLeft", testLengthReplyStatesResumeWhereTheReplyIsLeft},
       {"testAReplyKeepsATailOfItsStatesOfNoBytes", testAReplyKeepsATailOfItsStatesOfNoBytes},
+      {"testKeptReplyTailsSurviveAReclaim", testKeptReplyTailsSurviveAReclaim},
       {"testReuseDivergenceIsLogged", testReuseDivergenceIsLogged},
       {"testPreemptedReplyKeepsItsDeepestState", testPreemptedReplyKeepsItsDeepestState},
       {"testPreemptedReplyCheckpointIsDropped", testPreemptedReplyCheckpointIsDropped},

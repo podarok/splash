@@ -88,6 +88,8 @@ struct NativeArguments final {
   model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --log-reuse-divergence on|off (EngineConfig::logReuseDivergence).
   bool logReuseDivergence = false;
+  // --keep-reply-tails N (EngineConfig::keepReplyTails).
+  uint32_t keepReplyTails = 0;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
   // block cache; none, auto, its floor (RuntimeResourcesConfig::sparseKvMemory).
   std::optional<uint64_t> sparseKvMemory;

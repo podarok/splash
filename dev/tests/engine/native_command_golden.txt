@@ -68,3 +68,5 @@ output_keep_list | --output-keep-list /srv/keep.txt | auto auto --output-keep-li
 organs | --organ /srv/a/organ.safetensors --organ /srv/b/organ.safetensors --organ-observe /srv/c/organ.safetensors | auto auto --organs /srv/a/organ.safetensors,/srv/b/organ.safetensors --organs-observe /srv/c/organ.safetensors
 log_reuse_divergence | --log-reuse-divergence on | auto auto --log-reuse-divergence on
 log_reuse_divergence_default | --log-reuse-divergence off | auto auto
+keep_reply_tails | --keep-reply-tails 3 | auto auto --keep-reply-tails 3
+keep_reply_tails_default | --keep-reply-tails 0 | auto auto
