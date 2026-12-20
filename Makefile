@@ -286,6 +286,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/BlockIndexer.cpp \
 	runtime/ops/PagedAttention.cpp \
 	runtime/ops/PageStorage.cpp \
+	runtime/ops/QuestPages.cpp \
 	runtime/ops/KvSlotFormat.cpp \
 	runtime/ops/RoPE.cpp \
 	runtime/ops/RowCopy.cpp \

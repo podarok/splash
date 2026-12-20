@@ -4,6 +4,7 @@
 // greedy drafts on the GPU, each step's attention through the target's paged
 // attention over the K/V of the target's last layer of the step's type.
 
+#include "metal/abi/QuestPages.h"
 #include "model/Gemma4.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/WeightImages.hpp"
@@ -97,11 +98,12 @@ private:
     metal::MetalBuffer hidden, token, slidingCos, slidingSin, fullCos, fullSin;
   };
 
+  struct QuestStep;
   void addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWeights &layer, bool full,
                 std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane, const Slot &slot,
-                const ops::AttentionPlan &plan) const;
+                const ops::AttentionPlan &plan, const QuestStep &quest) const;
 
-  const metal::MetalBackend &backend_;
+  metal::MetalBackend &backend_;
   const Gemma4MtpWeights &weights_;
   const QwenTargetGeometry &geometry_;
   const ops::Linear &linear_;
@@ -119,6 +121,34 @@ private:
   std::vector<metal::MetalBuffer> tokens_;
   ops::LinearScratch scratch_;
   mutable uint32_t logitRows_ = 0;
+
+  // Quest on the full layer's read (opt-in, mtpQuestPagesRequested): a
+  // step attends its row's sinks, its recent pages and the questPages_
+  // pages of the highest score bounds, not the whole history. Only the
+  // drafts change; the target verifies them over every page.
+  struct Quest final {
+    // Per lane: each summarized page's entry, its summary
+    // (quest_pages.metal), each page's key and the selected entries.
+    metal::MetalBuffer entries, summaries, keys, selected;
+    uint32_t pages = 0;
+  };
+  // The selection of a chain of `lane` and its attention's sequence, or
+  // none where its history is no more than the pages it keeps.
+  struct QuestStep final {
+    const Quest *quest = nullptr;
+    metal::MetalBuffer table;
+    kv::ChunkedPrefillParams chunk{};
+    QuestPagesParams params{};
+  };
+  QuestStep addQuestBounds(metal::CommandGraph &graph, std::span<const SplashKvLayer> kv,
+                           const QwenHeadDraftLane &lane) const;
+  uint32_t questPages_ = 0;
+  mutable std::vector<Quest> quest_;
 };
+
+// The pages SPLASH_MTP_QUEST_PAGES names, besides the sinks and recent ones,
+// that a Gemma 4 drafter's full-layer read selects by Quest bounds; 0 (unset)
+// reads every page.
+[[nodiscard]] uint32_t mtpQuestPagesRequested() noexcept;
 
 } // namespace splash::model

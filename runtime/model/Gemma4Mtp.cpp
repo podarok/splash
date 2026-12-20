@@ -12,11 +12,13 @@
 #include "ops/LaneRows.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PagedAttention.hpp"
+#include "ops/QuestPages.hpp"
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -259,7 +261,66 @@ uint32_t lastLayer(const QwenTargetGeometry &geometry, bool full) {
   throw std::invalid_argument("the target has no layer an MTP drafter attends");
 }
 
+// A Quest selection's pages besides its questPages_: the history's first and
+// its last two (the row's own page and the one before it).
+constexpr uint32_t kQuestSinks = 1, kQuestRecent = 2;
+// A KV head's staged queries per row: 8 query heads of 512 (ops::QuestPages).
+constexpr uint32_t kQuestRowElements = 8 * 512;
+
 } // namespace
+
+uint32_t mtpQuestPagesRequested() noexcept {
+  const char *value = std::getenv("SPLASH_MTP_QUEST_PAGES");
+  uint32_t pages = 0;
+  if (!value || std::from_chars(value, value + std::strlen(value), pages).ec != std::errc{}) return 0;
+  return pages;
+}
+
+Gemma4MtpChain::QuestStep Gemma4MtpChain::addQuestBounds(metal::CommandGraph &graph,
+                                                         std::span<const SplashKvLayer> kv,
+                                                         const QwenHeadDraftLane &lane) const {
+  if (!questPages_) return {};
+  const uint64_t visible = uint64_t{lane.chunk.committed_tokens} + lane.chunk.chunk_tokens;
+  const auto pages = static_cast<uint32_t>((visible + kv::kPageTokens - 1) / kv::kPageTokens);
+  const uint32_t selected = questPages_ + kQuestSinks + kQuestRecent;
+  if (pages <= selected) return {};
+  if (quest_.size() < slots_.size()) quest_.resize(slots_.size());
+  Quest &quest = quest_[lane.slot];
+  const uint32_t capacity = std::max(pages, lane.chunk.page_table_entries);
+  if (quest.pages < capacity) {
+    const auto shared = [&](uint64_t bytes, const char *label) {
+      metal::MetalBuffer buffer = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+      std::memset(buffer.contents(), 0, buffer.sizeBytes());
+      return buffer;
+    };
+    quest = {.entries = shared(uint64_t{capacity} * sizeof(SplashKvPage), "mtp quest entries"),
+             .summaries = shared(uint64_t{capacity} * ops::QuestPages::kSummaryBytes, "mtp quest summaries"),
+             .keys = shared(uint64_t{capacity} * sizeof(uint32_t), "mtp quest keys"),
+             .selected = shared(uint64_t{capacity} * sizeof(SplashKvPage), "mtp quest selected"),
+             .pages = capacity};
+  }
+  QuestStep step{.quest = &quest, .table = lane.pageTables[geometry_.kvLayout.blockPage(fullLayer_)]};
+  step.params = {.kv = kv[fullLayer_],
+                 .pages = pages,
+                 .summarized = static_cast<uint32_t>(visible / kv::kPageTokens),
+                 .selected = selected,
+                 .sinks = kQuestSinks,
+                 .recent = kQuestRecent,
+                 .query_stride = lane.chunk.chunk_stride * kQuestRowElements};
+  // The selected pages as a history of their own: whole pages, then the
+  // row's own page as far as the row.
+  step.chunk = lane.chunk;
+  step.chunk.committed_tokens =
+      static_cast<uint32_t>((selected - 1) * kv::kPageTokens + (visible - uint64_t{pages - 1} * kv::kPageTokens) -
+                            lane.chunk.chunk_tokens);
+  step.chunk.page_table_entries = selected;
+  // ponytail: a summary is keyed by its page's entry alone; a page freed and
+  // taken again at the same place of the same lane keeps a stale one, which
+  // moves only the drafts (the target verifies over every page).
+  ops::QuestPages::addBounds(graph, geometry_.kvLayout.baseView().format, step.table, quest.entries, quest.summaries,
+                             step.params);
+  return step;
+}
 
 Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeights &weights,
                                const QwenTargetGeometry &geometry, const ops::ExecutionPlans &operators)
@@ -327,6 +388,7 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
   scratch_ = {shared(scratch.input, "mtp scratch input"), shared(scratch.sums, "mtp scratch sums"),
               shared(scratch.partials, "mtp scratch partials"), shared(scratch.counters, "mtp scratch counters"),
               shared(scratch.rotated, "mtp scratch rotated")};
+  if (ops::QuestPages::serves(geometry.kvLayout.baseView(), full.queryHeads)) questPages_ = mtpQuestPagesRequested();
 }
 
 bool Gemma4MtpChain::narrow(const QwenHeadDraftLane &lane) const {
@@ -371,8 +433,10 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
   const ops::AttentionPlan sliding =
       operators_.attention(sequences, geometry_.attentionGeometry(slidingLayer_).queryHeads, geometry_.kvLayout,
                            workspace, {.windowTokens = geometry_.kvLayout.windowTokens});
-  const ops::AttentionPlan full = operators_.attention(
-      sequences, geometry_.attentionGeometry(fullLayer_).queryHeads, geometry_.kvLayout.baseView(), workspace);
+  const QuestStep quest = addQuestBounds(graph, kv, lane);
+  const ops::AttentionPlan full =
+      operators_.attention(quest.quest ? std::span(&quest.chunk, 1) : sequences,
+                           geometry_.attentionGeometry(fullLayer_).queryHeads, geometry_.kvLayout.baseView(), workspace);
   const uint32_t hidden = weights_.hiddenSize;
   const bool narrowed = narrow(lane);
   const ops::Projection &head = narrowed ? weights_.narrowHead : weights_.head;
@@ -385,7 +449,8 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
     linear_.addProjection(graph, input_, weights_.preProjection, residual_, 1, scratch_);
     for (uint32_t index = 0; index < weights_.layers.size(); ++index) {
       const bool isFull = gemma4MtpFullLayer(index);
-      addLayer(graph, weights_.layers[index], isFull, kv, lane, slot, isFull ? full : sliding);
+      addLayer(graph, weights_.layers[index], isFull, kv, lane, slot, isFull ? full : sliding,
+               isFull ? quest : QuestStep{});
     }
     ops::Normalization::addRms(graph, residual_, weights_.finalNorm, normalized_, hidden, 1);
     linear_.addProjection(graph, normalized_, head, logits_, 1, scratch_);
@@ -400,7 +465,7 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
 
 void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWeights &layer, bool full,
                               std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane, const Slot &slot,
-                              const ops::AttentionPlan &plan) const {
+                              const ops::AttentionPlan &plan, const QuestStep &quest) const {
   const uint32_t hidden = weights_.hiddenSize;
   const uint32_t attended = full ? fullLayer_ : slidingLayer_;
   const kv::Layout layout = full ? geometry_.kvLayout.baseView() : geometry_.kvLayout;
@@ -413,9 +478,17 @@ void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWe
                                   full ? slot.fullSin : slot.slidingSin, queries_, kv[attended], pageTables, sequences, rows,
                                   geometry_.attentionGeometry(attended).queryHeads, layout,
                                   geometry_.attentionVariant(attended));
-  const ops::AttentionHistory history{kv[attended], pageTables.front(), {}};
+  ops::AttentionHistory history{kv[attended], pageTables.front(), {}};
+  if (quest.quest) {
+    // In this command, whose binding of the lane's table makes the pages the
+    // selected entries reach resident (MetalBackend::setTableReach).
+    ops::QuestPages::addSelect(graph, queries_, quest.quest->summaries, quest.quest->keys, quest.table,
+                               quest.quest->selected, quest.params);
+    history.pageTable = quest.quest->selected;
+  }
   static_cast<void>(ops::PagedAttention::addAttention(
-      graph, plan, queries_, partials_, statistics_, sequences, std::span(&history, 1), rows,
+      graph, plan, queries_, partials_, statistics_, quest.quest ? std::span(&quest.chunk, 1) : sequences,
+      std::span(&history, 1), rows,
       {packed_, attention_, ops::AttentionOutput::Every, scratch_, ops::LinearInput::Plain}));
   linear_.addProjection(graph, attention_, layer.output, output_, 1, scratch_);
   ops::Gemma4Ffn::addInputs(graph,

@@ -25,10 +25,12 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
+#include "metal/abi/QuestPages.h"
 #include "model/RopeScaling.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedAttention.hpp"
+#include "ops/QuestPages.hpp"
 #include "ops/RoPE.hpp"
 
 #include <algorithm>
@@ -41,6 +43,7 @@
 #include <numeric>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -234,8 +237,9 @@ Case makeCase(metal::MetalBackend &backend, const Geometry &g, kv::Format format
 }
 
 // The fp64 attention of a lane's row and query head: scale 1, no sink.
+// With `kept`, over the keys of the pages it marks alone.
 void reference(const Case &data, uint32_t lane, uint32_t row, uint32_t head, std::vector<double> &output,
-               std::vector<double> &mass) {
+               std::vector<double> &mass, const std::vector<bool> *kept = nullptr) {
   const Geometry &g = data.g;
   const uint32_t position = data.histories[lane] + row, kvHead = head / g.group();
   const uint32_t start = windowStart(g, position);
@@ -252,6 +256,7 @@ void reference(const Case &data, uint32_t lane, uint32_t row, uint32_t head, std
   for (uint32_t token = start; token <= position; ++token) {
     double score = 0;
     for (uint32_t d = 0; d < g.headDimension; ++d) score += queries[d] * data.key(lane, kvHead, token, d);
+    if (kept && !(*kept)[token / kPageTokens]) score = -INFINITY;
     scores[token - start] = score;
     maximum = std::max(maximum, score);
   }
@@ -340,6 +345,203 @@ std::vector<uint16_t> checkAttention(metal::MetalBackend &backend, const Geometr
             << " of its bound PASS\n";
   const auto *first = contents<uint16_t>(output);
   return {first, first + uint64_t{data.lanes} * rows * width};
+}
+
+// ---------------------------------------------------------------- Quest pages
+
+// The host's selection of quest_select: the `selected` pages of the highest
+// keys, of equal keys the earliest, in page order.
+std::vector<uint32_t> questReference(const std::vector<uint32_t> &keys, uint32_t selected) {
+  std::vector<uint32_t> order(keys.size());
+  std::iota(order.begin(), order.end(), 0U);
+  std::ranges::stable_sort(order, [&](uint32_t a, uint32_t b) { return keys[a] > keys[b]; });
+  order.resize(selected);
+  std::ranges::sort(order);
+  return order;
+}
+
+// quest_select alone over keys with many ties, against questReference: the
+// selected entries are the reference pages' entries, in page order.
+void checkQuestSelect(metal::MetalBackend &backend, uint32_t pages, uint32_t selected, uint32_t distinct) {
+  const metal::MetalBuffer keys = zeroed(backend, uint64_t{pages} * 4), table = zeroed(backend, uint64_t{pages} * 8),
+                           chosen = poisoned(backend, uint64_t{pages} * 8);
+  std::vector<uint32_t> host(pages);
+  for (uint32_t page = 0; page < pages; ++page) {
+    host[page] = contents<uint32_t>(keys)[page] =
+        page % 97 == 3 ? 0xFFFFFFFFu : 0x80000000u + uint32_t(unit(page) * 1e6f) % distinct;
+    contents<uint64_t>(table)[page] = 0x10000ULL * (page + 1) + page % 7;
+  }
+  const QuestPagesParams params{.pages = pages, .selected = selected};
+  metal::CommandGraph graph;
+  graph.add("quest_select", {keys, table, chosen}, params, {1, 1, 1}, {SPLASH_QUEST_SELECT_THREADS, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const std::vector<uint32_t> expected = questReference(host, selected);
+  for (uint32_t i = 0; i < selected; ++i)
+    require(contents<uint64_t>(chosen)[i] == contents<uint64_t>(table)[expected[i]],
+            "quest select: " + std::to_string(pages) + " pages, " + std::to_string(selected) + " selected: entry " +
+                std::to_string(i) + " is not page " + std::to_string(expected[i]) + "'s");
+  std::cout << "quest select " << pages << " pages, " << selected << " of keys of " << distinct
+            << " values: as the host PASS\n";
+}
+
+// The MTP drafter's Quest read (model::Gemma4MtpChain) of a decode row
+// after `history` tokens of the full layer at `place`: the bounds kernel's
+// summaries are the host's key minimum and maximum (half), the scores the
+// host's bounds of those summaries, the selection the host's of those
+// scores, and the attention through the selected pages' table, the row's own
+// page last, the fp64 attention over those pages' keys alone.
+void checkQuest(metal::MetalBackend &backend, kv::Format format, uint32_t history, uint32_t selected,
+                uint32_t place) {
+  const Geometry &g = kFull;
+  const Case data = makeCase(backend, g, format, false, 1, {history}, place);
+  const uint32_t visible = history + 1, pages = (visible + kPageTokens - 1) / kPageTokens,
+                 summarized = visible / kPageTokens, stride = kPageTokens;
+  const metal::MetalBuffer queries = zeroed(backend, uint64_t{g.kvHeads} * stride * g.group() * g.headDimension * 2);
+  for (uint32_t head = 0; head < kQueryHeads; ++head)
+    for (uint32_t d = 0; d < g.headDimension; ++d)
+      contents<uint16_t>(queries)[((uint64_t{head / g.group()} * stride) * g.group() + head % g.group()) *
+                                      g.headDimension +
+                                  d] = floatToBf16(query(0, head, 0, d));
+  const metal::MetalBuffer entries = zeroed(backend, uint64_t{pages} * 8),
+                           summaries = poisoned(backend, uint64_t{pages} * g.kvHeads * 2 * g.headDimension * 2),
+                           keys = poisoned(backend, uint64_t{pages} * 4), chosen = poisoned(backend, uint64_t{pages} * 8);
+  const QuestPagesParams params{.kv = data.layer,
+                                .pages = pages,
+                                .summarized = summarized,
+                                .selected = selected,
+                                .sinks = 1,
+                                .recent = 2,
+                                .query_stride = stride * g.group() * g.headDimension};
+  // The selected pages as a history of their own, the row's own page last,
+  // attended in the selection's command (whose source table makes the pages
+  // resident, as in the drafter's).
+  const metal::MetalBuffer output = poisoned(backend, uint64_t{kQueryHeads} * g.headDimension * 2);
+  const metal::MetalBuffer layoutRows = zeroed(backend, sizeof(SplashLaneRows));
+  contents<SplashLaneRows>(layoutRows)[0] = {0, 1};
+  const std::vector<kv::ChunkedPrefillParams> sequences{ops::PagedAttention::chunkParams(
+      (selected - 1) * kPageTokens + (visible - (pages - 1) * kPageTokens) - 1, 1, stride, selected)};
+  const std::vector<ops::AttentionHistory> attended{{data.layer, chosen}};
+  const ops::AttentionPlan plan = ops::PagedAttention::plan(
+      sequences, kQueryHeads, data.layout, test::attentionRow(ops::kNever), ops::Int8Activations::On,
+      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, kQueryHeads, data.layout), g.variant());
+  const metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes);
+  const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
+  require(ops::QuestPages::serves(data.layout, kQueryHeads), "Quest pages refuse the full layer's view");
+  metal::CommandGraph graph;
+  ops::QuestPages::addBounds(graph, format, data.tables[0], entries, summaries, params);
+  ops::QuestPages::addSelect(graph, queries, summaries, keys, data.tables[0], chosen, params);
+  ops::PagedAttention::addAttention(graph, plan, queries, partials, statistics, sequences, attended, {layoutRows, 1},
+                                    {{}, output});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const std::string what = "quest " + std::string(kv::formatName(format)) + " history " + std::to_string(history) +
+                           " selected " + std::to_string(selected) + " of " + std::to_string(pages) + " place " +
+                           std::to_string(place);
+  // Summaries: the keys as the kernel dequantizes them, in fp32, then half.
+  const auto *summary = contents<_Float16>(summaries);
+  for (uint32_t page = 0; page < summarized; ++page) {
+    require(contents<uint64_t>(entries)[page] == contents<uint64_t>(data.tables[0])[page],
+            what + ": page " + std::to_string(page) + "'s summary entry");
+    for (uint32_t head = 0; head < g.kvHeads; ++head)
+      for (uint32_t d = 0; d < g.headDimension; ++d) {
+        float lo = INFINITY, hi = -INFINITY;
+        for (uint32_t token = page * kPageTokens; token < (page + 1) * kPageTokens; ++token) {
+          const uint32_t id = data.page(0, token), slot = head + place * g.kvHeads;
+          const float key =
+              format == kv::Format::BFloat16
+                  ? float(bf16ToFloat(data.pool.slab<uint16_t>(kLayer, SPLASH_KV_KEYS, id)[keyIndex(g, slot, token, d)]))
+                  : float(data.pool.slab<int8_t>(kLayer, SPLASH_KV_KEYS, id)[keyIndex(g, slot, token, d)]) *
+                        data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES,
+                                              id)[splash_kv_scale_element(slot, token % kPageTokens)];
+          lo = std::min(lo, key);
+          hi = std::max(hi, key);
+        }
+        const uint64_t at = (uint64_t{page} * g.kvHeads + head) * 2 * g.headDimension + d;
+        require(summary[at] == _Float16(lo) && summary[at + g.headDimension] == _Float16(hi),
+                what + ": page " + std::to_string(page) + " head " + std::to_string(head) + " dimension " +
+                    std::to_string(d) + "'s summary");
+      }
+  }
+  // Scores: the bound of the GPU's summaries in fp64, a sink or recent page kept.
+  std::vector<uint32_t> host(pages);
+  double largest = 0;
+  for (uint32_t page = 0; page < pages; ++page) {
+    host[page] = contents<uint32_t>(keys)[page];
+    if (page < 1 || page + 2 >= pages) {
+      require(host[page] == 0xFFFFFFFFu, what + ": a sink or recent page not kept");
+      continue;
+    }
+    double best = -INFINITY;
+    for (uint32_t head = 0; head < kQueryHeads; ++head) {
+      double bound = 0;
+      const uint64_t base = (uint64_t{page} * g.kvHeads + head / g.group()) * 2 * g.headDimension;
+      for (uint32_t d = 0; d < g.headDimension; ++d) {
+        const double q = query(0, head, 0, d);
+        bound += std::max(q * double(summary[base + d]), q * double(summary[base + g.headDimension + d]));
+      }
+      best = std::max(best, bound);
+    }
+    const uint32_t bits = host[page];
+    const float actual = std::bit_cast<float>(bits & 0x80000000u ? bits & 0x7FFFFFFFu : ~bits);
+    const double error = std::fabs(actual - best) / std::max(1.0, std::fabs(best));
+    require(error < 1e-4, what + ": page " + std::to_string(page) + "'s bound is " + std::to_string(actual) +
+                              ", the host's " + std::to_string(best));
+    largest = std::max(largest, error);
+  }
+  // Selection: the host's of the GPU's keys.
+  const std::vector<uint32_t> expected = questReference(host, selected);
+  std::vector<bool> kept(pages);
+  for (uint32_t i = 0; i < selected; ++i) {
+    kept[expected[i]] = true;
+    require(contents<uint64_t>(chosen)[i] == contents<uint64_t>(data.tables[0])[expected[i]],
+            what + ": selected entry " + std::to_string(i) + " is not page " + std::to_string(expected[i]) + "'s");
+  }
+  // Attention through the selected pages, checked against the fp64 attention
+  // over those pages' keys alone.
+  double worst = 0;
+  std::vector<double> reference_, mass;
+  for (uint32_t head = 0; head < kQueryHeads; ++head) {
+    reference(data, 0, 0, head, reference_, mass, &kept);
+    for (uint32_t d = 0; d < g.headDimension; ++d) {
+      const double actual = bf16ToFloat(contents<uint16_t>(output)[uint64_t{head} * g.headDimension + d]);
+      const double bound = mass[d] / 256 + ulpBf16(float(reference_[d]));
+      const double error = std::fabs(actual - reference_[d]);
+      require(std::isfinite(actual) && error <= bound, what + ": head " + std::to_string(head) + " dimension " +
+                                                           std::to_string(d) + " is " + std::to_string(actual) +
+                                                           ", the selected pages' reference " +
+                                                           std::to_string(reference_[d]));
+      worst = std::max(worst, error / bound);
+    }
+  }
+  // GPU time, the median of 5 commands of 20 reads each: the dense read of
+  // every page against the Quest read (score, select and the selected
+  // pages' attention; the bounds, once a page, apart). Kernel timings on
+  // synthetic K/V, not a decode's.
+  const auto median = [&](const metal::CommandGraph &reads) {
+    std::vector<double> times;
+    for (uint32_t round = 0; round < 5; ++round)
+      times.push_back(backend.submitCommandAsync(reads.dispatches()).wait().gpuSeconds);
+    std::ranges::sort(times);
+    return times[2] * 1e6 / 20;
+  };
+  const std::vector<kv::ChunkedPrefillParams> whole{ops::PagedAttention::chunkParams(history, 1, stride, pages)};
+  const std::vector<ops::AttentionHistory> every{{data.layer, data.tables[0]}};
+  const ops::AttentionPlan densePlan = ops::PagedAttention::plan(
+      whole, kQueryHeads, data.layout, test::attentionRow(ops::kNever), ops::Int8Activations::On,
+      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, kQueryHeads, data.layout), g.variant());
+  const metal::MetalBuffer densePartials = poisoned(backend, densePlan.workspace().partialsBytes);
+  const metal::MetalBuffer denseStatistics = poisoned(backend, densePlan.workspace().statisticsBytes);
+  metal::CommandGraph dense, sparse;
+  for (uint32_t copy = 0; copy < 20; ++copy) {
+    ops::PagedAttention::addAttention(dense, densePlan, queries, densePartials, denseStatistics, whole, every,
+                                      {layoutRows, 1}, {{}, output});
+    ops::QuestPages::addSelect(sparse, queries, summaries, keys, data.tables[0], chosen, params);
+    ops::PagedAttention::addAttention(sparse, plan, queries, partials, statistics, sequences, attended, {layoutRows, 1},
+                                      {{}, output});
+  }
+  const double denseMicroseconds = median(dense), sparseMicroseconds = median(sparse);
+  std::cout << what << ": summaries exact, bounds within " << largest << ", selection as the host, attention within "
+            << worst << " of its bound; a read " << denseMicroseconds << " us dense, " << sparseMicroseconds
+            << " us Quest PASS\n";
 }
 
 // The full layer at either place of a packed slot (kv::Layout::packedBase)
@@ -611,8 +813,18 @@ void checkRopeTable(metal::MetalBackend &backend, bool full) {
 
 int main(int argc, char **argv) {
   try {
-    require(argc == 2, "usage: gemma4-attention-metal METALLIB");
+    require(argc == 2 || (argc > 3 && std::string_view(argv[2]) == "quest"),
+            "usage: gemma4-attention-metal METALLIB [quest HISTORY...]");
     metal::MetalBackend backend(argv[1]);
+    // quest HISTORY...: the INT8 Quest read alone after each history, an
+    // eighth of its pages selected, with its timings.
+    if (argc > 3) {
+      for (int at = 3; at < argc; ++at) {
+        const auto history = uint32_t(std::stoul(argv[at]));
+        checkQuest(backend, kv::Format::Int8, history, std::max(4U, (history + 1) / kPageTokens / 8), 0);
+      }
+      return 0;
+    }
     checkRopeTable(backend, false);
     checkRopeTable(backend, true);
     for (const Geometry &g : {kSliding, kFull})
@@ -646,6 +858,18 @@ int main(int argc, char **argv) {
         require(checkPrepare(backend, kFull, format, verify, 0) == checkPrepare(backend, kFull, format, verify, 1),
                 "packed places: the prepare's stored bytes at place 1 differ from place 0's");
     }
+    // Quest pages (the MTP drafter's opt-in read): the selection alone, past
+    // a threadgroup's threads too, then the whole read at either place, the
+    // row's own page partial or whole.
+    for (const auto &[pages, selected, distinct] :
+         {std::tuple{10U, 4U, 3U}, std::tuple{1000U, 37U, 50U}, std::tuple{5000U, 515U, 7U}, std::tuple{3000U, 3000U, 2U}})
+      checkQuestSelect(backend, pages, selected, distinct);
+    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})
+      for (const uint32_t place : {0U, 1U}) {
+        checkQuest(backend, format, 1056, 7, place);
+        checkQuest(backend, format, 4095, 20, place);
+        checkQuest(backend, format, 10000, 35, place);
+      }
     std::cout << "gemma4 attention metal: PASS\n";
   } catch (const std::exception &error) {
     std::cerr << "gemma4 attention metal: FAIL: " << error.what() << '\n';
