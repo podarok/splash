@@ -192,6 +192,8 @@ void writeMtpDumpRows(MtpDumpShard &shard, const Pages &pages, const kv::Layout 
   topMtpDumpRows(logits, rows, vocabulary, ids, values);
   const auto read = [&](const std::vector<uint32_t> &table, uint32_t layer, uint32_t position,
                         std::vector<uint16_t> &keys, std::vector<uint16_t> &kvValues) {
+    // A slot's first place alone reads as the layer's view (kv::Layout::packedBase).
+    if (layout.place(layer)) throw std::logic_error("an MTP dump layer sits past its slot's first place");
     readMtpDumpKv(pages.layerSpans(page(table, position), layer), layout.layerLayout(layer),
                   position % kv::kPageTokens, keys, kvValues);
   };
