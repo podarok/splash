@@ -94,6 +94,11 @@ struct EngineConfig final {
   // its last page logs the token ids on both sides of that end
   // (Cache::divergence), ids alone, never text.
   bool logReuseDivergence = false;
+  // --keep-reply-tails N: the reply-tail states of the N conversations that
+  // completed a turn last are kept (StateCache::keepReply): a reclaim writes
+  // them to the SSD tier rather than drop them, so the next turn resumes
+  // there; 0 leaves every tail opportunistic.
+  uint32_t keepReplyTails = 0;
 };
 
 // What a request fails with once it has waited the resource wait limit for
@@ -942,6 +947,17 @@ private:
   void retireReplyTail(uint64_t request, size_t beyond = 1);
   // Retires the replyTails_ entry, unless a lane holds its state.
   void retireTailState(size_t index);
+  // The completed turns whose tails are kept (EngineConfig::keepReplyTails),
+  // the oldest first: each one's reply's last state; its tail is in
+  // replyTails_.
+  std::vector<ReplyTail> keptTails_;
+  // Keeps the finished request's tail and its reply's last state, and makes
+  // the tails of the turns beyond keepReplyTails opportunistic again.
+  void keepReplyTail(uint64_t request, StateCheckpoint last);
+  // A start went on from the state at this block: the kept turn whose tail
+  // or last state it is gives up its place, opportunistic again.
+  void forgetKeptTail(uint64_t kvBlock);
+  void dropKeptTail(size_t index);
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);

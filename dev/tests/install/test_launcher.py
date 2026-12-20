@@ -685,6 +685,7 @@ class LauncherTests(unittest.TestCase):
             "--experts-per-token",
             "--expert-weight-scale",
             "--log-reuse-divergence",
+            "--keep-reply-tails",
             # Gemma 4's alone, as its MTP options are.
             "--image-soft-tokens",
             "--ane-dense-ffn",

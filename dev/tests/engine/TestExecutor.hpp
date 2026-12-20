@@ -94,14 +94,14 @@ private:
 class OffloadState final : public CompositeState {
 public:
   explicit OffloadState(std::shared_ptr<OffloadControl> control,
-                        std::shared_ptr<uint64_t> pool = nullptr)
-      : control_(std::move(control)), pool_(std::move(pool)) {}
+                        std::shared_ptr<uint64_t> pool = nullptr, uint64_t bytes = 64)
+      : control_(std::move(control)), pool_(std::move(pool)), bytes_(bytes) {}
   ~OffloadState() override {
     control_->released = true;
     if (pool_)
       *pool_ += bytes();
   }
-  uint64_t bytes() const noexcept override { return 64; }
+  uint64_t bytes() const noexcept override { return bytes_; }
   bool writable() const noexcept override { return true; }
   bool canOffload() const noexcept override { return true; }
   std::unique_ptr<StateOffload> offload(std::function<void()>) const override {
@@ -113,6 +113,7 @@ public:
 private:
   std::shared_ptr<OffloadControl> control_;
   std::shared_ptr<uint64_t> pool_;
+  uint64_t bytes_ = 64;
 };
 
 // A captured state whose copy a persistent tier writes while it stays in
@@ -1245,7 +1246,7 @@ private:
     if (keptTier)
       return std::make_shared<KeptState>(keptTier);
     if (offloadTier)
-      return std::make_shared<OffloadState>(offloadTier, std::move(pool));
+      return std::make_shared<OffloadState>(offloadTier, std::move(pool), lengthStates ? 0 : 64);
     return std::make_shared<State>(std::move(pool), lengthStates ? 0 : 64);
   }
   void applyRestore(uint64_t id, uint32_t length,

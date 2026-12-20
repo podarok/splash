@@ -1009,6 +1009,7 @@ def main_args(**overrides):
             "max_cache_disk_writes": 0,
             "cache_history_spacing": serve_options.DEFAULT_CACHE_HISTORY_SPACING,
             "log_reuse_divergence": "off",
+            "keep_reply_tails": 0,
             "persistent_cache": False,
             "cache_dir": None,
             "mtp_depth": serve_options.DEFAULT_MTP_DEPTH,

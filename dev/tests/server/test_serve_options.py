@@ -250,6 +250,11 @@ OPTIONS = {
         {"off": "off", "on": "on"},
         ("", "auto", "ON", "true"),
     ),
+    "--keep-reply-tails": values(
+        "--keep-reply-tails",
+        {"0": 0, "3": 3, "64": 64},
+        ("", "-1", "65", "two"),
+    ),
     "--expert-memory": values(
         "--expert-memory",
         {

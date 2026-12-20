@@ -158,7 +158,7 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all] [--mtp-depth DEPTH] [--mtp-precision 4bit|bf16]"
-      " [--mtp-keep-list FILE] [--output-keep-list FILE] [--organs FILE[,FILE...]] [--organs-observe FILE[,FILE...]] [--log-reuse-divergence on|off]"
+      " [--mtp-keep-list FILE] [--output-keep-list FILE] [--organs FILE[,FILE...]] [--organs-observe FILE[,FILE...]] [--log-reuse-divergence on|off] [--keep-reply-tails N]"
       " [--experts-per-token N] [--expert-weight-scale raw|mass]"
       " [--ane-dense-ffn ROWS] [--ane-dense-ffn-precision w8a8|fp16]"
       " [--max-concurrent-requests REQUESTS]");
@@ -340,6 +340,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
   config.nativeLoop.engine.logReuseDivergence = arguments.logReuseDivergence;
+  config.nativeLoop.engine.keepReplyTails = arguments.keepReplyTails;
   return config;
 }
 
