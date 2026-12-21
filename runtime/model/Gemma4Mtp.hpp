@@ -142,7 +142,7 @@ private:
   };
   QuestStep addQuestBounds(metal::CommandGraph &graph, std::span<const SplashKvLayer> kv,
                            const QwenHeadDraftLane &lane) const;
-  uint32_t questPages_ = 0;
+  uint32_t questPages_ = 0, questFrom_ = 0;
   mutable std::vector<Quest> quest_;
 };
 
@@ -150,5 +150,11 @@ private:
 // that a Gemma 4 drafter's full-layer read selects by Quest bounds; 0 (unset)
 // reads every page.
 [[nodiscard]] uint32_t mtpQuestPagesRequested() noexcept;
+// The history, in tokens, from which a step selects (SPLASH_MTP_QUEST_FROM,
+// default kMtpQuestFrom); a shorter one reads every page as without Quest.
+// On the real model, 64 pages gained nothing up to 20K tokens and cost 4 % of
+// a cycle's tokens on Ukrainian code (P76 O2, w82).
+inline constexpr uint32_t kMtpQuestFrom = 49152;
+[[nodiscard]] uint32_t mtpQuestFromRequested() noexcept;
 
 } // namespace splash::model

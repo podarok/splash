@@ -269,12 +269,20 @@ constexpr uint32_t kQuestRowElements = 8 * 512;
 
 } // namespace
 
-uint32_t mtpQuestPagesRequested() noexcept {
-  const char *value = std::getenv("SPLASH_MTP_QUEST_PAGES");
-  uint32_t pages = 0;
-  if (!value || std::from_chars(value, value + std::strlen(value), pages).ec != std::errc{}) return 0;
-  return pages;
+namespace {
+
+uint32_t environmentNumber(const char *name, uint32_t fallback) noexcept {
+  const char *value = std::getenv(name);
+  uint32_t number = 0;
+  if (!value || std::from_chars(value, value + std::strlen(value), number).ec != std::errc{}) return fallback;
+  return number;
 }
+
+} // namespace
+
+uint32_t mtpQuestPagesRequested() noexcept { return environmentNumber("SPLASH_MTP_QUEST_PAGES", 0); }
+
+uint32_t mtpQuestFromRequested() noexcept { return environmentNumber("SPLASH_MTP_QUEST_FROM", kMtpQuestFrom); }
 
 Gemma4MtpChain::QuestStep Gemma4MtpChain::addQuestBounds(metal::CommandGraph &graph,
                                                          std::span<const SplashKvLayer> kv,
@@ -283,7 +291,7 @@ Gemma4MtpChain::QuestStep Gemma4MtpChain::addQuestBounds(metal::CommandGraph &gr
   const uint64_t visible = uint64_t{lane.chunk.committed_tokens} + lane.chunk.chunk_tokens;
   const auto pages = static_cast<uint32_t>((visible + kv::kPageTokens - 1) / kv::kPageTokens);
   const uint32_t selected = questPages_ + kQuestSinks + kQuestRecent;
-  if (pages <= selected) return {};
+  if (pages <= selected || visible < questFrom_) return {};
   if (quest_.size() < slots_.size()) quest_.resize(slots_.size());
   Quest &quest = quest_[lane.slot];
   const uint32_t capacity = std::max(pages, lane.chunk.page_table_entries);
@@ -389,6 +397,7 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
               shared(scratch.partials, "mtp scratch partials"), shared(scratch.counters, "mtp scratch counters"),
               shared(scratch.rotated, "mtp scratch rotated")};
   if (ops::QuestPages::serves(geometry.kvLayout.baseView(), full.queryHeads)) questPages_ = mtpQuestPagesRequested();
+  questFrom_ = mtpQuestFromRequested();
 }
 
 bool Gemma4MtpChain::narrow(const QwenHeadDraftLane &lane) const {
