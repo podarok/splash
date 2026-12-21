@@ -2000,6 +2000,23 @@ void testGemma4(const std::filesystem::path &fixtures) {
   // A draft reading a layer past the target's 30 is refused.
   refuses(gemma.with(&SourceModel::draft, "\n      29\n", "\n      30\n"), "target_layer_ids",
           "a Gemma 4 draft reading layer 30 was accepted");
+  // A draft as caer's bundle states it (incoai/splash#1085): causal, its rope's
+  // partial_rotary_factor 1 and no FoPE said aloud, makes the same draft with
+  // causal attention. Its selector takes the head's softcap of 30 after its
+  // edges only: a config naming the other placement, or none, is refused.
+  const SourceModel caer = gemma.with(&SourceModel::draft, R"("is_causal": false)", R"("is_causal": true)")
+                               .with(&SourceModel::draft, R"("rope_type": "default")",
+                                     R"("rope_type": "default", "partial_rotary_factor": 1.0, "use_fope": false)");
+  const model::ModelDescriptor causal = inspect(caer);
+  ops::DraftAttentionShape expected = descriptor.draft.attentionShape();
+  expected.causal = true;
+  require(causal.valid() && causal.draft.attentionShape() == expected && !descriptor.draft.attentionShape().causal,
+          "caer's Gemma 4 draft config made another draft");
+  refuses(caer.with(&SourceModel::draft, R"("after_correction")", R"("before_correction")"),
+          "selector_softcap_mode mismatch", "a Gemma 4 draft softcapped before its selector's edges was accepted");
+  refuses(caer.with(&SourceModel::draft, R"(,
+    "selector_softcap_mode": "after_correction")", ""),
+          "selector_softcap_mode", "a Gemma 4 draft without selector_softcap_mode was accepted");
   // Gemma 4 may run without a draft: a root without draft/ is valid, its
   // draft absent, with its target's width and one captured layer.
   const model::ModelDescriptor plain = inspectWithoutDraft(gemma);
