@@ -99,6 +99,11 @@ struct EngineConfig final {
   // them to the SSD tier rather than drop them, so the next turn resumes
   // there; 0 leaves every tail opportunistic.
   uint32_t keepReplyTails = 0;
+  // SPLASH_PERSIST_KEPT_TAILS=1 beside keepReplyTails: a persistent tier
+  // copies the KV of a reply that renders back at its turn's end rather than
+  // once kMinimumTokens deeper (WriteBehind::published), as a reclaim drops
+  // KV pages that have no copy and a kept tail state restores through them.
+  bool persistKeptTails = false;
 };
 
 // What a request fails with once it has waited the resource wait limit for

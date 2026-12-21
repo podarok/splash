@@ -1003,6 +1003,39 @@ void testKeptReplyTailsSurviveAReclaim() {
               std::to_string(two[0]) + ", " + std::to_string(two[1]) + ")");
 }
 
+// persistKeptTails: a second turn that renders a 100-token reply back, about 300 tokens past the 2,200-token
+// point its first turn copied, has its reply's KV copied to the persistent tier at its end (one more durable
+// copy), where without it the point waits for WriteBehind::kMinimumTokens more, and a reclaim meanwhile drops
+// the pages a kept tail restores through.
+void testPersistedKeptTailIsCopiedAtOnce() {
+  const auto durable = [](bool persist) {
+    test::HarnessOptions options{
+        .pages = 256,
+        .tier = test::TierOptions{.capacity = 256, .transferLimit = 4, .bytesPerMillisecond = 1.0, .persistent = true}};
+    options.engine.keepReplyTails = 1;
+    options.engine.persistKeptTails = persist;
+    test::EngineHarness h(options);
+    h.model.keptTier = std::make_shared<OffloadControl>();
+    h.model.keptTier->ready = true;
+    h.model.decodeFinishes = false;
+    std::vector<uint32_t> prompt(2200);
+    std::iota(prompt.begin(), prompt.end(), 1);
+    h.engine.submit(conversationTurn(1, prompt, 100));
+    h.runUntilIdle();
+    h.engine.submit(conversationTurn(2, nextTurn(prompt, 100), 100));
+    h.runUntilIdle();
+    // Past WriteBehind::kDelayMilliseconds, so that every point due is copied.
+    for (uint32_t step = 0; step < 100; ++step) {
+      static_cast<void>(h.tick());
+      h.advanceTo(h.now() + 1000);
+    }
+    return h.engine.snapshot().writeBehind.durable;
+  };
+  const uint64_t off = durable(false), on = durable(true);
+  require(on == off + 1, "a kept reply's KV was not copied at its turn's end (durable " + std::to_string(off) +
+                             " without, " + std::to_string(on) + " with)");
+}
+
 // --log-reuse-divergence on: a prompt that differs from a cached one in one
 // token (at 100, of its fourth page) logs that token, the cached block's ids
 // and the prompt's from there, and the KV end the start reports (96).
@@ -3952,6 +3985,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testLengthReplyStatesResumeWhereTheReplyIsLeft", testLengthReplyStatesResumeWhereTheReplyIsLeft},
       {"testAReplyKeepsATailOfItsStatesOfNoBytes", testAReplyKeepsATailOfItsStatesOfNoBytes},
       {"testKeptReplyTailsSurviveAReclaim", testKeptReplyTailsSurviveAReclaim},
+      {"testPersistedKeptTailIsCopiedAtOnce", testPersistedKeptTailIsCopiedAtOnce},
       {"testReuseDivergenceIsLogged", testReuseDivergenceIsLogged},
       {"testPreemptedReplyKeepsItsDeepestState", testPreemptedReplyKeepsItsDeepestState},
       {"testPreemptedReplyCheckpointIsDropped", testPreemptedReplyCheckpointIsDropped},

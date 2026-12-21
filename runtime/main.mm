@@ -341,6 +341,8 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
   config.nativeLoop.engine.logReuseDivergence = arguments.logReuseDivergence;
   config.nativeLoop.engine.keepReplyTails = arguments.keepReplyTails;
+  const char *persistKept = std::getenv("SPLASH_PERSIST_KEPT_TAILS");
+  config.nativeLoop.engine.persistKeptTails = persistKept && std::string_view(persistKept) == "1";
   return config;
 }
 

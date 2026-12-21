@@ -2588,7 +2588,10 @@ void Engine::finish(Request &active, EngineFinishReason reason,
   // A staged copy without a disk tier stays opportunistic to leave the prompt available for edits.
   if (active.rendersReplies && (!staged || cache_.persistent() || cache_.kvTierWritable()) &&
       cache_.reuseStoredState(reply.kvBlock))
-    writeBehind_.published(reply.kvBlock, at, *active.lastTokenMilliseconds);
+    // A kept reply's KV is copied at once, as a head's, not kMinimumTokens on (persistKeptTails): a reclaim
+    // between two turns then frees it with no loss, where it would drop the reply's pages and their tail with them.
+    writeBehind_.published(reply.kvBlock, at, *active.lastTokenMilliseconds,
+                           config_.persistKeptTails && config_.keepReplyTails);
 
   if (reason != EngineFinishReason::Cancelled && active.kvMode == KvMode::Resident && uncontended(active.request.id))
     idleReply_ = cache_.idleAlternative(prompt, reply.kvBlock);
