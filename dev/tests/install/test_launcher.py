@@ -677,6 +677,7 @@ class LauncherTests(unittest.TestCase):
             "--chat-template-file",
             "--reasoning-effort",
             "--mtp-depth",
+            "--experts-per-token",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

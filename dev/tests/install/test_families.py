@@ -105,10 +105,11 @@ UNUSABLE = {
         "--loop-adapter",
     },
 }
-# The MTP head's option acts on the Nemotron-H families alone (mtp_drafter).
+# The MTP head's option and the served experts' act on the Nemotron-H families
+# alone (mtp_drafter).
 for name, flags in UNUSABLE.items():
     if not name.startswith("Nemotron"):
-        flags.add("--mtp-depth")
+        flags |= {"--mtp-depth", "--experts-per-token"}
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;

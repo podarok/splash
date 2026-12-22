@@ -176,6 +176,9 @@ OPTIONS = {
         {"off": 0, "OFF": 0, "0": 0, "1": 1, "2": 2, "15": 15},
         ("", "16", "-1", "two"),
     ),
+    "--experts-per-token": values(
+        "--experts-per-token", {"1": 1, "5": 5, "6": 6}, ("", "0", "7", "five")
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {

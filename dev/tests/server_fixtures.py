@@ -1071,6 +1071,7 @@ def main_args(**overrides):
             "loop_adapter": None,
             "verify_rows": "auto",
             "mtp_depth": serve_options.DEFAULT_MTP_DEPTH,
+            "experts_per_token": None,
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
