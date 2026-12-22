@@ -1061,6 +1061,7 @@ int main(int argc, char **argv) {
                    "[--scenario NAME[,NAME...]] [--ane-ffn-share SHARE "
                    "[--ane-ffn-minimum-rows ROWS]] [--ane-calibration again] [--max-context TOKENS] "
                    "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] [--lanes LANES] "
+                   "[--cached-states int8|exact] "
                    "[--logits DIR [--logits-from DIR] [--logits-width LANES] [--logits-cache evict|keep]] "
                    "[--context-lengths TOKENS[,TOKENS...]] [--short-idle SECONDS] [--prompts PATH]\n"
                    "  NAME: decode, partial, short, transcripts, context, exact, logits or resume "
@@ -1081,6 +1082,7 @@ int main(int argc, char **argv) {
                    "cycles before them)\n"
                    "  --lanes: the lanes the start runs, as serve's --max-concurrent-requests "
                    "(default: " << model::ExecutionLimits::defaultLanes << ")\n"
+                   "  --cached-states: as serve's (default: int8)\n"
                    "  DIR: the logits scenario's dump, and the earlier dump whose "
                    "prefixes it scores (default: its own greedy transcripts')\n"
                    "  LANES: the score requests the logits scenario runs at once "
@@ -1113,6 +1115,7 @@ int main(int argc, char **argv) {
     std::optional<std::filesystem::path> logitsDirectory, logitsFrom, promptsPath;
     uint32_t logitsWidth = 1;
     uint32_t startLanes = model::ExecutionLimits::defaultLanes;
+    bool exactCachedStates = false;
     bool logitsKeepCache = false;
     bool logitsOptions = false;
     for (int index = 3; index < argc; index += 2) {
@@ -1144,6 +1147,11 @@ int main(int argc, char **argv) {
         if (value != "all" && value != "auto")
           throw std::invalid_argument("--verify-rows takes all or auto");
         verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+      } else if (option == "--cached-states") {
+        const std::string_view value(argv[index + 1]);
+        if (value != "int8" && value != "exact")
+          throw std::invalid_argument("--cached-states takes int8 or exact");
+        exactCachedStates = value == "exact";
       } else if (option == "--lanes") {
         startLanes = parseLanes(argv[index + 1]);
       } else if (option == "--context-lengths") {
@@ -1194,6 +1202,7 @@ int main(int argc, char **argv) {
     config.int8Activations = int8Activations;
     config.weights = weights;
     config.verifyRows = verifyRows;
+    config.exactCachedStates = exactCachedStates;
     config.lanes = startLanes;
     bootstrapConfig.nativeLoop.engine.maxContext = maxContext;
     const std::string modelRoot = config.modelRoot.string();

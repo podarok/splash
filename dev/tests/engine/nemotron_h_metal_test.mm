@@ -52,6 +52,7 @@
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/PagedAttention.hpp"
+#include "ops/StateCodec.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -472,8 +473,25 @@ void testMamba2DecodeAndFold(MetalBackend &backend) {
   for (const uint32_t foldRows : {1U, 2U, 3U}) {
     MetalBuffer folded = zeroBuf(backend, cellBytes, "m2-folded");
     CommandGraph g;
-    ops::Mamba2::addFold(g, cellB[2], tapeB[2], folded, foldRows, layers, strides, shape);
+    ops::Mamba2::addFold(g, cellB[2], tapeB[2], folded, foldRows, layers, strides, shape, strides.recurrentLayerBytes,
+                         false);
+    // The coded fold holds what ops::StateCodec makes of the exact one.
+    model::GdnStateLayout coded = layout;
+    coded.cachedCodes = true;
+    const uint64_t codesBytes = coded.cachedRecurrentBytes();
+    MetalBuffer foldedCodes = zeroBuf(backend, coded.cachedCellBytes(), "m2-folded-codes");
+    MetalBuffer quantized = zeroBuf(backend, codesBytes, "m2-quantized");
+    ops::Mamba2::addFold(g, cellB[2], tapeB[2], foldedCodes, foldRows, layers, strides, shape,
+                         coded.cachedRecurrentLayerBytes());
+    ops::StateCodec::addQuantize(
+        g, backend.view(folded, strides.convolutionStateBytes, uint64_t{layers} * strides.recurrentLayerBytes),
+        quantized, coded.codecShape());
     runGraph(backend, g);
+    const auto *codesCell = static_cast<const uint8_t *>(foldedCodes.contents());
+    require(std::memcmp(codesCell, folded.contents(), strides.convolutionStateBytes) == 0,
+            "a Mamba-2 coded fold stores another convolution state than an exact one");
+    require(std::memcmp(codesCell + strides.convolutionStateBytes, quantized.contents(), codesBytes) == 0,
+            "a Mamba-2 fold's codes are not the state codec's");
     const auto *fBase = static_cast<const uint8_t *>(folded.contents());
     for (uint32_t ly = 0; ly < layers; ++ly) {
       CpuMamba2State expected = cpuCommitted[2][ly];
@@ -1304,10 +1322,12 @@ void testSyntheticEndToEndRuntime(MetalBackend *device, std::optional<MixedBits>
   loaded.target = model::loadNemotronHWeights(backend, layout, std::ref(loader));
   loaded.manifestFingerprintSha256 = "synthetic";
 
-  // Verify ModelFactory::stateLayout preserves cachedCodes=false even when caller passes cachedCodes=true!
+  // Cached states hold the state's codes, or with --cached-states exact its FP32 values.
   const model::CompositeStateLayout stateLayout = loaded.stateLayout(ops::GdnStateFormat::Float32, true);
-  require(!stateLayout.target.cachedCodes && stateLayout.target.format == ops::GdnStateFormat::Float32,
-          "Nemotron-H stateLayout must keep exact FP32 cached states");
+  const model::CompositeStateLayout exactLayout = loaded.stateLayout(ops::GdnStateFormat::Float32, false);
+  require(stateLayout.target.cachedCodes && !exactLayout.target.cachedCodes &&
+              3 * stateLayout.target.cachedRecurrentBytes() < exactLayout.target.cachedRecurrentBytes(),
+          "Nemotron-H's cached states are not its Mamba-2 states' codes");
 
   // Run draftless model::Runtime: prefill 5 tokens + 3 consecutive decode steps!
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);

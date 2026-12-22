@@ -74,9 +74,13 @@ public:
 
   // Folds the first `rows` rows of a lane's step, on the tape of the cell it
   // wrote, across `layers` Mamba-2 layers from that cell's `stateIn` into
-  // `stateOut` (cached cell, exact FP32).
+  // `stateOut`, a cached cell: its recurrent layers, codesLayerBytes apart,
+  // hold the codes ops::StateCodec makes of that state or, without `codes`,
+  // the FP32 state as it is.
   static void addFold(metal::CommandGraph &graph, const metal::MetalBuffer &stateIn, const metal::MetalBuffer &tape,
-                      const metal::MetalBuffer &stateOut, uint32_t rows, uint32_t layers, const GdnStateStrides &strides, const Mamba2Shape &shape);
+                      const metal::MetalBuffer &stateOut, uint32_t rows, uint32_t layers,
+                      const GdnStateStrides &strides, const Mamba2Shape &shape, uint64_t codesLayerBytes,
+                      bool codes = true);
 
   // Grouped RMSNorm over `rows` gated FP32 rows of `y` into bf16 `hidden`.
   static void addGroupNorm(metal::CommandGraph &graph, const metal::MetalBuffer &y, const metal::MetalBuffer &norm,

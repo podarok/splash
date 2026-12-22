@@ -1,6 +1,7 @@
 #include "ops/Mamba2.hpp"
 
 #include "metal/abi/Mamba2.h"
+#include "metal/abi/StateCodec.h"
 #include "ops/BufferExtent.hpp"
 
 #include <stdexcept>
@@ -102,22 +103,27 @@ void Mamba2::addDecode(metal::CommandGraph &graph, const metal::MetalBuffer &pac
 }
 
 void Mamba2::addFold(metal::CommandGraph &graph, const metal::MetalBuffer &stateIn, const metal::MetalBuffer &tape,
-                     const metal::MetalBuffer &stateOut, uint32_t rows, uint32_t layers, const GdnStateStrides &strides, const Mamba2Shape &shape) {
+                     const metal::MetalBuffer &stateOut, uint32_t rows, uint32_t layers,
+                     const GdnStateStrides &strides, const Mamba2Shape &shape, uint64_t codesLayerBytes, bool codes) {
   const std::string suffix(requireCompiled(shape));
-  if (!layers || rows > SPLASH_TARGET_VERIFY_ROWS) throw std::invalid_argument("invalid Mamba-2 fold");
+  const uint64_t storedBytes = codes ? state_codec_layer_bytes(shape.innerSize(), shape.stateDimension)
+                                     : uint64_t{shape.innerSize()} * shape.stateDimension * sizeof(float);
+  if (!layers || rows > SPLASH_TARGET_VERIFY_ROWS || codesLayerBytes < storedBytes)
+    throw std::invalid_argument("invalid Mamba-2 fold");
   if (strides.format != GdnStateFormat::Float32) throw std::invalid_argument("Mamba-2 state requires FP32");
-  const uint64_t cellBytes = strides.convolutionStateBytes + uint64_t{layers} * strides.recurrentLayerBytes;
-  requireBytes(stateIn, cellBytes, "Mamba-2 fold state in");
-  requireBytes(stateOut, cellBytes, "Mamba-2 fold state out");
+  requireBytes(stateIn, strides.convolutionStateBytes + uint64_t{layers} * strides.recurrentLayerBytes,
+               "Mamba-2 fold state in");
+  requireBytes(stateOut, strides.convolutionStateBytes + uint64_t{layers - 1} * codesLayerBytes + storedBytes,
+               "Mamba-2 fold state out");
   requireBytes(tape, uint64_t{layers} * mamba2TapeLayerBytes(shape), "Mamba-2 fold tape");
   const GDNFoldParams params{strides.convolutionLayerBytes,
                              strides.recurrentLayerBytes,
                              strides.convolutionStateBytes,
-                             strides.recurrentLayerBytes,
+                             codesLayerBytes,
                              rows,
                              0u};
-  graph.add("fold_mamba2_" + suffix, {stateIn, tape, stateOut}, params, {shape.heads, layers, 1},
-            {kMamba2HeadThreads, 1, 1});
+  graph.add((codes ? "fold_mamba2_" : "fold_mamba2_exact_") + suffix, {stateIn, tape, stateOut}, params,
+            {shape.heads, layers, 1}, {kMamba2HeadThreads, 1, 1});
 }
 
 void Mamba2::addGroupNorm(metal::CommandGraph &graph, const metal::MetalBuffer &y, const metal::MetalBuffer &norm,

@@ -96,7 +96,7 @@ void requireNemotronHLayout(const NemotronHLayout &layout) {
       mambaLayers + attnLayers + moeLayers != layout.layers || !mambaLayers || !attnLayers || !moeLayers ||
       mamba.compiledSuffix().empty() || layout.packedGdnWidth != mamba.packedWidth() ||
       layout.convolutionDimension != mamba.convolutionDimension() || !kv.valid() || !state.valid() ||
-      state.cachedCodes || layout.attentionWidth != layout.attentionQueryHeads * layout.attentionHeadDimension ||
+      layout.attentionWidth != layout.attentionQueryHeads * layout.attentionHeadDimension ||
       layout.packedFullWidth !=
           layout.attentionWidth + 2 * layout.attentionKvHeads * layout.attentionHeadDimension ||
       layout.attentionGate || layout.attentionSinks || layout.rotaryPairs != 0 ||

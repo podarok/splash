@@ -6,6 +6,7 @@
 // Splash's GDN decode state layout (adapted from PR #771's Mamba-2 design).
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/lane_table.h"
+#include "metal/kernels/common/state_codec.h"
 
 namespace {
 
@@ -103,10 +104,33 @@ inline void mamba2_load_state(device const bfloat *conv_in, device const float *
   }
 }
 
-template <uint Groups, uint Heads, uint P, uint N, uint ConvDim>
-inline void mamba2_store_state(device bfloat *conv_out, device float *state_out, uint head, uint group_idx, uint tid,
-                               uint sg, uint lane, uint ring_pos, threadgroup const Mamba2HeadShared<P, N> &shared,
+// Stores a head's codes and scales as a cached state holds a layer
+// (ops::StateCodec), bit for bit those state_quantize makes of its values.
+template <uint Heads, uint P, uint N>
+inline void mamba2_store_codes(device uchar *layer_out, uint head, uint sg, uint lane,
                                thread const float (&s)[P / 4][N / 32]) {
+  constexpr uint Columns = N / 32u;
+  constexpr uint BlockLanes = SPLASH_STATE_CODEC_BLOCK / Columns;
+  static_assert(Columns == 4u, "a lane codes its four columns at once");
+  static_assert(N % SPLASH_STATE_CODEC_BLOCK == 0u, "a state row is whole blocks");
+  device bfloat *scales = reinterpret_cast<device bfloat *>(layer_out + state_codec_scales_offset(Heads * P, N));
+  for (uint r = 0; r < P / 4u; ++r) {
+    const uint row = head * P + sg * (P / 4u) + r;
+    const float4 four = float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+    uint amax = max(max(state_codec_magnitude(four.x), state_codec_magnitude(four.y)),
+                    max(state_codec_magnitude(four.z), state_codec_magnitude(four.w)));
+    for (ushort distance = 1; distance < BlockLanes; distance *= 2) amax = max(amax, simd_shuffle_xor(amax, distance));
+    const bfloat scale = state_codec_scale(amax);
+    const float wide = float(scale);
+    *reinterpret_cast<device char4 *>(layer_out + ulong(row) * N + lane * Columns) =
+        char4(state_code(four.x, wide), state_code(four.y, wide), state_code(four.z, wide), state_code(four.w, wide));
+    if (lane % BlockLanes == 0u) scales[ulong(row) * (N / SPLASH_STATE_CODEC_BLOCK) + lane / BlockLanes] = scale;
+  }
+}
+
+template <uint Groups, uint Heads, uint P, uint N, uint ConvDim>
+inline void mamba2_store_convolution(device bfloat *conv_out, uint head, uint group_idx, uint tid, uint ring_pos,
+                                     threadgroup const Mamba2HeadShared<P, N> &shared) {
   constexpr uint Inner = Heads * P;
   constexpr uint HeadsPerGroup = Heads / Groups;
   constexpr uint BOffset = Inner;
@@ -121,6 +145,13 @@ inline void mamba2_store_state(device bfloat *conv_out, device float *state_out,
       row[COffset + group_idx * N + tid] = shared.bc_hist[src][N + tid];
     }
   }
+}
+
+template <uint Groups, uint Heads, uint P, uint N, uint ConvDim>
+inline void mamba2_store_state(device bfloat *conv_out, device float *state_out, uint head, uint group_idx, uint tid,
+                               uint sg, uint lane, uint ring_pos, threadgroup const Mamba2HeadShared<P, N> &shared,
+                               thread const float (&s)[P / 4][N / 32]) {
+  mamba2_store_convolution<Groups, Heads, P, N, ConvDim>(conv_out, head, group_idx, tid, ring_pos, shared);
   device float *head_state = state_out + ulong(head) * P * N;
   for (uint r = 0; r < P / 4u; ++r) {
     const uint p = sg * (P / 4u) + r;
@@ -340,9 +371,10 @@ inline void mamba2_decode_impl(device const bfloat *packed, device const float *
 }
 
 // Folds the first `params.rows` rows of a lane's step tape into a cached
-// state cell (for decode-time prefix cache capture).
+// state cell (for decode-time prefix cache capture), its recurrent state as
+// codes or, `Exact`, as it is.
 // Grid: {Heads, mamba_layers, 1}, threads: {128, 1, 1}.
-template <uint Groups, uint Heads, uint P, uint N, uint ConvDim>
+template <uint Groups, uint Heads, uint P, uint N, uint ConvDim, bool Exact>
 inline void mamba2_fold_impl(device const uchar *cell_in, device const uchar *tape, device uchar *cell_out,
                              constant GDNFoldParams &params, uint head, uint layer, uint lane, uint sg,
                              threadgroup Mamba2HeadShared<P, N> &shared) {
@@ -357,7 +389,6 @@ inline void mamba2_fold_impl(device const uchar *cell_in, device const uchar *ta
   device const bfloat *conv_in = reinterpret_cast<device const bfloat *>(cell_in + conv_off);
   device const float *state_in = reinterpret_cast<device const float *>(cell_in + rec_in_off);
   device bfloat *conv_out = reinterpret_cast<device bfloat *>(cell_out + conv_off);
-  device float *state_out = reinterpret_cast<device float *>(cell_out + rec_out_off);
 
   float s[P / 4][N / 32];
   mamba2_load_state<Groups, Heads, P, N, ConvDim>(conv_in, state_in, head, group_idx, tid, sg, lane, shared, s);
@@ -369,8 +400,14 @@ inline void mamba2_fold_impl(device const uchar *cell_in, device const uchar *ta
       tape + layer_tape, mask, head, group_idx, tid, sg, lane, 0u, shared, s);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  mamba2_store_state<Groups, Heads, P, N, ConvDim>(conv_out, state_out, head, group_idx, tid, sg, lane, ring_pos,
-                                                   shared, s);
+  if (Exact) {
+    mamba2_store_state<Groups, Heads, P, N, ConvDim>(conv_out,
+                                                     reinterpret_cast<device float *>(cell_out + rec_out_off), head,
+                                                     group_idx, tid, sg, lane, ring_pos, shared, s);
+  } else {
+    mamba2_store_convolution<Groups, Heads, P, N, ConvDim>(conv_out, head, group_idx, tid, ring_pos, shared);
+    mamba2_store_codes<Heads, P, N>(cell_out + rec_out_off, head, sg, lane, s);
+  }
 }
 
 // Grouped RMSNorm over gated FP32 Mamba-2 outputs -> bf16 rows for out_proj.
@@ -439,8 +476,17 @@ inline void mamba2_group_norm_impl(device const float *y, device const float *we
       uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],                           \
       uint sg [[simdgroup_index_in_threadgroup]]) {                                                                    \
     threadgroup Mamba2HeadShared<P, N> shared;                                                                         \
-    mamba2_fold_impl<Groups, Heads, P, N, ConvDim>(cell_in, tape, cell_out, params, group.x, group.y, lane, sg,        \
-                                                   shared);                                                            \
+    mamba2_fold_impl<Groups, Heads, P, N, ConvDim, false>(cell_in, tape, cell_out, params, group.x, group.y, lane, sg, \
+                                                          shared);                                                     \
+  }                                                                                                                    \
+  kernel void fold_mamba2_exact_##Suffix(                                                                              \
+      device const uchar *cell_in [[buffer(0)]], device const uchar *tape [[buffer(1)]],                               \
+      device uchar *cell_out [[buffer(2)]], constant GDNFoldParams &params [[buffer(3)]],                              \
+      uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],                           \
+      uint sg [[simdgroup_index_in_threadgroup]]) {                                                                    \
+    threadgroup Mamba2HeadShared<P, N> shared;                                                                         \
+    mamba2_fold_impl<Groups, Heads, P, N, ConvDim, true>(cell_in, tape, cell_out, params, group.x, group.y, lane, sg,  \
+                                                         shared);                                                      \
   }                                                                                                                    \
   kernel void mamba2_group_norm_##Suffix(                                                                              \
       device const float *y [[buffer(0)]], device const float *weights [[buffer(1)]],                                  \

@@ -4,6 +4,7 @@
 #include "ops/Mamba2.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/RowCopy.hpp"
+#include "ops/StateCodec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,8 +21,8 @@ NemotronHTarget::NemotronHTarget(const NemotronHWeights &weights, const QwenTarg
   requireLayers(weights_.layers.size(), weights_.layout.attentionLayerCount());
   requireSharedAttention();
   requireDraftRows(false, false);
-  if (geometry_.stateLayout.format != ops::GdnStateFormat::Float32 || geometry_.stateLayout.cachedCodes)
-    throw std::invalid_argument("Nemotron-H requires exact FP32 Mamba-2 state");
+  if (geometry_.stateLayout.format != ops::GdnStateFormat::Float32)
+    throw std::invalid_argument("Nemotron-H requires FP32 Mamba-2 state");
   if (weights_.mtp) mtp_.emplace(backend, weights_, geometry_, operators);
 }
 
@@ -76,7 +77,8 @@ void NemotronHTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuf
   if (mtp_) mtp_->addStateCopy(graph, buffers.auxiliaryOut, buffers.foldAuxiliary);
   if (!geometry_.stateLayout.layers) return;
   ops::Mamba2::addFold(graph, buffers.state, buffers.gdnTape, buffers.fold, rows,
-                       geometry_.stateLayout.layers, geometry_.stateLayout.strides(), geometry_.mamba2Shape());
+                       geometry_.stateLayout.layers, geometry_.stateLayout.strides(), geometry_.mamba2Shape(),
+                       geometry_.stateLayout.cachedRecurrentLayerBytes(), geometry_.stateLayout.cachedCodes);
 }
 
 void NemotronHTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
@@ -130,11 +132,20 @@ void NemotronHTarget::addMamba2Layer(PrefillStep &step, const NemotronHMamba2Wei
                            b.laneRows, step.rows, layer, geometry_.stateLayout.strides(), shape);
   } else {
     const uint32_t convDim = shape.convolutionDimension();
-    const uint32_t recRows = shape.heads * shape.headDimension;
-    const uint32_t recColsU16 = shape.stateDimension * 2; // FP32 state copied as 2x uint16
+    // One layer's cached form of the running state: its codes, or its bytes.
+    ops::StateCodecShape codec = geometry_.stateLayout.codecShape();
+    codec.layers = 1;
+    const auto store = [&](const metal::MetalBuffer &state, const metal::MetalBuffer &cached) {
+      if (geometry_.stateLayout.cachedCodes)
+        ops::StateCodec::addQuantize(step.graph, state, cached, codec);
+      else
+        ops::StateCodec::addCopy(step.graph, state, cached, codec);
+    };
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       // Split prefill at mid-sequence state capture boundaries so each
-      // capture receives the exact conv + recurrent state at its row.
+      // capture receives the conv + recurrent state at its row. The scan
+      // loads a head's state before it stores it, so a segment continues the
+      // lane's own recurrent state in place.
       std::vector<const QwenTargetStateCapture *> sortedCaptures;
       sortedCaptures.reserve(sequence.stateCaptures.size());
       for (const QwenTargetStateCapture &capture : sequence.stateCaptures) sortedCaptures.push_back(&capture);
@@ -154,10 +165,11 @@ void NemotronHTarget::addMamba2Layer(PrefillStep &step, const NemotronHMamba2Wei
         if (capture->row <= segStart || capture->row > sequence.rows)
           throw std::invalid_argument("invalid Nemotron-H prefill state capture row");
         ops::Mamba2::addPrefill(step.graph, b.gdnPacked, mixer.mamba,
-                                {convIn, recIn, capture->convolution[layer], capture->recurrent[layer]}, b.recurrent,
-                                sequence.rowBegin + segStart, capture->row - segStart, shape);
+                                {convIn, recIn, capture->convolution[layer], sequence.recurrentOut[layer]},
+                                b.recurrent, sequence.rowBegin + segStart, capture->row - segStart, shape);
+        store(sequence.recurrentOut[layer], capture->recurrent[layer]);
         convIn = capture->convolution[layer];
-        recIn = capture->recurrent[layer];
+        recIn = sequence.recurrentOut[layer];
         segStart = capture->row;
       }
 
@@ -168,13 +180,9 @@ void NemotronHTarget::addMamba2Layer(PrefillStep &step, const NemotronHMamba2Wei
       if (endCapture) {
         ops::RowCopy::add(step.graph, sequence.convolutionOut[layer], {0, convDim, 0},
                           endCapture->convolution[layer], {0, convDim, 0}, kGdnConvolutionTaps - 1, convDim);
-        ops::RowCopy::add(step.graph, sequence.recurrentOut[layer], {0, recColsU16, 0},
-                          endCapture->recurrent[layer], {0, recColsU16, 0}, recRows, recColsU16);
+        store(sequence.recurrentOut[layer], endCapture->recurrent[layer]);
       }
-      if (!sequence.endCodes.empty()) {
-        ops::RowCopy::add(step.graph, sequence.recurrentOut[layer], {0, recColsU16, 0}, sequence.endCodes[layer],
-                          {0, recColsU16, 0}, recRows, recColsU16);
-      }
+      if (!sequence.endCodes.empty()) store(sequence.recurrentOut[layer], sequence.endCodes[layer]);
     }
   }
 

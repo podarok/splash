@@ -426,7 +426,6 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .recurrentRows = gdnHeadDimension,
             .recurrentColumns = mamba2StateDimension ? mamba2StateDimension : gdnHeadDimension,
             .auxiliaryBytes = pleHistoryBytes() + indexerPendingBytes(),
-            .cachedCodes = !mamba2StateDimension,
             .mamba2 = mamba2StateDimension != 0};
   }
   bool operator==(const QwenHybridLayout &) const = default;
