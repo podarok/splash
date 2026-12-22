@@ -9,10 +9,10 @@
 // With --write <path> it also leaves the INT8 shard at <path> for
 // run_mtp_dump.py, which reads it with dev/tools/mtp_shard.py.
 
+#include "Bfloat16.hpp"
 #include "HostKvPages.hpp"
 #include "TestChecks.hpp"
 #include "metal/abi/KvExtent.h"
-#include "model/Bfloat16.hpp"
 #include "model/MtpDump.hpp"
 
 #include <algorithm>
@@ -92,8 +92,8 @@ void store(test::HostKvPages &pages, const kv::Layout &whole, uint32_t layer, ui
         spans[SPLASH_KV_KEYS][key] = static_cast<std::byte>(static_cast<int8_t>(k));
         spans[SPLASH_KV_VALUES][value] = static_cast<std::byte>(static_cast<int8_t>(v));
       } else {
-        const uint16_t kb = model::roundBfloat16(static_cast<float>(k) * keyScale(head));
-        const uint16_t vb = model::roundBfloat16(static_cast<float>(v) * valueScale(head));
+        const uint16_t kb = roundBfloat16(static_cast<float>(k) * keyScale(head));
+        const uint16_t vb = roundBfloat16(static_cast<float>(v) * valueScale(head));
         std::memcpy(spans[SPLASH_KV_KEYS].data() + key * 2, &kb, 2);
         std::memcpy(spans[SPLASH_KV_VALUES].data() + value * 2, &vb, 2);
       }
@@ -106,8 +106,8 @@ std::vector<uint16_t> expectedKv(const kv::Layout &whole, uint32_t layer, uint32
   std::vector<uint16_t> result;
   for (uint32_t head = 0; head < l.kvHeads; ++head)
     for (uint32_t d = 0; d < l.headDimension; ++d)
-      result.push_back(keys ? model::roundBfloat16(static_cast<float>(keyCode(layer, position, head, d)) * keyScale(head))
-                            : model::roundBfloat16(static_cast<float>(valueCode(layer, position, head, d)) *
+      result.push_back(keys ? roundBfloat16(static_cast<float>(keyCode(layer, position, head, d)) * keyScale(head))
+                            : roundBfloat16(static_cast<float>(valueCode(layer, position, head, d)) *
                                                    valueScale(head)));
   return result;
 }
@@ -146,7 +146,7 @@ void writeShard(const std::filesystem::path &path, kv::Format format) {
     std::vector<uint16_t> hidden;
     std::vector<float> logits;
     for (uint32_t r = 0; r < rows; ++r) {
-      for (uint32_t i = 0; i < kHidden; ++i) hidden.push_back(model::roundBfloat16(hiddenValue(first + r, i)));
+      for (uint32_t i = 0; i < kHidden; ++i) hidden.push_back(roundBfloat16(hiddenValue(first + r, i)));
       for (uint32_t t = 0; t < kVocabulary; ++t) logits.push_back(logitValue(first + r, t));
     }
     model::writeMtpDumpRows(shard, pages, whole, tables, first, rows, hidden.data(), logits.data(), kVocabulary);
@@ -195,7 +195,7 @@ void checkShard(const std::filesystem::path &path, kv::Format format) {
     };
     const uint64_t hidden = field(kHidden, 2);
     for (uint32_t i = 0; i < kHidden; ++i)
-      require(at<uint16_t>(bytes, hidden + 2 * i) == model::roundBfloat16(hiddenValue(p, i)), "hidden as written");
+      require(at<uint16_t>(bytes, hidden + 2 * i) == roundBfloat16(hiddenValue(p, i)), "hidden as written");
     for (const auto [layer, keys] : {std::pair{kSlidingLayer, true}, std::pair{kSlidingLayer, false},
                                      std::pair{kFullLayer, true}, std::pair{kFullLayer, false}}) {
       const std::vector<uint16_t> expected = expectedKv(whole, layer, p, keys);
@@ -350,7 +350,7 @@ void writeHiddenShard(const std::filesystem::path &path) {
   const auto batch = [&](uint32_t first, uint32_t rows) {
     std::vector<uint16_t> hidden;
     for (uint32_t r = 0; r < rows; ++r)
-      for (uint32_t i = 0; i < kHidden; ++i) hidden.push_back(model::roundBfloat16(hiddenValue(first + r, i)));
+      for (uint32_t i = 0; i < kHidden; ++i) hidden.push_back(roundBfloat16(hiddenValue(first + r, i)));
     model::writeMtpDumpHidden(shard, first, rows, hidden.data());
   };
   batch(0, 64);
@@ -379,7 +379,7 @@ void checkHiddenShard(const std::filesystem::path &path) {
   for (size_t index = 0; index < kListed.size(); ++index)
     for (uint32_t i = 0; i < kHidden; ++i)
       require(at<uint16_t>(bytes, data + (index * kHidden + i) * 2) ==
-                  model::roundBfloat16(hiddenValue(kListed[index], i)),
+                  roundBfloat16(hiddenValue(kListed[index], i)),
               "the hidden row of listed position " + std::to_string(kListed[index]));
 }
 

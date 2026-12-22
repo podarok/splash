@@ -15,6 +15,7 @@
 #include "TestChecks.hpp"
 #include "metal/abi/KvExtent.h"
 #include "model/Gemma4.hpp"
+#include "model/Gemma4Mtp.hpp"
 #include "model/RopeScaling.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/PagedAttention.hpp"
@@ -456,7 +457,7 @@ std::vector<std::string> checkKernels(kv::Format format) {
         const std::array chunk{ops::PagedAttention::chunkParams(history, rows, stride, pages)};
         const ops::AttentionPlan plan = ops::PagedAttention::plan(
             chunk, 16, layout, ops::kApple10Attention, activations,
-            ops::PagedAttention::workspace(4096, 16, layout), isFull ? full : sliding);
+            ops::PagedAttention::workspace(4096, 16, layout), ops::StepKind::Prefill, isFull ? full : sliding);
         const std::string suffix = isFull ? "_kv2_g8_d512_view" : "_kv8_g2_w1023";
         const bool mayScoreInt8 = format == kv::Format::Int8 && activations == ops::Int8Activations::On;
         const bool scoresInt8 = mayScoreInt8 && plan.splitPipeline() == "attention_q8q_split" + suffix;
@@ -524,6 +525,22 @@ int main(int argc, char **argv) {
   }
   run("store -> commit -> read through the view (bf16, int8; 8 x 256 commit refused)", checkStoreCommitRead);
   run("proportional RoPE frequencies", checkProportionalRope);
+  run("the MTP drafter rotates its queries by the target's tables", [] {
+    constexpr model::Gemma4Layout target;
+    const auto sliding = target.attentionGeometry(0), full = target.attentionGeometry(target.layers - 1);
+    std::vector<float> slidingTable(sliding.rotaryPairs), fullTable(full.rotatedPairs);
+    model::rotaryInverseFrequencies(sliding.rotaryTheta, sliding.rotaryPairs, {}, slidingTable);
+    model::proportionalInverseFrequencies(full.rotaryTheta, full.rotaryPairs, full.rotatedPairs, {}, fullTable);
+    require(model::gemma4MtpInverseFrequencies(sliding, false) == slidingTable,
+            "the drafter's sliding table is not the target's");
+    require(model::gemma4MtpInverseFrequencies(full, true) == fullTable, "the drafter's full table is not the target's");
+    std::vector<float> fp32Pow(sliding.rotaryPairs);
+    model::proportionalInverseFrequencies(sliding.rotaryTheta, sliding.rotaryPairs, sliding.rotaryPairs, {}, fp32Pow);
+    uint32_t moved = 0;
+    for (uint32_t pair = 0; pair < sliding.rotaryPairs; ++pair) moved += fp32Pow[pair] != slidingTable[pair];
+    std::cout << "sliding pairs whose fp32 pow frequency is not the target's: " << moved << " of "
+              << sliding.rotaryPairs << '\n';
+  });
   if (argc > 1) {
     run("every kernel named is in the metallib's list", [&] {
       std::ifstream list(argv[1]);
@@ -534,10 +551,8 @@ int main(int argc, char **argv) {
         for (std::string word; words >> word;) listed.insert(word.front() == '_' ? word.substr(1) : word);
       }
       for (const char *extra : {"rope_build_tables_p128", "rope_build_tree_tables_p128",
-                                "attention_bf16_split_kv2_g8_d512_view_p4", "attention_reduce_kv2_g8_d512_view_p4",
                                 "attention_reduce_kv8_g2_w1023_table16", "attention_reduce_kv2_g8_d512_view_table16",
-                                "attention_q8q_split_kv8_g2_w1023", "attention_q8_split_kv2_g8_d512_view_p4",
-                                "attention_q8q_split_kv2_g8_d512_view_p4"})
+                                "attention_q8q_split_kv8_g2_w1023", "attention_q8q_split_kv2_g8_d512_view"})
         kernels.push_back(extra);
       for (const std::string &kernel : std::set(kernels.begin(), kernels.end()))
         require(listed.count(kernel), kernel + " is not in the metallib");

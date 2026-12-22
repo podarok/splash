@@ -292,7 +292,7 @@ std::vector<uint16_t> checkAttention(metal::MetalBackend &backend, const Geometr
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
     contents<SplashLaneRows>(layoutRows)[lane] = {lane * rows, rows};
     sequences.push_back(ops::PagedAttention::chunkParams(histories[lane], rows, stride, uint32_t(data.pages[lane].size())));
-    attended.push_back({data.layer, data.tables[lane]});
+    attended.push_back({data.layer, {}});
     for (uint32_t row = 0; row < rows; ++row)
       for (uint32_t head = 0; head < kQueryHeads; ++head)
         for (uint32_t d = 0; d < g.headDimension; ++d)
@@ -303,7 +303,8 @@ std::vector<uint16_t> checkAttention(metal::MetalBackend &backend, const Geometr
   }
   const ops::AttentionPlan plan = ops::PagedAttention::plan(
       sequences, kQueryHeads, data.layout, test::attentionRow(int8Queries ? 1U : ops::kNever), ops::Int8Activations::On,
-      ops::PagedAttention::workspace(data.lanes * ops::kAttentionSequenceSplits, kQueryHeads, data.layout), g.variant());
+      ops::PagedAttention::workspace(data.lanes * ops::kAttentionSequenceSplits, kQueryHeads, data.layout),
+      ops::StepKind::Prefill, g.variant());
   const std::string f = format == kv::Format::Int8 ? "q8" : "bf16";
   const std::string window = g.windowTokens ? "_w" + std::to_string(g.windowTokens) : "";
   require(!plan.sinks && plan.splitPipeline() == "attention_" + (int8Queries ? std::string("q8q") : f) + "_split" +
@@ -313,8 +314,10 @@ std::vector<uint16_t> checkAttention(metal::MetalBackend &backend, const Geometr
   const metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes);
   const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
   metal::CommandGraph graph;
-  ops::PagedAttention::addAttention(graph, plan, queries, partials, statistics, sequences, attended,
-                                    {layoutRows, data.lanes * rows}, {{}, output});
+  const ops::AttentionRows attentionRows{layoutRows, data.lanes * rows};
+  if (plan.stepSplits()) ops::PagedAttention::addStepSplits(graph, plan, attentionRows);
+  ops::PagedAttention::addAttention(graph, plan, queries, partials, statistics, sequences,
+                                    ops::laneTable({data.tables}), attended, attentionRows, {{}, output});
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   std::string what = std::string(g.name) + " " + std::string(kv::formatName(format)) +
                      (int8Queries ? " INT8 queries" : "") + " rows " + std::to_string(rows) + " histories";
@@ -420,18 +423,20 @@ void checkQuest(metal::MetalBackend &backend, kv::Format format, uint32_t histor
   contents<SplashLaneRows>(layoutRows)[0] = {0, 1};
   const std::vector<kv::ChunkedPrefillParams> sequences{ops::PagedAttention::chunkParams(
       (selected - 1) * kPageTokens + (visible - (pages - 1) * kPageTokens) - 1, 1, stride, selected)};
-  const std::vector<ops::AttentionHistory> attended{{data.layer, chosen}};
+  const std::vector<ops::AttentionHistory> attended{{data.layer, {}}};
+  const ops::LaneTable chosenTable = ops::laneTable({std::span(&chosen, 1)});
   const ops::AttentionPlan plan = ops::PagedAttention::plan(
       sequences, kQueryHeads, data.layout, test::attentionRow(ops::kNever), ops::Int8Activations::On,
-      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, kQueryHeads, data.layout), g.variant());
+      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, kQueryHeads, data.layout),
+      ops::StepKind::Decode, g.variant());
   const metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes);
   const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
   require(ops::QuestPages::serves(data.layout, kQueryHeads), "Quest pages refuse the full layer's view");
   metal::CommandGraph graph;
   ops::QuestPages::addBounds(graph, format, data.tables[0], entries, summaries, params);
   ops::QuestPages::addSelect(graph, queries, summaries, keys, data.tables[0], chosen, params);
-  ops::PagedAttention::addAttention(graph, plan, queries, partials, statistics, sequences, attended, {layoutRows, 1},
-                                    {{}, output});
+  ops::PagedAttention::addAttention(graph, plan, queries, partials, statistics, sequences, chosenTable, attended,
+                                    {layoutRows, 1}, {{}, output});
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   const std::string what = "quest " + std::string(kv::formatName(format)) + " history " + std::to_string(history) +
                            " selected " + std::to_string(selected) + " of " + std::to_string(pages) + " place " +
@@ -524,19 +529,20 @@ void checkQuest(metal::MetalBackend &backend, kv::Format format, uint32_t histor
     return times[2] * 1e6 / 20;
   };
   const std::vector<kv::ChunkedPrefillParams> whole{ops::PagedAttention::chunkParams(history, 1, stride, pages)};
-  const std::vector<ops::AttentionHistory> every{{data.layer, data.tables[0]}};
+  const std::vector<ops::AttentionHistory> every{{data.layer, {}}};
   const ops::AttentionPlan densePlan = ops::PagedAttention::plan(
       whole, kQueryHeads, data.layout, test::attentionRow(ops::kNever), ops::Int8Activations::On,
-      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, kQueryHeads, data.layout), g.variant());
+      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, kQueryHeads, data.layout),
+      ops::StepKind::Decode, g.variant());
   const metal::MetalBuffer densePartials = poisoned(backend, densePlan.workspace().partialsBytes);
   const metal::MetalBuffer denseStatistics = poisoned(backend, densePlan.workspace().statisticsBytes);
   metal::CommandGraph dense, sparse;
   for (uint32_t copy = 0; copy < 20; ++copy) {
-    ops::PagedAttention::addAttention(dense, densePlan, queries, densePartials, denseStatistics, whole, every,
-                                      {layoutRows, 1}, {{}, output});
+    ops::PagedAttention::addAttention(dense, densePlan, queries, densePartials, denseStatistics, whole,
+                                      ops::laneTable({data.tables}), every, {layoutRows, 1}, {{}, output});
     ops::QuestPages::addSelect(sparse, queries, summaries, keys, data.tables[0], chosen, params);
-    ops::PagedAttention::addAttention(sparse, plan, queries, partials, statistics, sequences, attended, {layoutRows, 1},
-                                      {{}, output});
+    ops::PagedAttention::addAttention(sparse, plan, queries, partials, statistics, sequences, chosenTable, attended,
+                                      {layoutRows, 1}, {{}, output});
   }
   const double denseMicroseconds = median(dense), sparseMicroseconds = median(sparse);
   std::cout << what << ": summaries exact, bounds within " << largest << ", selection as the host, attention within "
@@ -611,8 +617,8 @@ std::vector<std::byte> checkPrepare(metal::MetalBackend &backend, const Geometry
   metal::CommandGraph graph;
   SplashKvLayer layer = pool.layer(0);
   layer.offset |= place;
-  ops::PagedAttention::addProjection(graph, packed, queryNorm, keyNorm, ropeCos, ropeSin, queries, layer, tables,
-                                     sequences, {layoutRows, lanes * rows}, kQueryHeads, layout, g.variant());
+  ops::PagedAttention::addProjection(graph, packed, queryNorm, keyNorm, ropeCos, ropeSin, queries, layer,
+                                     ops::laneTable({tables}), sequences, {layoutRows, lanes * rows}, kQueryHeads, layout, g.variant());
   const std::string kernel = ops::PagedAttention::projectionKernel(kQueryHeads, layout, g.variant(), true);
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
               kernel == std::string("attention_") + (int8 ? "q8" : "bf16") + "_qkv" + g.suffix() + "_f32",
@@ -760,7 +766,7 @@ void checkCommit(metal::MetalBackend &backend, const Geometry &g, kv::Format for
   const metal::MetalBuffer pathBuffer = zeroed(backend, sizeof(paths));
   std::memcpy(pathBuffer.contents(), paths.data(), sizeof(paths));
   metal::CommandGraph graph;
-  ops::PagedAttention::addPathCommit(graph, layout, 2, pool.extentPages(), tables, committed, laneRows, pathBuffer);
+  ops::PagedAttention::addPathCommit(graph, layout, 2, pool.extentPages(), ops::laneTable({tables}), committed, laneRows, pathBuffer);
   const std::string kernel = ops::PagedAttention::pathCommitKernel(layout);
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
               kernel == std::string("attention_") + (int8 ? "q8" : "bf16") + "_commit" +
