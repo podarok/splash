@@ -161,6 +161,7 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all] [--mtp-depth DEPTH]"
+      " [--experts-per-token N]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -317,6 +318,25 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   return exit;
 }
 
+// serve-native's --experts-per-token N, taken out of argv before the engine
+// reads its options; 0 without one. model::servedExperts checks the count.
+uint32_t takeExpertsPerToken(int &argc, char **argv) {
+  uint32_t experts = 0;
+  int kept = 0;
+  for (int index = 0; index < argc; ++index) {
+    if (std::string_view(argv[index]) != "--experts-per-token") {
+      argv[kept++] = argv[index];
+      continue;
+    }
+    const std::string_view value = index + 1 < argc ? argv[++index] : "";
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), experts);
+    if (error != std::errc() || end != value.data() + value.size() || !experts)
+      throw engine::UsageError("--experts-per-token requires a positive integer");
+  }
+  argc = kept;
+  return experts;
+}
+
 // serve-native. Its transport is the server's pipes, open before the command
 // line is read, so that every start that fails before Ready tells the server
 // why (refuseStart), and a start whose server has gone stops: the input's end
@@ -331,7 +351,16 @@ int serveNative(int argc, char **argv) {
 
   std::unique_ptr<engine::ServingRuntime> runtime;
   try {
-    const engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
+    const uint32_t experts = takeExpertsPerToken(argc, argv);
+    engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
+    if (experts) {
+      try {
+        arguments.model = model::servedExperts(std::move(arguments.model), experts);
+      } catch (const std::invalid_argument &error) {
+        throw engine::UsageError(error.what());
+      }
+      logLine("Routed experts: ", experts, " a token");
+    }
     pressureMonitor.emplace(transport.controlNotifier());
     engine::StartupRetryWindow recovery(supervision::kStartRetryWindow);
     bool reportedRecoveryWait = false;

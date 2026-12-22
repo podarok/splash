@@ -194,6 +194,9 @@ struct QwenTargetDimensions {
   // silu(gate) * up).
   uint32_t experts = 0;
   uint32_t expertsPerToken = 0;
+  // The routed experts a token takes as served where a start asks for fewer
+  // than the model's own (servedExperts); 0 for its own.
+  uint32_t servedExpertsPerToken = 0;
   uint32_t expertIntermediateSize = 0;
   ops::MoeRouter moeRouter = ops::MoeRouter::Softmax;
   uint32_t sharedExpertSlices = 1;
@@ -290,7 +293,7 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr ops::MoeShape moeBlockShape() const noexcept {
     return {.hiddenSize = hiddenSize,
             .experts = experts,
-            .expertsPerToken = expertsPerToken,
+            .expertsPerToken = servedExpertsPerToken ? servedExpertsPerToken : expertsPerToken,
             .expertIntermediateSize = expertIntermediateSize,
             .router = moeRouter,
             .sharedSlices = sharedExpertSlices,

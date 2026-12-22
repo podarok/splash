@@ -1739,6 +1739,16 @@ ModelDescriptor withMtpHead(ModelDescriptor model, const std::filesystem::path &
   return model;
 }
 
+ModelDescriptor servedExperts(ModelDescriptor model, uint32_t expertsPerToken) {
+  if (!expertsPerToken) return model;
+  auto *target = std::get_if<NemotronHLayout>(&model.target);
+  if (!target) throw std::invalid_argument("--experts-per-token takes a Nemotron-H target");
+  if (expertsPerToken > target->expertsPerToken)
+    throw std::invalid_argument("--experts-per-token: at most the model's " + std::to_string(target->expertsPerToken));
+  target->servedExpertsPerToken = expertsPerToken == target->expertsPerToken ? 0 : expertsPerToken;
+  return model;
+}
+
 std::vector<FamilyFacts> familyFacts() {
   std::vector<FamilyFacts> facts;
   forEachFamily([&](const auto &layout) {

@@ -191,6 +191,11 @@ LoadedModel loadModel(metal::MetalBackend &backend,
                  result.draft.files.end());
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
+  // Fewer served experts (servedExperts) compute other KV and states, and
+  // steps of other costs: a cache and costs of their own.
+  if (const uint32_t served = std::visit([](const auto &layout) { return layout.servedExpertsPerToken; },
+                                         result.descriptor.target))
+    records.push_back({.relativePath = "served-experts", .formats = std::to_string(served)});
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
   if (result.descriptor.lora)
     result.manifestFingerprintSha256 =

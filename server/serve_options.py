@@ -1321,6 +1321,21 @@ SERVE_OPTIONS = (
         needs="mtp_drafter",
     ),
     ServeOption(
+        "--experts-per-token",
+        "requests",
+        dict(
+            type=int,
+            choices=range(1, 7),
+            default=None,
+            metavar="N",
+            help="routed experts a Nemotron-H token takes, 1 to 6; fewer "
+            "decode faster and change its answers, and keep a persistent "
+            "cache of their own (default: the model's, 6)",
+        ),
+        engine=EngineArgument("--experts-per-token"),
+        needs="mtp_drafter",
+    ),
+    ServeOption(
         "--allow-idle-sleep",
         "requests",
         dict(

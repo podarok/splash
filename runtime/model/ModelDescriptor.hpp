@@ -169,6 +169,12 @@ inspectModelRoot(const std::filesystem::path &root);
 // checkpoint holds none (holdsMtpHead, read of its headers); a head it holds
 // in part is refused as its images are planned.
 [[nodiscard]] ModelDescriptor withMtpHead(ModelDescriptor model, const std::filesystem::path &root, uint32_t depth);
+// `model` routing `expertsPerToken` experts a token in its MoE blocks and its
+// MTP head's, the best of those it would take, their weights normalized over
+// them as over its own count (QwenTargetDimensions::servedExpertsPerToken).
+// As it is at 0 and at its own count. std::invalid_argument for a target
+// other than a Nemotron-H one and for more experts than its own count.
+[[nodiscard]] ModelDescriptor servedExperts(ModelDescriptor model, uint32_t expertsPerToken);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its
