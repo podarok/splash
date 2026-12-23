@@ -1020,25 +1020,14 @@ struct Runtime::Impl {
       if (model.expertStore()) {
         costLine.emplace(geometry.target.lanes, pricedClasses);
       } else {
-        // Whole-history layers of a geometry of their own run a tile's rows
-        // in that geometry's parts, each a pass over the history. A step's
-        // cost jumps where it takes a second part, inside a class of the
-        // projections' kernels (Gemma 4 26B-A4B on an 18-core M3 Pro, one
-        // lane at 4K: 37.0, 40.5, 45.1 and 48.7 ms at 3, 4, 5 and 8 rows), so
-        // the start measures both sides of it.
-        std::vector<uint32_t> starts = pricedClasses;
-        uint32_t passRows = 0;
-        if (geometry.target.twoAttentionGeometries()) {
-          passRows = kv::attentionPassRows(
-              geometry.target.fullAttentionQueryHeads / geometry.target.fullAttentionKvHeads,
-              geometry.target.fullAttentionHeadDimension);
-          if (const auto at = std::ranges::lower_bound(starts, passRows + 1); at == starts.end() || *at != passRows + 1)
-            starts.insert(at, passRows + 1);
-        }
-        stepCosts.emplace(geometry.target.lanes, starts, mostStepRows,
+        stepCosts.emplace(geometry.target.lanes, pricedClasses, mostStepRows,
                           geometry.target.ffnKind == QwenFfnKind::SparseMoe, operators.betweenRowClasses(trellis));
-        if (passRows)
-          stepCosts->setPassRows(passRows);
+        // Whole-history layers of a geometry of their own run a tile's rows
+        // in that geometry's parts, each a pass over the history.
+        if (geometry.target.twoAttentionGeometries())
+          stepCosts->setPassRows(kv::attentionPassRows(
+              geometry.target.fullAttentionQueryHeads / geometry.target.fullAttentionKvHeads,
+              geometry.target.fullAttentionHeadDimension));
         // Each measured width's measurement and level check fit the startup
         // runway's blocks from the decode warmup block
         // (Runtime::measureDecodeSteps, warmupDecodeBatch,
