@@ -533,7 +533,11 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
 uint32_t prefillWholeGroups(const KernelCalibration &calibration, uint32_t rows, uint32_t columns) noexcept {
   const uint32_t whole = gguf_prefill_most_whole_groups(rows);
   const uint64_t threadgroups = uint64_t{columns / GGUF_TILE_COLUMNS} * gguf_prefill_groups(rows, whole);
-  return threadgroups < uint64_t{kPrefillWholeFromThreadgroups} * calibration.cores ? 0 : whole;
+  static const uint32_t from = [] {   // EXPERIMENT (P84 B8)
+    const char *text = std::getenv("SPLASH_FORCE_WHOLE_FROM");
+    return text ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : kPrefillWholeFromThreadgroups;
+  }();
+  return threadgroups < uint64_t{from} * calibration.cores ? 0 : whole;
 }
 
 namespace {

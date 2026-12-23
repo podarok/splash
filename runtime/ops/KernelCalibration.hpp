@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <variant>
@@ -1107,7 +1108,20 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
             kApple10MessageGate, device.memoryBytesPerSecond};
-  return {cores, lanes, cores == kApple9ProCores ? kApple9ProProjection : kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
+  // EXPERIMENT (P84 B4 to B10), never for live: constants forced by the environment.
+  const auto force = [](const char *name, uint32_t &value) {
+    if (const char *text = std::getenv(name)) value = static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+  };
+  ProjectionCalibration projection = cores == kApple9ProCores ? kApple9ProProjection : kApple9Projection;
+  force("SPLASH_FORCE_PREFILL_DECODE_ROWS", projection.prefillDecodeTileRows);
+  if (std::getenv("SPLASH_FORCE_SHARED_STAGE")) projection.prefillSharedStage = kApple10Projection.prefillSharedStage;
+  if (std::getenv("SPLASH_FORCE_FUSED")) projection.prefillFused = true;
+  force("SPLASH_FORCE_PAGES_PER_SPLIT", attention.pagesPerSplit);
+  force("SPLASH_FORCE_RESIDENT", attention.denseDecodeTile.residentPerFourCores);
+  force("SPLASH_FORCE_SPLIT_NS", attention.denseDecodeTile.splitNs);
+  force("SPLASH_FORCE_PAGE_NS", attention.denseDecodeTile.pageNs);
+  force("SPLASH_FORCE_CORE_PAGE_NS", attention.denseDecodeTile.corePageNs);
+  return {cores, lanes, projection, cores <= kApple9SmallGpuCores || std::getenv("SPLASH_FORCE_SMALL_FLOAT") ? kApple9SmallFloatTile : kApple9FloatTile,
           kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, kApple9MessageGate,
           device.memoryBytesPerSecond};
 }
