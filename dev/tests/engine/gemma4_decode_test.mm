@@ -876,6 +876,26 @@ int runMtp(const char *metallib) {
                     packedTimes[2] * 1e3 / 20 / gemma.mtp->depth, graph.dispatches().size() / 20 / gemma.mtp->depth);
       }
       const std::vector<uint32_t> drafted = draft(chain);
+      // Quest pages (SPLASH_MTP_QUEST_PAGES) below SPLASH_MTP_QUEST_FROM:
+      // the dense read, its drafts and last logits bit for bit; from the
+      // start (FROM 0) past the window, the Quest read.
+      {
+        const std::vector<float> dense(chain.logits().begin(), chain.logits().end());
+        for (const char *from : {static_cast<const char *>(nullptr), "0"}) {
+          setenv("SPLASH_MTP_QUEST_PAGES", "4", 1);
+          if (from) setenv("SPLASH_MTP_QUEST_FROM", from, 1);
+          const model::Gemma4MtpChain quest(harness.backend(), *gemma.mtp, geometry, harness.operators());
+          unsetenv("SPLASH_MTP_QUEST_PAGES");
+          unsetenv("SPLASH_MTP_QUEST_FROM");
+          const std::vector<uint32_t> questDrafts = draft(quest);
+          const bool same = questDrafts == drafted &&
+                            std::memcmp(quest.logits().data(), dense.data(), dense.size() * sizeof(float)) == 0;
+          if (!from && !same) fail("Quest below its threshold drafts other tokens or logits than the dense read");
+          std::printf("MTP Quest 4 pages from %s at %llu: drafts and logits %s the dense read's\n",
+                      from ? from : "the default", static_cast<unsigned long long>(position),
+                      same ? "bit for bit" : "apart from");
+        }
+      }
       // As a cycle's draft part drafts it: a lane's slot of its own behind
       // another lane's chain, two steps into a buffer of the lane's.
       {
@@ -1020,15 +1040,21 @@ int runMtp(const char *metallib) {
   // without; its drafts and their acceptance alone may move.
   {
     const Request longer{novel(kWindow + 70, vocabulary, 23)};
-    const auto quest = [&](const char *pages) {
+    const auto quest = [&](const char *pages, const char *from) {
       if (pages) setenv("SPLASH_MTP_QUEST_PAGES", pages, 1);
+      if (from) setenv("SPLASH_MTP_QUEST_FROM", from, 1);
       Harness harness(metallib, tensors(seededDrafter), false, pages ? "-mtp-quest" : "-mtp-quest-off");
       const std::unique_ptr<model::Runtime> questRuntime = harness.runtime();
       unsetenv("SPLASH_MTP_QUEST_PAGES");
+      unsetenv("SPLASH_MTP_QUEST_FROM");
       return harness.decode(*questRuntime, longer, Rows::Chosen);
     };
-    const Decoded off = quest(nullptr), on = quest("4");
+    const Decoded off = quest(nullptr, nullptr), on = quest("4", "0"), below = quest("4", nullptr);
     if (on.tokens != off.tokens) fail("Quest on the drafter's read moved the decoded tokens");
+    // Below the default threshold (kMtpQuestFrom) the cycles are the dense read's.
+    if (below.tokens != off.tokens || below.proposed != off.proposed || below.accepted != off.accepted ||
+        below.cycles != off.cycles)
+      fail("Quest below its threshold decoded otherwise than without it");
     std::printf("MTP Quest 4 pages: %zu tokens as without (%s); drafts %u of %u accepted in %u cycles, without %u of "
                 "%u in %u\n",
                 on.tokens.size(), on.tokens == off.tokens ? "same" : "DIFFERENT", on.accepted, on.proposed, on.cycles,
