@@ -486,6 +486,37 @@ void headChainsLearn() {
   rejects([&] { acceptance.observe(kGreedy, 1, 2); }, "invalid head outcome", "more accepted than verified");
 }
 
+// A request's text scales the engine's rates: none before it observes, up on
+// text the head knows and down on text it does not, never past kMostRate,
+// while an average text stays at the engine's; and it follows a change of
+// text within a few half-lives.
+void headTextScalesTheRates() {
+  using splash::model::HeadText;
+  const std::vector<float> engine{0.74F, 0.76F, 0.76F};
+  const auto cycles = [&](HeadText &text, uint32_t count, uint32_t accepted) {
+    // The labels end at the first rejection.
+    for (uint32_t cycle = 0; cycle < count; ++cycle)
+      text.observe(std::span(engine).first(std::min<size_t>(accepted + 1, engine.size())), accepted);
+  };
+  HeadText fresh, code, prose, turned;
+  require(fresh.rate(0.74F) == 0.74F, "a text's estimate before any outcome is not the engine's");
+  cycles(code, 20, 3);
+  require(code.rate(0.74F) > 0.9F && code.rate(0.74F) <= HeadText::kMostRate, "a text the head knows is not rated up");
+  require(code.rate(0.99F) == 0.99F, "a text's cap lowered the engine's rate");
+  cycles(prose, 20, 0);
+  require(prose.rate(0.74F) < 0.25F, "a text the head misses is not rated down");
+  HeadText average;
+  for (uint32_t cycle = 0; cycle < 200; ++cycle) {
+    const std::vector<float> one{0.75F};
+    average.observe(one, cycle % 4 != 0);
+  }
+  require(std::fabs(average.rate(0.75F) - 0.75F) < 0.03F, "an average text moved its rates");
+  cycles(turned, 100, 3);
+  cycles(turned, 200, 0);
+  require(turned.rate(0.74F) < 0.4F, "a text's old outcomes outlive its change");
+  rejects([&] { fresh.observe(std::span(engine).first(1), 2); }, "invalid head outcome", "more accepted than verified");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2)
@@ -502,6 +533,7 @@ int main(int argc, char **argv) {
     greedyAndSampledLanesCountApart();
     outcomesOfCycles();
     headChainsLearn();
+    headTextScalesTheRates();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';
     return 1;

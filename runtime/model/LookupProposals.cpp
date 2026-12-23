@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 
 namespace splash::model {
 namespace {
@@ -183,6 +185,26 @@ void HeadAcceptance::observe(bool samples, uint32_t verified, uint32_t accepted)
     count.accepted += depth < accepted ? 1.0 : 0.0;
     count.labels += 1.0;
   }
+}
+
+float HeadText::rate(float engine) const {
+  const double text = (accepted_ + kPriorTokens) / (expected_ + kPriorTokens);
+  return std::min(static_cast<float>(engine * text), std::max(engine, kMostRate));
+}
+
+void HeadText::observe(std::span<const float> engine, uint32_t accepted) {
+  if (accepted > engine.size())
+    throw std::invalid_argument("invalid head outcome");
+  const double decay = std::exp2(-static_cast<double>(engine.size()) / kHalfLife);
+  accepted_ = accepted_ * decay + accepted;
+  expected_ *= decay;
+  for (const float rate : engine)
+    expected_ += rate;
+}
+
+bool headTextRequested() noexcept {
+  const char *value = std::getenv("SPLASH_MTP_TEXT_DEPTH");
+  return value && std::string_view(value) == "1";
 }
 
 LookupAgreement lookupAgreement(uint32_t token, uint32_t depth, std::span<const uint32_t> candidates) {
