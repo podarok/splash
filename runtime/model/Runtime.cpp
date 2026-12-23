@@ -482,6 +482,10 @@ struct Runtime::Impl {
     // counts, which its end reports.
     enum class HeadUse : uint8_t { None, Verified } headUse = HeadUse::None;
     HeadDraftCounts headCounts;
+    // EXPERIMENT (P84 A10): the cycle's match where the head could judge it, whether it did, and the last cycle's end.
+    uint32_t logMatch = 0;
+    bool logJudged = false;
+    AwakeClock::time_point logEnd{};
     // The organs' counts when it began (ops::OrganSet::counts), the begin's number, and whether another request
     // ran then; none without organs.
     std::vector<uint64_t> organStart;
@@ -3537,6 +3541,8 @@ struct Runtime::Impl {
       skipHead(entry, item, HeadDraftCounts::Other);
       return proposeForcedChain(lane, entry.grammarChain, depth);
     }
+    entry.logMatch = 0;
+    entry.logJudged = false;
     LaneProposals lookup = proposeLookup(entry, lane, depth);
     if (lookup.chain && entry.lookupLength < headLookupMatch && headDrafts(entry, item)) {
       entry.lookupChain.clear();
@@ -3544,9 +3550,15 @@ struct Runtime::Impl {
     }
     if (judges && lookup.chain && entry.lookupLength <= headJudgeMatch &&
         entry.constraint != ConstraintMode::TokenMask && headDrafts(entry, item)) {
-      lookup = judgeLookup(entry, item, lane, depth, std::move(lookup));
-      if (lookup.head)
-        return lookup;
+      // EXPERIMENT (P84 A10), not for upstream: with SPLASH_JUDGE_COIN the head judges half of them alone, by position.
+      static const bool coin = std::getenv("SPLASH_JUDGE_COIN") != nullptr;
+      entry.logMatch = entry.lookupLength;
+      entry.logJudged = !coin || (item.logicalPosition * 0x9e3779b97f4a7c15ULL) >> 63;
+      if (entry.logJudged) {
+        lookup = judgeLookup(entry, item, lane, depth, std::move(lookup));
+        if (lookup.head)
+          return lookup;
+      }
     }
     if (lookup.chain || !noDraft) {
       skipHead(entry, item, HeadDraftCounts::Lookup);
@@ -4169,6 +4181,30 @@ struct Runtime::Impl {
       verifyBudget->observe(observed);
     }
     const AwakeClock::duration learned = AwakeClock::now() - learning;
+    // EXPERIMENT (P84 A10), not for upstream: one line a lane and cycle, counts alone, to the file SPLASH_CYCLE_LOG
+    // names. The time is the host's from the end of the request's last cycle, so it holds the judge and its wait.
+    static std::FILE *const cycleLog = [] {
+      const char *path = std::getenv("SPLASH_CYCLE_LOG");
+      return path ? std::fopen(path, "a") : nullptr;
+    }();
+    if (cycleLog && commits) {
+      const auto now = AwakeClock::now();
+      for (uint32_t lane = 0; lane < items.size(); ++lane) {
+        const DecodeLaneResult &r = lanes[lane];
+        Request &entry = *r.request;
+        const bool head = entry.headUse == Request::HeadUse::Verified;
+        // `head`: the judge had a say (kind names the arm, not who drafted, for ec_cycle_log.py's coin).
+        const char *kind = entry.logMatch ? (entry.logJudged ? "head" : "lookup") : head ? "headalone" : "other";
+        if (entry.logEnd != AwakeClock::time_point{})
+          std::fprintf(cycleLog, "%llu,%zu,%s,%u,%zu,%u,%u,%u,%.3f,%llu,%u\n", static_cast<unsigned long long>(entry.id),
+                       items.size(), kind, entry.logMatch, entry.lookupChain.size(), r.rows.rows, r.retained,
+                       std::min(r.accepted, r.retained - 1),
+                       std::chrono::duration<double, std::milli>(now - entry.logEnd).count(),
+                       static_cast<unsigned long long>(items[lane].logicalPosition), r.maximumRetained);
+        entry.logEnd = now;
+      }
+      std::fflush(cycleLog);
+    }
 
     std::vector<ModelStepResult> results;
     results.reserve(items.size());
