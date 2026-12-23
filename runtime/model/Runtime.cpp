@@ -483,6 +483,7 @@ struct Runtime::Impl {
     enum class HeadUse : uint8_t { None, Verified } headUse = HeadUse::None;
     HeadDraftCounts headCounts;
     uint32_t matchLength = 0;  // EXPERIMENT (P84 A9): its cycle's lookup match, taken or not
+    bool shadowed = false;     // and whether the head drafts beside its lookup chain, for the log alone
     // The organs' counts when it began (ops::OrganSet::counts), the begin's number, and whether another request
     // ran then; none without organs.
     std::vector<uint64_t> organStart;
@@ -702,6 +703,7 @@ struct Runtime::Impl {
   LookupAcceptance lookupAcceptance;
   // A proposal head's chains' acceptance, which they teach alike.
   HeadAcceptance headAcceptance;
+  mutable MetalBuffer shadowTokens;  // EXPERIMENT (P84 A10)
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
@@ -1906,8 +1908,24 @@ struct Runtime::Impl {
                         std::span<const LaneProposals> proposals) {
     for (uint32_t lane = 0; lane < entries.size(); ++lane) {
       Request &entry = *entries[lane];
-      if (!proposals[lane].head)
+      if (!proposals[lane].head) {
+        if (entry.shadowed && entries.size() == 1) {  // EXPERIMENT (P84 A10)
+          const uint32_t steps = targetModel->headDraftDepth();
+          if (!shadowTokens)
+            shadowTokens = backend.allocateBuffer(16 * sizeof(uint32_t), metal::BufferStorage::Shared, "shadow-head");
+          static_cast<void>(targetModel->addHeadDraft(
+              graph, kvPages,
+              {.token = *entry.pendingToken,
+               .hidden = entry.headHidden,
+               .chunk = chunkParams(items[lane].logicalPosition - 1, 1, items[lane].pageTable),
+               .pageTables = synchronizedTables(entry, items[lane]).pages,
+               .slot = lane,
+               .tokens = shadowTokens,
+               .steps = steps,
+               .recent = entry.tokens}));
+        }
         continue;
+      }
       // A forced step's rows past its chain hold its anchor, which rows a chain may take as well.
       const ops::LaneRows rows = laneRows(lane);
       const uint32_t steps = std::min(rows.rows - 1, proposals[lane].chain);
@@ -3489,12 +3507,23 @@ struct Runtime::Impl {
     LaneProposals lookup = proposeLookup(entry, lane, depth);
     // EXPERIMENT (P84 A9), not for upstream: with SPLASH_LOOKUP_COIN the head drafts half of the cycles a match would
     // take, chosen by the lane's position, so that the two are compared on the same kind of cycle.
-    static const bool coin = std::getenv("SPLASH_LOOKUP_COIN") != nullptr;
+    // Its value is the longest match the coin is thrown for. With SPLASH_LOOKUP_SHADOW the head also drafts, for the
+    // log alone, in half of the cycles a lookup chain takes (encodeHeadChains), by another bit of the same hash.
+    static const uint32_t coin = [] {
+      const char *value = std::getenv("SPLASH_LOOKUP_COIN");
+      return value ? static_cast<uint32_t>(std::atoi(value)) : 0U;
+    }();
+    static const bool shadow = std::getenv("SPLASH_LOOKUP_SHADOW") != nullptr;
+    const uint64_t hash = item.logicalPosition * 0x9e3779b97f4a7c15ULL;
     entry.matchLength = lookup.chain ? entry.lookupLength : 0;
-    if (coin && lookup.chain && headDrafts(entry, item) &&
-        ((item.logicalPosition * 0x9e3779b97f4a7c15ULL) >> 63)) {
-      entry.lookupChain.clear();
-      lookup = {};
+    entry.shadowed = false;
+    if (lookup.chain && headDrafts(entry, item)) {
+      if (entry.matchLength <= coin && hash >> 63) {
+        entry.lookupChain.clear();
+        lookup = {};
+      } else {
+        entry.shadowed = shadow && (hash >> 62 & 1);
+      }
     }
     if (lookup.chain || !noDraft) {
       skipHead(entry, item, HeadDraftCounts::Lookup);
@@ -4129,10 +4158,26 @@ struct Runtime::Impl {
         const char *kind = entry.headUse == Request::HeadUse::Verified ? "head"
                            : !entry.lookupChain.empty()                ? "lookup"
                                                                        : "none";
-        std::fprintf(cycleLog, "%llu,%zu,%s,%u,%zu,%u,%u,%u,%.3f,%llu,%u\n", static_cast<unsigned long long>(entry.id),
+        // A shadowed cycle: how many of the head's tokens in order are the target's, how many of the lookup chain's,
+        // and how many first tokens the two chains share.
+        const bool shadowed = entry.shadowed && items.size() == 1 && shadowTokens;
+        uint32_t headRight = 0, lookupRight = 0, shared = 0;
+        if (shadowed) {
+          const uint32_t *head = contents<uint32_t>(shadowTokens, "shadow head"), *target = retainedTokens(r);
+          const uint32_t steps = targetModel->headDraftDepth();
+          while (headRight < std::min(steps, r.retained) && head[headRight] == target[headRight])
+            ++headRight;
+          while (lookupRight < std::min<size_t>(entry.lookupChain.size(), r.retained) &&
+                 entry.lookupChain[lookupRight] == target[lookupRight])
+            ++lookupRight;
+          while (shared < std::min<size_t>(entry.lookupChain.size(), steps) && head[shared] == entry.lookupChain[shared])
+            ++shared;
+        }
+        std::fprintf(cycleLog, "%llu,%zu,%s,%u,%zu,%u,%u,%u,%.3f,%llu,%u", static_cast<unsigned long long>(entry.id),
                      items.size(), kind, entry.matchLength, entry.lookupChain.size(),
                      r.rows.rows, r.retained, std::min(r.accepted, r.retained - 1), timing.gpuSeconds * 1000.0,
                      static_cast<unsigned long long>(items[lane].logicalPosition), r.maximumRetained);
+        std::fprintf(cycleLog, ",%d,%u,%u,%u\n", shadowed ? 1 : 0, headRight, lookupRight, shared);
       }
       std::fflush(cycleLog);
     }
