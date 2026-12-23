@@ -482,6 +482,7 @@ struct Runtime::Impl {
     // counts, which its end reports.
     enum class HeadUse : uint8_t { None, Verified } headUse = HeadUse::None;
     HeadDraftCounts headCounts;
+    uint32_t matchLength = 0;  // EXPERIMENT (P84 A9): its cycle's lookup match, taken or not
     // The organs' counts when it began (ops::OrganSet::counts), the begin's number, and whether another request
     // ran then; none without organs.
     std::vector<uint64_t> organStart;
@@ -3486,6 +3487,15 @@ struct Runtime::Impl {
       return proposeForcedChain(lane, entry.grammarChain, depth);
     }
     LaneProposals lookup = proposeLookup(entry, lane, depth);
+    // EXPERIMENT (P84 A9), not for upstream: with SPLASH_LOOKUP_COIN the head drafts half of the cycles a match would
+    // take, chosen by the lane's position, so that the two are compared on the same kind of cycle.
+    static const bool coin = std::getenv("SPLASH_LOOKUP_COIN") != nullptr;
+    entry.matchLength = lookup.chain ? entry.lookupLength : 0;
+    if (coin && lookup.chain && headDrafts(entry, item) &&
+        ((item.logicalPosition * 0x9e3779b97f4a7c15ULL) >> 63)) {
+      entry.lookupChain.clear();
+      lookup = {};
+    }
     if (lookup.chain || !noDraft) {
       skipHead(entry, item, HeadDraftCounts::Lookup);
       return lookup;
@@ -4107,6 +4117,25 @@ struct Runtime::Impl {
       verifyBudget->observe(observed);
     }
     const AwakeClock::duration learned = AwakeClock::now() - learning;
+    // EXPERIMENT (P84 A9), not for upstream: one line a lane and cycle, counts alone, to the file SPLASH_CYCLE_LOG names.
+    static std::FILE *const cycleLog = [] {
+      const char *path = std::getenv("SPLASH_CYCLE_LOG");
+      return path ? std::fopen(path, "a") : nullptr;
+    }();
+    if (cycleLog && commits) {
+      for (uint32_t lane = 0; lane < items.size(); ++lane) {
+        const DecodeLaneResult &r = lanes[lane];
+        const Request &entry = *r.request;
+        const char *kind = entry.headUse == Request::HeadUse::Verified ? "head"
+                           : !entry.lookupChain.empty()                ? "lookup"
+                                                                       : "none";
+        std::fprintf(cycleLog, "%llu,%zu,%s,%u,%zu,%u,%u,%u,%.3f,%llu,%u\n", static_cast<unsigned long long>(entry.id),
+                     items.size(), kind, entry.matchLength, entry.lookupChain.size(),
+                     r.rows.rows, r.retained, std::min(r.accepted, r.retained - 1), timing.gpuSeconds * 1000.0,
+                     static_cast<unsigned long long>(items[lane].logicalPosition), r.maximumRetained);
+      }
+      std::fflush(cycleLog);
+    }
 
     std::vector<ModelStepResult> results;
     results.reserve(items.size());
