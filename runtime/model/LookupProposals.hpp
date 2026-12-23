@@ -236,6 +236,31 @@ private:
   std::array<std::array<Count, LookupAcceptance::kDepthBuckets>, 2> counts_{};
 };
 
+// How a request's own head chains fare against the engine's rates
+// (HeadAcceptance), which every text shares: a head trained on some texts is
+// right on code far more often than on prose. The accepted tokens over those
+// the engine's rates expected of the same labels, from kPriorTokens expected
+// tokens that say the text is average, so that a few cycles tell a request's
+// text; older cycles count half after kHalfLife labels, as a request's text
+// changes. A rate is the engine's times this, at most kMostRate.
+class HeadText final {
+public:
+  static constexpr double kPriorTokens = 6.0;
+  static constexpr double kHalfLife = 96.0;
+  static constexpr float kMostRate = 0.98F;
+
+  [[nodiscard]] float rate(float engine) const;
+  // A cycle's outcome as HeadAcceptance::observe takes it, and the engine's
+  // rate at each verified token's depth before it learns from the cycle.
+  void observe(std::span<const float> engine, uint32_t accepted);
+
+private:
+  double accepted_ = 0.0, expected_ = 0.0;
+};
+// Whether a request's chains are sized by its own text (SPLASH_MTP_TEXT_DEPTH,
+// 1 for yes; unset, by the engine's rates alone).
+[[nodiscard]] bool headTextRequested() noexcept;
+
 // A lookup token's agreement with the draft's candidates at its depth: the
 // lane's candidates at each proposal position, SPLASH_DRAFT_CANDIDATES a
 // position, most likely first (ops::DraftSelectorBuffers::candidates).

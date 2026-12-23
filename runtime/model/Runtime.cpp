@@ -485,6 +485,8 @@ struct Runtime::Impl {
     // (QwenHeadDraftLane::siblingRow), no row of the chain.
     bool headSibling = false;
     HeadDraftCounts headCounts;
+    // How the head fares on its text (headTextDepth).
+    HeadText headText;
     // The organs' counts when it began (ops::OrganSet::counts), the begin's number, and whether another request
     // ran then; none without organs.
     std::vector<uint64_t> organStart;
@@ -704,6 +706,8 @@ struct Runtime::Impl {
   LookupAcceptance lookupAcceptance;
   // A proposal head's chains' acceptance, which they teach alike.
   HeadAcceptance headAcceptance;
+  // Whether a request's chains are estimated by its own text too (HeadText).
+  const bool headTextDepth = headTextRequested();
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
@@ -3521,7 +3525,7 @@ struct Runtime::Impl {
       if (head.empty())
         return lookup;
       entry.headUse = Request::HeadUse::Verified;
-      return proposeHead(lane, head, depth, samplingEnabled(entry));
+      return proposeHead(entry, lane, head, depth);
     }
 #endif
     if (!headDrafts(entry, item)) {
@@ -3529,16 +3533,16 @@ struct Runtime::Impl {
       return lookup;
     }
     entry.headUse = Request::HeadUse::Verified;
-    return proposeHead(lane, {}, depth, samplingEnabled(entry));
+    return proposeHead(entry, lane, {}, depth);
   }
 
   // A lane's head chain, at most `depth` tokens in its chain rows, each
-  // estimated at the one before it times its depth's rate (HeadAcceptance):
-  // `tokens`, or where none are given, the target's proposal head's chain,
+  // estimated at the one before it times its depth's rate (HeadAcceptance,
+  // for the entry's text where headTextDepth): `tokens`, or where none are given, the target's proposal head's chain,
   // which the cycle's draft part drafts (encodeHeadChains). The verify
   // accepts a token only where it is the target's own selection, as any
   // host chain's.
-  LaneProposals proposeHead(uint32_t lane, std::span<const uint32_t> tokens, uint32_t depth, bool samples) {
+  LaneProposals proposeHead(const Request &entry, uint32_t lane, std::span<const uint32_t> tokens, uint32_t depth) {
     const bool drafts = tokens.empty();
     const auto chain = static_cast<uint32_t>(
         std::min<size_t>({drafts ? targetModel->headDraftDepth() : tokens.size(), depth, SPLASH_TREE_CHAIN_TOKENS}));
@@ -3546,8 +3550,10 @@ struct Runtime::Impl {
                 contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"));
     LaneProposals proposals{chain, false, {}, drafts};
     float chance = 1.0F;
-    for (uint32_t at = 0; at < chain; ++at)
-      proposals.chances.push_back(chance *= headAcceptance.rate(samples, at));
+    for (uint32_t at = 0; at < chain; ++at) {
+      const float rate = headAcceptance.rate(samplingEnabled(entry), at);
+      proposals.chances.push_back(chance *= headTextDepth ? entry.headText.rate(rate) : rate);
+    }
     return proposals;
   }
 
@@ -4091,6 +4097,12 @@ struct Runtime::Impl {
           if (!kept)
             break;
           ++accepted;
+        }
+        if (headTextDepth) {
+          std::vector<float> rates;
+          for (uint32_t depth = 0; depth < verified; ++depth)
+            rates.push_back(headAcceptance.rate(samplingEnabled(entry), depth));
+          entry.headText.observe(rates, accepted);
         }
         headAcceptance.observe(samplingEnabled(entry), verified, accepted);
         continue;
