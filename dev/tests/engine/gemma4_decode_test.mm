@@ -1014,6 +1014,26 @@ int runMtp(const char *metallib) {
     fail("no drafted token was accepted: " + std::to_string(decoded.accepted) + " of " + std::to_string(decoded.proposed));
   std::printf("MTP drafts: %u of %u accepted, %zu tokens in %u cycles\n", decoded.accepted, decoded.proposed,
               decoded.tokens.size(), decoded.cycles);
+  // Quest on the drafter's full-layer read (SPLASH_MTP_QUEST_PAGES): the
+  // seeded drafter, whose attention moves its drafts, after a prompt past
+  // the window (37 pages, 7 of them read), decodes the tokens it decodes
+  // without; its drafts and their acceptance alone may move.
+  {
+    const Request longer{novel(kWindow + 70, vocabulary, 23)};
+    const auto quest = [&](const char *pages) {
+      if (pages) setenv("SPLASH_MTP_QUEST_PAGES", pages, 1);
+      Harness harness(metallib, tensors(seededDrafter), false, pages ? "-mtp-quest" : "-mtp-quest-off");
+      const std::unique_ptr<model::Runtime> questRuntime = harness.runtime();
+      unsetenv("SPLASH_MTP_QUEST_PAGES");
+      return harness.decode(*questRuntime, longer, Rows::Chosen);
+    };
+    const Decoded off = quest(nullptr), on = quest("4");
+    if (on.tokens != off.tokens) fail("Quest on the drafter's read moved the decoded tokens");
+    std::printf("MTP Quest 4 pages: %zu tokens as without (%s); drafts %u of %u accepted in %u cycles, without %u of "
+                "%u in %u\n",
+                on.tokens.size(), on.tokens == off.tokens ? "same" : "DIFFERENT", on.accepted, on.proposed, on.cycles,
+                off.accepted, off.proposed, off.cycles);
+  }
   // Its counts: each cycle drafted a chain in its command or names why
   // not, each chain was verified, the drafts accepted by depth are the
   // cycle's own, and the tokens are the cycles' and their accepted drafts',
