@@ -1,6 +1,7 @@
 #include "ops/Gemma4Ffn.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/VerifyTree.h"
 #include "ops/BufferExtent.hpp"
 
 #include <algorithm>
@@ -180,20 +181,40 @@ void Gemma4Ffn::addMtpOutput(metal::CommandGraph &graph, const metal::MetalBuffe
 
 void Gemma4Ffn::addArgmax(metal::CommandGraph &graph, const metal::MetalBuffer &logits, uint32_t values,
                           const metal::MetalBuffer &groupValues, const metal::MetalBuffer &groupIndices,
-                          const metal::MetalBuffer &token, const metal::MetalBuffer &indexTokens) {
+                          const metal::MetalBuffer &token, const metal::MetalBuffer &indexTokens,
+                          const metal::MetalBuffer &runnerUp) {
   if (!values) throw std::invalid_argument("an argmax of no values");
+  const uint64_t kept = runnerUp ? 2 : 1;
   requireBytes(logits, uint64_t{values} * sizeof(float), "argmax logits");
-  requireBytes(groupValues, kArgmaxGroups * sizeof(float), "argmax group values");
-  requireBytes(groupIndices, kArgmaxGroups * sizeof(uint32_t), "argmax group indices");
+  requireBytes(groupValues, kept * kArgmaxGroups * sizeof(float), "argmax group values");
+  requireBytes(groupIndices, kept * kArgmaxGroups * sizeof(uint32_t), "argmax group indices");
   requireBytes(token, sizeof(uint32_t), "argmax token");
   const bool mapped = static_cast<bool>(indexTokens);
   if (mapped) requireBytes(indexTokens, uint64_t{values} * sizeof(uint32_t), "argmax index tokens");
   const Gemma4ArgmaxParams params{values, (values + kArgmaxGroups - 1) / kArgmaxGroups, kArgmaxGroups, mapped};
   // Unmapped, the logits stand in for the map the kernel binds but never reads.
+  if (runnerUp) {
+    requireBytes(runnerUp, sizeof(Gemma4RunnerUp), "argmax runner-up");
+    graph.add("gemma4_top2_partial", {logits, groupValues, groupIndices, mapped ? indexTokens : logits}, params,
+              {kArgmaxGroups, 1, 1}, {GEMMA4_FFN_THREADS, 1, 1});
+    graph.add("gemma4_top2_final", {groupValues, groupIndices, token, runnerUp}, params, {1, 1, 1},
+              {GEMMA4_FFN_THREADS, 1, 1});
+    return;
+  }
   graph.add("gemma4_argmax_partial", {logits, groupValues, groupIndices, mapped ? indexTokens : logits}, params,
             {kArgmaxGroups, 1, 1}, {GEMMA4_FFN_THREADS, 1, 1});
   graph.add("gemma4_argmax_final", {groupValues, groupIndices, token}, params, {1, 1, 1},
             {GEMMA4_FFN_THREADS, 1, 1});
+}
+
+void Gemma4Ffn::addMtpSibling(metal::CommandGraph &graph, const metal::MetalBuffer &runnersUp, uint32_t steps,
+                              const metal::MetalBuffer &token, const metal::MetalBuffer &treeRow) {
+  if (!steps || steps + 2 > SPLASH_TARGET_VERIFY_ROWS)
+    throw std::invalid_argument("an MTP sibling row follows a chain that leaves it a verify row");
+  requireBytes(runnersUp, uint64_t{steps} * sizeof(Gemma4RunnerUp), "MTP runners-up");
+  requireBytes(token, sizeof(uint32_t), "MTP sibling token");
+  requireBytes(treeRow, sizeof(SplashTreeRow), "MTP sibling tree row");
+  graph.add("gemma4_mtp_sibling", {runnersUp, token, treeRow}, Gemma4SiblingParams{steps, {}}, {1, 1, 1}, {1, 1, 1});
 }
 
 } // namespace splash::ops

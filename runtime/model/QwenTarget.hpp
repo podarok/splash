@@ -436,7 +436,9 @@ struct QwenPrefillLayers final {
 // in its own); `steps` tokens into `tokens`, a buffer of as many, or where
 // that is empty, the head's own depth of them into the head's own buffers.
 // `recent`, the lane's tokens before `token`, choose a narrowed head's use
-// (Gemma4MtpChain::narrow).
+// (Gemma4MtpChain::narrow). With a sibling's row, the second choice of the
+// step the head was least sure of goes to the verify input's row after its
+// chain: its token to `siblingToken`, its tree row to `siblingRow`.
 struct QwenHeadDraftLane final {
   uint32_t token = 0;
   std::span<const uint16_t> hidden;
@@ -446,6 +448,7 @@ struct QwenHeadDraftLane final {
   metal::MetalBuffer tokens{};
   uint32_t steps = 0;
   std::span<const uint32_t> recent;
+  metal::MetalBuffer siblingToken{}, siblingRow{};
 };
 
 struct QwenVerifyInput final {
@@ -649,6 +652,8 @@ public:
   // `graph`, which write its tokens into the lane's buffer, and whether they
   // draft over a keep-list's narrowed head.
   [[nodiscard]] virtual uint32_t headDraftDepth() const noexcept { return 0; }
+  // Whether its chains take a sibling's row (QwenHeadDraftLane::siblingRow).
+  [[nodiscard]] virtual bool headDraftSibling() const noexcept { return false; }
   // The organs its head's rows pass (--organ, ops::OrganSet); none for most targets.
   [[nodiscard]] virtual const ops::OrganSet *organs() const noexcept { return nullptr; }
   // The final RMS norm its head reads the last layer's rows through, which an ec_dump's hidden-only rows take alone

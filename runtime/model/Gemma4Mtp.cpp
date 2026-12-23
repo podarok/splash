@@ -293,6 +293,8 @@ uint32_t mtpQuestPagesRequested() noexcept { return environmentNumber("SPLASH_MT
 
 uint32_t mtpQuestFromRequested() noexcept { return environmentNumber("SPLASH_MTP_QUEST_FROM", kMtpQuestFrom); }
 
+bool mtpSiblingRequested() noexcept { return environmentNumber("SPLASH_MTP_SIBLING", 0) != 0; }
+
 Gemma4MtpChain::QuestStep Gemma4MtpChain::addQuestBounds(metal::CommandGraph &graph,
                                                          std::span<const SplashKvLayer> kv,
                                                          const QwenHeadDraftLane &lane) const {
@@ -390,8 +392,10 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
   dense_ = bf16(hidden, "mtp dense output");
   logits_ = shared(uint64_t{rows} * weights.headRows * sizeof(float), "mtp logits");
   hidden_ = bf16(target, "mtp hidden");
-  groupValues_ = shared(ops::Gemma4Ffn::kArgmaxGroups * sizeof(float), "mtp argmax values");
-  groupIndices_ = shared(ops::Gemma4Ffn::kArgmaxGroups * sizeof(uint32_t), "mtp argmax indices");
+  // Twice the groups' of an argmax: one that keeps the runner-up too.
+  groupValues_ = shared(2 * ops::Gemma4Ffn::kArgmaxGroups * sizeof(float), "mtp argmax values");
+  groupIndices_ = shared(2 * ops::Gemma4Ffn::kArgmaxGroups * sizeof(uint32_t), "mtp argmax indices");
+  runnersUp_ = shared(uint64_t{weights.depth} * sizeof(Gemma4RunnerUp), "mtp runners-up");
   laneRows_ = shared(sizeof(ops::LaneRows), "mtp lane rows");
   *static_cast<ops::LaneRows *>(laneRows_.contents()) = {0, 1};
   for (uint32_t lane = 0; lane < std::max(geometry.lanes, 1U); ++lane)
@@ -473,11 +477,15 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
     ops::Normalization::addRms(graph, residual_, weights_.finalNorm, normalized_, hidden, 1);
     linear_.addProjection(graph, normalized_, head, logits_, 1, scratch_);
     ops::Gemma4Ffn::addArgmax(graph, logits_, logitRows_, groupValues_, groupIndices_, token(step + 1),
-                              narrowed ? weights_.narrowTokens : metal::MetalBuffer{});
+                              narrowed ? weights_.narrowTokens : metal::MetalBuffer{},
+                              lane.siblingToken ? backend_.view(runnersUp_, uint64_t{step} * sizeof(Gemma4RunnerUp),
+                                                                sizeof(Gemma4RunnerUp))
+                                                : metal::MetalBuffer{});
     if (step + 1 == steps) break;
     linear_.addProjection(graph, normalized_, weights_.postProjection, hidden_, 1, scratch_);
     ops::RowCopy::add(graph, hidden_, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
   }
+  if (lane.siblingToken) ops::Gemma4Ffn::addMtpSibling(graph, runnersUp_, steps, lane.siblingToken, lane.siblingRow);
   return narrowed;
 }
 

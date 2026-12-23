@@ -13,6 +13,7 @@
 // Weights W are a GGUF's F32 norms (the _f32 entry points) or bf16 (an MLX checkpoint's), both widened to fp32.
 #include "metal/abi/Gemma4Ffn.h"
 #include "metal/abi/KernelABI.h"
+#include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/gguf_embedding_formats.h"
 #include "metal/kernels/common/rms_inverse.h"
@@ -304,4 +305,104 @@ kernel void gemma4_argmax_final(device const float *values [[buffer(0)]], device
   gemma4_argmax_reduce(value, index, best_values, best_indices, thread_index, lane, simd_group);
   if (thread_index == 0)
     token[0] = index == ~0u ? 0 : index;
+}
+
+// A candidate into a thread's best two, in the order of gemma4_argmax_take.
+inline void gemma4_top2_take(thread float2 &value, thread uint2 &index, float other, uint other_index) {
+  float down = other;
+  uint down_index = other_index;
+  if (other > value.x || (other == value.x && other_index < index.x)) {
+    down = value.x;
+    down_index = index.x;
+    value.x = other;
+    index.x = other_index;
+  }
+  if (down > value.y || (down == value.y && down_index < index.y)) {
+    value.y = down;
+    index.y = down_index;
+  }
+}
+
+// A threadgroup's best two of its threads' best two, on thread 0: the best as
+// gemma4_argmax_reduce finds it, then the best of each thread's without it.
+inline void gemma4_top2_reduce(thread float2 &value, thread uint2 &index, threadgroup float *values,
+                               threadgroup uint *indices, uint thread_index, uint lane, uint simd_group) {
+  float best = value.x;
+  uint best_index = index.x;
+  gemma4_argmax_reduce(best, best_index, values, indices, thread_index, lane, simd_group);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (thread_index == 0)
+    indices[0] = best_index;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const bool own = index.x == indices[0];
+  float second = own ? value.y : value.x;
+  uint second_index = own ? index.y : index.x;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  gemma4_argmax_reduce(second, second_index, values, indices, thread_index, lane, simd_group);
+  value = float2(best, second);
+  index = uint2(best_index, second_index);
+}
+
+// gemma4_argmax_partial and _final keeping the second too: the groups' best
+// then second values and indices, 2 x groups of each; the final's token is the
+// argmax's, and its runner-up goes to `second` with the logits' margin.
+kernel void gemma4_top2_partial(device const float *logits [[buffer(0)]], device float2 *values [[buffer(1)]],
+                                device uint2 *indices [[buffer(2)]], device const uint *index_tokens [[buffer(3)]],
+                                constant Gemma4ArgmaxParams &p [[buffer(4)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint thread_index [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float best_values[GEMMA4_FFN_THREADS / 32];
+  threadgroup uint best_indices[GEMMA4_FFN_THREADS / 32];
+  float2 value(-INFINITY);
+  uint2 index(~0u);
+  const uint first = group * p.span, end = min(first + p.span, p.values);
+  for (uint i = first + thread_index; i < end; i += GEMMA4_FFN_THREADS)
+    gemma4_top2_take(value, index, logits[i], p.mapped ? index_tokens[i] : i);
+  gemma4_top2_reduce(value, index, best_values, best_indices, thread_index, lane, simd_group);
+  if (thread_index == 0) {
+    values[group] = value;
+    indices[group] = index;
+  }
+}
+
+kernel void gemma4_top2_final(device const float2 *values [[buffer(0)]], device const uint2 *indices [[buffer(1)]],
+                              device uint *token [[buffer(2)]], device Gemma4RunnerUp *second [[buffer(3)]],
+                              constant Gemma4ArgmaxParams &p [[buffer(4)]],
+                              uint thread_index [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float best_values[GEMMA4_FFN_THREADS / 32];
+  threadgroup uint best_indices[GEMMA4_FFN_THREADS / 32];
+  float2 value(-INFINITY);
+  uint2 index(~0u);
+  for (uint i = thread_index; i < p.groups; i += GEMMA4_FFN_THREADS) {
+    gemma4_top2_take(value, index, values[i].x, indices[i].x);
+    gemma4_top2_take(value, index, values[i].y, indices[i].y);
+  }
+  gemma4_top2_reduce(value, index, best_values, best_indices, thread_index, lane, simd_group);
+  if (thread_index == 0) {
+    const uint top = index.x == ~0u ? 0 : index.x;
+    token[0] = top;
+    // No second logit: the top again, which its chain's row takes first, at a margin no step loses to.
+    const bool none = index.y == ~0u;
+    second[0] = {none ? top : index.y, none ? FLT_MAX : value.x - value.y};
+  }
+}
+
+// A chain's sibling row (Gemma4SiblingParams): the runner-up of the step the
+// drafter was least sure of, the earliest among equal margins, a child of the
+// row before that step's.
+kernel void gemma4_mtp_sibling(device const Gemma4RunnerUp *seconds [[buffer(0)]], device uint *token [[buffer(1)]],
+                               device SplashTreeRow *tree [[buffer(2)]],
+                               constant Gemma4SiblingParams &p [[buffer(3)]], uint thread_index [[thread_position_in_grid]]) {
+  if (thread_index)
+    return;
+  uint step = 0;
+  for (uint other = 1; other < p.steps; ++other)
+    if (seconds[other].margin < seconds[step].margin)
+      step = other;
+  token[0] = seconds[step].token;
+  tree[0] = {((2u << step) - 1u) | (2u << p.steps), ushort(step), ushort(step + 1)};
 }

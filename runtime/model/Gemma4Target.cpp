@@ -173,6 +173,7 @@ public:
   }
 
   [[nodiscard]] uint32_t headDraftDepth() const noexcept override { return mtp_ ? weights_.mtp->depth : 0; }
+  [[nodiscard]] bool headDraftSibling() const noexcept override { return mtp_ && mtpSibling_; }
   [[nodiscard]] const ops::OrganSet *organs() const noexcept override { return weights_.organs.get(); }
   bool addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
                     const QwenHeadDraftLane &lane) const override {
@@ -333,6 +334,7 @@ private:
   // Each layer's gate | up (denseGateUp), where its pair fuses.
   std::vector<std::optional<ops::Projection>> gateUps_;
   std::optional<Gemma4MtpChain> mtp_;
+  const bool mtpSibling_ = mtpSiblingRequested();
 };
 
 } // namespace

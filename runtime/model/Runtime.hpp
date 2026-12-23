@@ -29,6 +29,9 @@ struct HeadDraftCounts final {
   // Its chains drafted, those of them over a keep-list's narrow head
   // (Gemma4MtpChain::narrow), and those verified.
   uint64_t drafted = 0, narrow = 0, verified = 0;
+  // Of its chains, those with a sibling's row (QwenHeadDraftLane), and the
+  // siblings the target accepted, which `accepted` leaves out.
+  uint64_t siblings = 0, siblingsAccepted = 0;
   std::array<uint64_t, kSkips> skipped{};
   std::array<uint64_t, 16> accepted{};
 

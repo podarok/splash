@@ -132,11 +132,17 @@ struct Gemma4Ffn final {
                            const NormWeights &norm, const metal::MetalBuffer &scalar, const metal::MetalBuffer &output,
                            uint32_t rows, uint32_t width);
   // The first index of the largest of `values` fp32 logits into token[0], through kArgmaxGroups values and indices;
-  // with `indexTokens`, `values` ascending U32s, the one at that index, ties going to the least.
+  // with `indexTokens`, `values` ascending U32s, the one at that index, ties going to the least. With `runnerUp`, the
+  // second largest too, a Gemma4RunnerUp, through twice the group values and indices.
   static constexpr uint32_t kArgmaxGroups = 256;
   static void addArgmax(metal::CommandGraph &graph, const metal::MetalBuffer &logits, uint32_t values,
                         const metal::MetalBuffer &groupValues, const metal::MetalBuffer &groupIndices,
-                        const metal::MetalBuffer &token, const metal::MetalBuffer &indexTokens = {});
+                        const metal::MetalBuffer &token, const metal::MetalBuffer &indexTokens = {},
+                        const metal::MetalBuffer &runnerUp = {});
+  // The sibling row of an MTP chain of `steps` steps (gemma4_mtp_sibling), whose runners-up lie in order in
+  // `runnersUp`: its token and its SplashTreeRow, each a view of the verify input's row after the chain's.
+  static void addMtpSibling(metal::CommandGraph &graph, const metal::MetalBuffer &runnersUp, uint32_t steps,
+                            const metal::MetalBuffer &token, const metal::MetalBuffer &treeRow);
 };
 
 } // namespace splash::ops

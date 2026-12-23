@@ -481,6 +481,9 @@ struct Runtime::Impl {
     // does where no lookup chain matches (proposeChain), and its head's
     // counts, which its end reports.
     enum class HeadUse : uint8_t { None, Verified } headUse = HeadUse::None;
+    // Whether that cycle's last row of its lane is the chain's sibling
+    // (QwenHeadDraftLane::siblingRow), no row of the chain.
+    bool headSibling = false;
     HeadDraftCounts headCounts;
     // The organs' counts when it began (ops::OrganSet::counts), the begin's number, and whether another request
     // ran then; none without organs.
@@ -1909,13 +1912,19 @@ struct Runtime::Impl {
         continue;
       // A forced step's rows past its chain hold its anchor, which rows a chain may take as well.
       const ops::LaneRows rows = laneRows(lane);
-      const uint32_t steps = std::min(rows.rows - 1, proposals[lane].chain);
+      const uint32_t steps = std::min(rows.rows - 1 - (entry.headSibling ? 1 : 0), proposals[lane].chain);
       if (!steps) {
         ++entry.headCounts.skipped[HeadDraftCounts::NoRows];
         entry.headUse = Request::HeadUse::None;
         continue;
       }
       const ModelBatchItem &item = items[lane];
+      // The lane's last row, past its chain's.
+      const auto sibling = [&](DecodeTensor tensor, uint64_t size) {
+        return entry.headSibling ? backend.view(decodeArena->all(tensor), (uint64_t{rows.first} + rows.rows - 1) * size, size)
+                                 : MetalBuffer{};
+      };
+      entry.headCounts.siblings += entry.headSibling;
       entry.headCounts.narrow += targetModel->addHeadDraft(
           graph, kvPages,
           {.token = *entry.pendingToken,
@@ -1926,7 +1935,9 @@ struct Runtime::Impl {
            .tokens = backend.view(decodeArena->all(DecodeTensor::InputTokens),
                                   (uint64_t{rows.first} + 1) * sizeof(uint32_t), steps * sizeof(uint32_t)),
            .steps = steps,
-           .recent = entry.tokens});
+           .recent = entry.tokens,
+           .siblingToken = sibling(DecodeTensor::InputTokens, sizeof(uint32_t)),
+           .siblingRow = sibling(DecodeTensor::TreeRows, sizeof(SplashTreeRow))});
       ++entry.headCounts.drafted;
     }
   }
@@ -3157,7 +3168,12 @@ struct Runtime::Impl {
   // tokens in the lane's tree are not its chain's. A forced step's rows left
   // over go to the lanes in order, up to its cap each, and hold the lane's
   // anchor, as every row does under skipDraft: rows to run, whatever they
-  // propose.
+  // propose. A proposal head's chain of any row takes one more past the
+  // step's where the target asks for it (QwenTarget::headDraftSibling), its
+  // sibling's, whose token and tree row its draft writes too; a constrained
+  // lane none, whose masks follow the host's chain, nor a forced step.
+  // ponytail: a sibling a chain whatever the step's costs say of the row; a
+  // rate of its own (HeadAcceptance) would let the choice drop it.
   uint32_t layOutPlainRows(std::span<Request *const> entries, std::span<const LaneProposals> proposals,
                            std::span<const uint32_t> depths, const ops::StepRows &step, float floor) {
     const auto width = static_cast<uint32_t>(entries.size());
@@ -3179,6 +3195,15 @@ struct Runtime::Impl {
       const uint32_t more = forcedStep ? std::min(step.laneCap - 1 - chains[lane], left) : 0;
       rows[lane] = 1 + chains[lane] + more;
       left -= more;
+    }
+    uint32_t laid = std::accumulate(rows.begin(), rows.end(), 0U);
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      Request &entry = laneEntry(entries, lane);
+      entry.headSibling = proposals[lane].head && targetModel->headDraftSibling() && !forcedStep && chains[lane] &&
+                          entry.constraint != ConstraintMode::TokenMask && rows[lane] < step.laneCap &&
+                          laid < mostStepRows;
+      rows[lane] += entry.headSibling;
+      laid += entry.headSibling;
     }
     auto *tokens = contents<uint32_t>(decodeArena->batchSlice(DecodeTensor::InputTokens, width), "verify input tokens");
     auto *tree = contents<SplashTreeRow>(decodeArena->batchSlice(DecodeTensor::TreeRows, width), "verify tree rows");
@@ -4057,7 +4082,8 @@ struct Runtime::Impl {
             contents<uint32_t>(decodeArena->all(DecodeTensor::InputTokens), "verify input tokens") +
             laneResult.rows.first + 1;
         const uint32_t *retained = retainedTokens(laneResult);
-        const uint32_t labelled = std::min(laneResult.rows.rows - 1, laneResult.retained);
+        const uint32_t labelled =
+            std::min(laneResult.rows.rows - 1 - (entry.headSibling ? 1 : 0), laneResult.retained);
         uint32_t verified = 0, accepted = 0;
         while (verified < labelled) {
           const bool kept = chain[verified] == retained[verified];
@@ -4170,10 +4196,15 @@ struct Runtime::Impl {
       const uint32_t verified = std::min(laneResult.rows.rows, laneResult.maximumRetained) - 1;
       if (entry.headUse == Request::HeadUse::Verified) {
         ++entry.headCounts.verified;
-        for (uint32_t depth = 0; depth < std::min<size_t>(accepted, entry.headCounts.accepted.size()); ++depth)
+        // A retained sibling, the lane's last row, ends its path: no token of the chain's.
+        const uint32_t sibling = entry.headSibling ? laneResult.retainedRows >> (laneResult.rows.rows - 1) & 1U : 0U;
+        entry.headCounts.siblingsAccepted += sibling;
+        for (uint32_t depth = 0; depth < std::min<size_t>(accepted - sibling, entry.headCounts.accepted.size());
+             ++depth)
           ++entry.headCounts.accepted[depth];
       }
       entry.headUse = Request::HeadUse::None;
+      entry.headSibling = false;
       results.push_back({entry.id,
                          0,
                          std::move(output),
@@ -4486,6 +4517,8 @@ void HeadDraftCounts::add(const HeadDraftCounts &other) {
   drafted += other.drafted;
   narrow += other.narrow;
   verified += other.verified;
+  siblings += other.siblings;
+  siblingsAccepted += other.siblingsAccepted;
   for (size_t at = 0; at < skipped.size(); ++at) skipped[at] += other.skipped[at];
   for (size_t at = 0; at < accepted.size(); ++at) accepted[at] += other.accepted[at];
 }
@@ -4504,6 +4537,7 @@ std::string HeadDraftCounts::describe(uint32_t depth) const {
        << " (lookup chain " << skipped[Lookup] << ", no rows " << skipped[NoRows] << ", constrained prefill "
        << skipped[ConstrainedPrefill] << ", first cycle " << skipped[FirstCycle] << ", other " << skipped[Other]
        << ")";
+  if (siblings) text << " · siblings " << siblings << " · siblings accepted " << siblingsAccepted;
   return text.str();
 }
 

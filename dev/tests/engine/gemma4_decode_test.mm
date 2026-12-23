@@ -207,6 +207,8 @@ struct Request final {
   // An ec_dump request's shard (RequestMtpDump) and its hidden-only positions.
   std::filesystem::path dump{};
   std::vector<uint32_t> dumpPositions{};
+  // Sampled from its one likeliest token: a sampled lane whose tokens are a greedy one's.
+  bool topOne = false;
   [[nodiscard]] bool constrained() const noexcept { return parity || admitsAll; }
 };
 
@@ -348,6 +350,7 @@ public:
       request.maxNewTokens = answer;
       request.flags = requests[lane].ignoreStops ? RequestIgnoreEndOfSequence : 0;
       request.thinkingBudget = requests[lane].thinking;
+      if (requests[lane].topOne) request.sampling = {.temperature = 0.7F, .topK = 1};
       if (requests[lane].constrained()) request.constraint = ConstraintMode::TokenMask;
       if (!requests[lane].dump.empty()) {
         request.flags |= RequestMtpDump;
@@ -1262,6 +1265,218 @@ int runMtp(const char *metallib) {
     if (other.tokens != decoded.tokens || other.cycles != decoded.cycles || other.accepted != decoded.accepted ||
         counts.accepted != fullCounts.accepted || counts.drafted != fullCounts.drafted || counts.narrow)
       fail("a keep-list without the context's tokens decodes otherwise than the full head, or over its narrow head");
+  }
+  // A chain's sibling (SPLASH_MTP_SIBLING): a drafter of the same bigrams
+  // that puts another token just above every second right one, so that its
+  // second choice is right where its margin is least, and its first elsewhere.
+  if (fullCounts.siblings || fullCounts.describe(4).find("sibling") != std::string::npos)
+    fail("a drafter not asked for siblings laid one");
+  std::vector<uint32_t> sequence = request.prompt;
+  sequence.insert(sequence.end(), decoded.tokens.begin(), decoded.tokens.end());
+  std::vector<std::vector<double>> planted(vocabulary, std::vector<double>(kDrafterHidden, 0.0));
+  for (size_t index = 0; index + 1 < sequence.size(); ++index) {
+    std::vector<double> input(kDrafterHidden);
+    double squares = 0.0;
+    for (uint32_t column = 0; column < kDrafterHidden; ++column) {
+      input[column] = bf16(base.embedding(sequence[index], column) * target.embeddingScale);
+      squares += input[column] * input[column];
+    }
+    const uint32_t right = sequence[index + 1], wrong = (right + 1) % vocabulary;
+    for (uint32_t column = 0; column < kDrafterHidden; ++column) {
+      const double unit = input[column] / std::sqrt(squares / kDrafterHidden) / 16.0;
+      planted[right][column] += unit;
+      if (right % 2) planted[wrong][column] += 1.05 * unit;
+    }
+  }
+  const Drafter second = drafter(
+      target, 91,
+      [&](const std::string &name, uint64_t row, uint64_t column) -> std::optional<double> {
+        if (name == drafterName("pre_projection")) return row == column ? 1.0 : 0.0;
+        if (name == drafterName("model.embed_tokens")) return bf16(planted[row][column]);
+        if (name.ends_with("post_attention_layernorm.weight") || name.ends_with("post_feedforward_layernorm.weight"))
+          return 0.0;
+        if (name == drafterName("model.norm.weight")) return 1.0;
+        return std::nullopt;
+      },
+      1.0);
+  std::vector<uint32_t> every(vocabulary);
+  std::iota(every.begin(), every.end(), 0U);
+  // A run's tokens are `plainly`'s, or part from them at a near tie.
+  const auto same = [&](const Decoded &run, const Decoded &plainly, const std::string &what) {
+    const auto parts = static_cast<size_t>(std::ranges::mismatch(plainly.tokens, run.tokens).in1 - plainly.tokens.begin());
+    if (parts < plainly.tokens.size() &&
+        !(parts < run.tokens.size() && plainly.logits[parts][plainly.tokens[parts]] -
+                                               plainly.logits[parts][run.tokens[parts]] <= kNearTie))
+      fail(what + ": token " + std::to_string(parts) + " is not the plain decode's");
+    return parts;
+  };
+  const Request elsewhere{novel(40, vocabulary, 29)};
+  const Decoded otherwise = base.decode(*plain, elsewhere, Rows::Anchors);
+  // Each whole block's K/V at a run's end.
+  using Blocks = std::vector<std::vector<uint16_t>>;
+  const auto blocksOf = [&](Harness &harness, uint64_t position) {
+    Blocks blocks;
+    for (uint32_t block = 0; block < position / kv::kPageTokens; ++block) {
+      std::vector<uint16_t> values;
+      for (const std::span<std::byte> span : harness.blockBytes(block)) {
+        const auto *first = reinterpret_cast<const uint16_t *>(span.data());
+        values.insert(values.end(), first, first + span.size() / sizeof(uint16_t));
+      }
+      blocks.push_back(std::move(values));
+    }
+    return blocks;
+  };
+  const auto endBlocks = [&](Harness &harness, model::Runtime &own, const Request &run, Rows rows, uint32_t answer,
+                             Decoded &result) {
+    Blocks blocks;
+    result = harness.decode(own, std::vector<Request>{run}, rows, answer,
+                            [&](uint64_t, uint64_t position, const Decoded &) { blocks = blocksOf(harness, position); })
+                 .front();
+    return blocks;
+  };
+  const auto leastCosine = [&](const Blocks &a, const Blocks &b) {
+    double least = 1.0;
+    for (size_t block = 0; block < std::min(a.size(), b.size()); ++block) {
+      double dot = 0.0, left = 0.0, right = 0.0;
+      for (size_t at = 0; at < a[block].size(); ++at) {
+        const double x = std::bit_cast<float>(uint32_t{a[block][at]} << 16),
+                     y = std::bit_cast<float>(uint32_t{b[block][at]} << 16);
+        dot += x * y, left += x * x, right += y * y;
+      }
+      least = std::min(least, dot / std::sqrt(left * right));
+    }
+    return least;
+  };
+  double offCosine = 0.0;
+  for (const auto &[label, on, list] :
+       {std::tuple{"off", false, false}, std::tuple{"on", true, false}, std::tuple{"on, narrow head", true, true}}) {
+    if (on) setenv("SPLASH_MTP_SIBLING", "1", 1);
+    Harness harness(metallib, tensors(second), false, "-mtp-sibling", list ? keepList(ids(every)) : std::filesystem::path{});
+    const std::unique_ptr<model::Runtime> own = harness.runtime();
+    unsetenv("SPLASH_MTP_SIBLING");
+    const std::string what = std::string("siblings ") + label;
+    Decoded run;
+    const Blocks blocks = endBlocks(harness, *own, request, Rows::Chosen, kAnswer, run);
+    const model::HeadDraftCounts counts = model::RuntimeInstrumentation::headTotals(*own);
+    uint64_t accepted = 0, skipped = 0;
+    for (const uint64_t count : counts.accepted) accepted += count;
+    for (const uint64_t count : counts.skipped) skipped += count;
+    const size_t agreed = same(run, expected, what);
+    // Its K/V against those of its own tokens as a prompt: a retained row left at its row's slot, not its depth's,
+    // or rotated by it, is another token's.
+    Request replayed{request.prompt};
+    replayed.prompt.insert(replayed.prompt.end(), run.tokens.begin(), run.tokens.end() - 1);
+    Decoded ignored;
+    const Blocks prompted = endBlocks(base, *plain, replayed, Rows::Anchors, 2, ignored);
+    const double cosine = leastCosine(prompted, blocks);
+    if (!on) {
+      // The measure's own control: one row of another token, the last of a block, shows.
+      uint32_t &token = replayed.prompt[blocks.size() * kv::kPageTokens - 1];
+      token = (token + 7) % vocabulary;
+      const double other = leastCosine(endBlocks(base, *plain, replayed, Rows::Anchors, 2, ignored), blocks);
+      std::printf("MTP K/V of one other token: least block cosine %.5f, of its own %.5f\n", other, cosine);
+      if (!(other < cosine - 0.002)) fail("one row of another token's K/V does not show");
+    }
+    if (!on) offCosine = cosine;
+    std::printf("MTP %s: %zu tokens (%zu the plain decode's) in %u cycles, least K/V block cosine %.5f%s\n", what.c_str(),
+                run.tokens.size(), agreed, run.cycles, cosine, counts.describe(4).c_str());
+    // Its chain's accepted drafts, its siblings and the lookup chains' are the run's.
+    if (counts.drafted + skipped != run.cycles || counts.verified != counts.drafted ||
+        accepted + counts.siblingsAccepted > run.accepted ||
+        (!counts.skipped[model::HeadDraftCounts::Lookup] && accepted + counts.siblingsAccepted != run.accepted))
+      fail(what + ": its counts are not its cycles'");
+    if (on != (counts.siblings > 0) || on != (counts.siblingsAccepted > 0) || counts.siblings > counts.drafted ||
+        counts.siblingsAccepted > counts.siblings)
+      fail(what + ": " + std::to_string(counts.siblingsAccepted) + " of " + std::to_string(counts.siblings) +
+           " siblings accepted");
+    if (list != (counts.narrow == counts.drafted)) fail(what + ": not every chain is over the head it names");
+    if (on && cosine < offCosine - 0.001) fail(what + ": its K/V are further from its tokens' than without");
+    // Two lanes in one step, one sampled; and a constrained lane, which takes none.
+    Request sampled = elsewhere;
+    sampled.topOne = true;
+    const std::vector<Decoded> both = harness.decode(*own, std::vector<Request>{request, sampled}, Rows::Chosen);
+    same(both[0], expected, what + ", the first of two lanes");
+    same(both[1], otherwise, what + ", a sampled lane beside it");
+    Request alone = request;
+    alone.topOne = true;
+    const model::HeadDraftCounts before = model::RuntimeInstrumentation::headTotals(*own);
+    same(harness.decode(*own, alone, Rows::Chosen), expected, what + ", a sampled lane");
+    const model::HeadDraftCounts after = model::RuntimeInstrumentation::headTotals(*own);
+    if (on != (after.siblingsAccepted > before.siblingsAccepted)) fail(what + ": a sampled lane's siblings");
+    const Decoded masked = harness.decode(*own, parity, Rows::Chosen, 32);
+    if (model::RuntimeInstrumentation::headTotals(*own).siblings != after.siblings)
+      fail(what + ": a constrained lane laid a sibling");
+    for (size_t index = 0; index < masked.tokens.size(); ++index)
+      if (masked.tokens[index] % 2 != index % 2) {
+        fail(what + ": a constrained request took a token its grammar refuses");
+        break;
+      }
+    std::printf("MTP %s: two lanes laid %llu siblings, accepted %llu\n", what.c_str(),
+                static_cast<unsigned long long>(before.siblings - counts.siblings),
+                static_cast<unsigned long long>(before.siblingsAccepted - counts.siblingsAccepted));
+
+    // The kernels alone: from each token, whose logits are all this drafter's
+    // step reads, the runner-up of a chain of one step is the logits' second;
+    // of a chain of four, that of the step of the least margin.
+    if (!on) continue;
+    const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
+    model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
+    geometry.kvLayout = harness.pages().layout();
+    const model::Gemma4MtpChain chain(harness.backend(), *gemma.mtp, geometry, harness.operators());
+    const std::vector<uint16_t> hidden(target.hiddenSize, 0);
+    static_cast<void>(harness.decode(
+        *own, std::vector<Request>{{request.prompt}}, Rows::Anchors, 4,
+        [&](uint64_t id, uint64_t position, const Decoded &) {
+          const std::vector<metal::MetalBuffer> tables = model::RuntimeInstrumentation::lanePageTables(*own, id);
+          const metal::MetalBuffer tokens =
+              harness.backend().allocateBuffer(5 * sizeof(uint32_t), metal::BufferStorage::Shared, "chain");
+          const metal::MetalBuffer row =
+              harness.backend().allocateBuffer(sizeof(SplashTreeRow), metal::BufferStorage::Shared, "tree row");
+          const auto draw = [&](uint32_t token, uint32_t steps) {
+            metal::CommandGraph graph;
+            static_cast<void>(chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                                        {.token = token,
+                                         .hidden = hidden,
+                                         .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens,
+                                                                                   harness.lanePages()),
+                                         .pageTables = tables,
+                                         .tokens = harness.backend().view(tokens, 0, steps * sizeof(uint32_t)),
+                                         .steps = steps,
+                                         .siblingToken = harness.backend().view(tokens, steps * sizeof(uint32_t),
+                                                                                sizeof(uint32_t)),
+                                         .siblingRow = row}));
+            static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
+            const auto *first = static_cast<const uint32_t *>(tokens.contents());
+            return std::pair{std::vector<uint32_t>(first, first + steps + 1),
+                             *static_cast<const SplashTreeRow *>(row.contents())};
+          };
+          std::vector<uint32_t> tops(vocabulary), seconds(vocabulary);
+          std::vector<float> margins(vocabulary);
+          for (uint32_t token = 0; token < vocabulary; ++token) {
+            const auto [drafts, tree] = draw(token, 1);
+            const std::span<const float> logits = chain.logits();
+            std::vector<uint32_t> order(vocabulary);
+            std::iota(order.begin(), order.end(), 0U);
+            std::ranges::stable_sort(order, [&](uint32_t a, uint32_t b) { return logits[a] > logits[b]; });
+            tops[token] = order[0], seconds[token] = order[1], margins[token] = logits[order[0]] - logits[order[1]];
+            if (drafts != std::vector{order[0], order[1]} || tree.ancestors != 5 || tree.parent != 0 || tree.depth != 1)
+              return fail(what + ": token " + std::to_string(token) + "'s runner-up is not its logits' second");
+          }
+          for (uint32_t token = 0; token < vocabulary; ++token) {
+            const auto [drafts, tree] = draw(token, 4);
+            uint32_t at = token, step = 0, runner = seconds[token];
+            float least = margins[token];
+            for (uint32_t next = 1; next < 4; ++next) {
+              at = tops[at];
+              if (margins[at] < least) least = margins[at], step = next, runner = seconds[at];
+            }
+            if (drafts[4] != runner || tree.depth != step + 1 || tree.parent != step ||
+                tree.ancestors != (((2U << step) - 1U) | 32U))
+              return fail(what + ": token " + std::to_string(token) + "'s sibling is not its least sure step's");
+          }
+          std::printf("MTP %s: the runner-up of %u tokens and the sibling of %u chains as the logits order them\n",
+                      what.c_str(), vocabulary, vocabulary);
+        }));
   }
   std::filesystem::remove_all(lists);
   return failures;

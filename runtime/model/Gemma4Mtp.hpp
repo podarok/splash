@@ -125,6 +125,8 @@ private:
   std::vector<Slot> slots_;
   // The tokens a chain drafts where its lane names no buffer of its own.
   std::vector<metal::MetalBuffer> tokens_;
+  // Each step's second choice (Gemma4RunnerUp), of a chain that lays a sibling.
+  metal::MetalBuffer runnersUp_;
   ops::LinearScratch scratch_;
   mutable uint32_t logitRows_ = 0;
 
@@ -162,5 +164,9 @@ private:
 // a cycle's tokens on Ukrainian code (P76 O2, w82).
 inline constexpr uint32_t kMtpQuestFrom = 49152;
 [[nodiscard]] uint32_t mtpQuestFromRequested() noexcept;
+// Whether SPLASH_MTP_SIBLING asks each cycle that verifies a chain of the
+// drafter's for one more row: the drafter's second choice at the step it was
+// least sure of, which the target accepts where it is its own selection there.
+[[nodiscard]] bool mtpSiblingRequested() noexcept;
 
 } // namespace splash::model

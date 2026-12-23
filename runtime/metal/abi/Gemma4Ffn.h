@@ -87,6 +87,21 @@ struct Gemma4ArgmaxParams {
   uint32_t groups;
   uint32_t mapped;
 };
+// What gemma4_top2_final keeps of an MTP drafter step beside its token: its
+// second choice and how far the logits put the first above it.
+struct Gemma4RunnerUp {
+  uint32_t token;
+  float margin;
+};
+// gemma4_mtp_sibling: the row of a verify block after a chain of `steps`
+// drafted rows (row steps + 1): the second choice of the step of the least
+// margin, step s, a child of row s at depth s + 1 (metal/abi/VerifyTree.h).
+struct Gemma4SiblingParams {
+  uint32_t steps;
+  uint32_t padding[3];
+};
+static_assert(sizeof(Gemma4RunnerUp) == 8, "Gemma 4 runners-up are 8 bytes on both sides");
+static_assert(sizeof(Gemma4SiblingParams) == 16, "Gemma 4 sibling parameters are 16 bytes on both sides");
 static_assert(sizeof(Gemma4MtpOutputParams) == 16, "Gemma 4 MTP output parameters are 16 bytes on both sides");
 static_assert(sizeof(Gemma4ArgmaxParams) == 16, "Gemma 4 argmax parameters are 16 bytes on both sides");
 static_assert(sizeof(Gemma4FfnInputParams) == 16, "Gemma 4 FFN input parameters are 16 bytes on both sides");
