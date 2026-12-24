@@ -28,8 +28,8 @@ namespace splash::ops {
 //
 // Nothing the CPU does wrong reaches the output: a product that fails or is
 // not finite is computed again in FP32 in the same step, and the split stops
-// for good, as it does once a product takes longer than kSlowProduct (the GPU
-// waited for it, and its values stand).
+// for good, as it does once kSlowProducts in a row take longer than
+// kSlowProduct (the GPU waited for them, and their values stand).
 class CpuPrefill final {
 public:
   // The least rows of a command it takes, and the share of the output columns

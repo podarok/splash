@@ -26,9 +26,12 @@ namespace {
 
 // The rows of a unit product that reads the weights back: one register tile's.
 constexpr uint32_t kUnitRows = 32;
-// A product that keeps the GPU waiting this long stops the split: one of a
-// whole chunk takes about 12 ms on an M3 Pro.
+// Products that keep the GPU waiting this long, so many in a row, stop the
+// split: one of a whole chunk takes about 12 ms on an M3 Pro. One alone does
+// not: a Mac short of memory reads a layer's weights back from swap once, and a
+// start on one stopped the split so before its first request.
 constexpr auto kSlowProduct = std::chrono::milliseconds(500);
+constexpr uint32_t kSlowProducts = 8;
 
 struct Product final {
   uint32_t rows = 0, inputs = 0, outputs = 0;
@@ -94,6 +97,7 @@ struct CpuPrefill::State final {
   std::vector<std::vector<_Float16>> weights;
   std::vector<_Float16> x, y;
   uint32_t workers = 1;
+  std::atomic<uint32_t> slow{0};   // the products over kSlowProduct since the last that was not
   std::atomic<bool> retired{false}, fail{false};
   mutable std::mutex mutex;
   std::string reason;
@@ -151,7 +155,8 @@ struct CpuPrefill::State final {
       retire("a product failed or was not finite in FP16");
     }
     const auto took = AwakeClock::now() - start;
-    if (took > kSlowProduct) retire("a product took too long");
+    slow = took > kSlowProduct ? slow + 1 : 0;
+    if (slow >= kSlowProducts) retire("its products took too long");
     std::lock_guard lock(mutex);
     ++served.products;
     served.repeated += !ok;
