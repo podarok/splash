@@ -1034,7 +1034,11 @@ int main(int argc, char **argv) {
       // Prefill: fused timing first, then the attributed replay. Both cover
       // every chunk of the prompt.
       const double prefillBefore = executor.telemetry().totalPrefillGpuSeconds;
+      // A host step beside the GPU (--cpu-prefill) shows in the wall alone.
+      const auto prefillStarted = std::chrono::steady_clock::now();
       prefill(executor, lanes[0], prompt, answer);
+      std::printf("prefill wall %.2f ms\n",
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefillStarted).count());
       const double prefillFused =
           executor.telemetry().totalPrefillGpuSeconds - prefillBefore;
       if (attribute) {
