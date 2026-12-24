@@ -943,7 +943,7 @@ struct Runtime::Impl {
       targetModel->takeCpuPrefill(value.cpuPrefillShare);
       logLine("CPU prefill split: the performance cores take ", std::fixed, std::setprecision(2), value.cpuPrefillShare,
               " of the attention input projections in chunks of ", ops::CpuPrefill::kMinimumRows, " rows or more; ",
-              targetModel->cpuPrefill()->bytes() / 1'000'000, " MB of FP16 weights and rows beside the memory plan.");
+              targetModel->cpuPrefill()->bytes() / 1'000'000, " MB of weights and rows of its own (--cpu-prefill off turns it off).");
     }
     prefillArena =std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);

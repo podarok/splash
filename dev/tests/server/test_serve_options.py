@@ -221,7 +221,12 @@ OPTIONS = {
     ),
     "--cpu-prefill": values(
         "--cpu-prefill",
-        {"0.25": 0.25, "0.5": 0.5, "on": serve_options.CPU_PREFILL_SHARE},
+        {
+            "off": 0.0,
+            "0.25": 0.25,
+            "0.5": 0.5,
+            "on": serve_options.CPU_PREFILL_SHARE,
+        },
         ("", "0", "0.6", "-0.1", "nan", "yes"),
     ),
     "--expert-weight-scale": values(

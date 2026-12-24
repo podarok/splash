@@ -3,6 +3,7 @@
 #include "AwakeClock.hpp"
 #include "StderrLine.hpp"
 #include "metal/abi/QuantFormat.h"
+#include "ops/KernelCalibration.hpp"
 #include "ops/RowCopy.hpp"
 
 #include <Accelerate/Accelerate.h>
@@ -63,6 +64,12 @@ void multiply(const float *x, const float *w, float *y, Product p) {
               int(p.inputs), w, int(p.outputs), 0.0F, y, int(p.outputs));
 }
 #pragma clang diagnostic pop
+
+// The CPU's columns of `outputs` at `share`, whole tiles of them.
+uint32_t shareColumns(uint32_t outputs, double share) noexcept {
+  const uint32_t tiles = outputs / QUANT_TILE_ROWS;
+  return std::clamp<uint32_t>(uint32_t(std::lround(share * tiles)), 1, tiles - 1) * QUANT_TILE_ROWS;
+}
 
 float widen(uint16_t bf16) { return std::bit_cast<float>(uint32_t{bf16} << 16); }
 
@@ -170,6 +177,27 @@ const char *CpuPrefill::unsupported(std::span<const Projection *const> layers) n
   return nullptr;
 }
 
+double CpuPrefill::shareFor(double asked, std::span<const Projection *const> layers,
+                            const DeviceCapabilities &device) noexcept {
+  if (asked != kAuto) return asked;
+  const bool measured = device.gpuClass() == GpuClass::Apple9 && device.plannedGpuCores() == kApple9ProCores;
+  return measured && performanceCores() && !unsupported(layers) ? kShare : 0.0;
+}
+
+uint64_t CpuPrefill::plannedBytes(std::span<const Projection *const> layers, double share) noexcept {
+  if (!(share > 0.0) || unsupported(layers)) return 0;
+  uint64_t weights = 0, inputs = 0, most = 0;
+  for (const Projection *projection : layers) {
+    const uint64_t columns = shareColumns(projection->outputSize, share);
+    weights += columns * projection->inputSize * sizeof(_Float16);
+    inputs = std::max<uint64_t>(inputs, projection->inputSize);
+    most = std::max(most, columns);
+  }
+  // The rows it reads, in BF16 and FP16, and those it writes, in FP32 and FP16.
+  return weights + uint64_t{kMaximumRows} * (inputs * (sizeof(uint16_t) + sizeof(_Float16)) +
+                                             most * (sizeof(float) + sizeof(_Float16)));
+}
+
 CpuPrefill::CpuPrefill(metal::MetalBackend &backend, const Linear &decode, std::span<const Projection *const> layers,
                        double share)
     : state_(std::make_shared<State>()) {
@@ -184,8 +212,7 @@ CpuPrefill::CpuPrefill(metal::MetalBackend &backend, const Linear &decode, std::
     Layer &layer = layers_.emplace_back();
     layer.inputs = projection->inputSize;
     layer.outputs = projection->outputSize;
-    const uint32_t tiles = layer.outputs / QUANT_TILE_ROWS;
-    layer.share = std::clamp<uint32_t>(uint32_t(std::lround(share * tiles)), 1, tiles - 1) * QUANT_TILE_ROWS;
+    layer.share = shareColumns(layer.outputs, share);
     // The leading columns' segments, the last of them cut: a segment's planes hold its rows' tiles in order.
     BlockWeights kept;
     for (QuantizedSegment segment : projection->blocks().segments) {

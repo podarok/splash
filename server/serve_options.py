@@ -61,7 +61,7 @@ MIN_ANE_DENSE_FFN_ROWS = 128
 MAX_ANE_DENSE_FFN_ROWS = 2048
 # --cpu-prefill on, and the most of a share it takes (ops::CpuPrefill::kShare,
 # kMostShare).
-CPU_PREFILL_SHARE = 0.2
+CPU_PREFILL_SHARE = 0.15
 MAX_CPU_PREFILL_SHARE = 0.5
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
@@ -451,8 +451,10 @@ def parse_ane_dense_ffn(value):
 
 
 def parse_cpu_prefill(value):
-    if value == "off":
+    if value == "auto":
         return None
+    if value == "off":
+        return 0.0
     if value == "on":
         return CPU_PREFILL_SHARE
     try:
@@ -461,7 +463,7 @@ def parse_cpu_prefill(value):
         share = math.nan
     if not 0 < share <= MAX_CPU_PREFILL_SHARE:
         raise argparse.ArgumentTypeError(
-            f"must be off, on or a share above 0 and up to {MAX_CPU_PREFILL_SHARE}"
+            f"must be auto, off, on or a share above 0 and up to {MAX_CPU_PREFILL_SHARE}"
         )
     return share
 
@@ -673,6 +675,11 @@ class EngineArgument:
 def _auto_text(value):
     """A value whose default None the engine spells auto."""
     return "auto" if value is None else str(value)
+
+
+def _cpu_prefill_text(share):
+    """--cpu-prefill's share as both command lines spell it."""
+    return _auto_text(share) if share is None or share else "off"
 
 
 def _spelled(text):
@@ -1553,14 +1560,15 @@ SERVE_OPTIONS = (
         dict(
             type=parse_cpu_prefill,
             default=None,
-            metavar="off|on|SHARE",
+            metavar="auto|off|on|SHARE",
             help="let the performance cores compute SHARE (on: "
             f"{CPU_PREFILL_SHARE}, at most {MAX_CPU_PREFILL_SHARE}) of a Gemma 4 "
             "target's attention input projections beside the GPU, in prefill "
-            "chunks of 1024 rows or more; off by default",
+            "chunks of 1024 rows or more (default: auto, on for an 18-core M3 "
+            "Pro, where it was measured, and off elsewhere)",
         ),
-        text=lambda share: "off" if share is None else str(share),
-        engine=EngineArgument("--cpu-prefill"),
+        text=_cpu_prefill_text,
+        engine=EngineArgument("--cpu-prefill", _cpu_prefill_text),
     ),
     ServeOption(
         "--allow-idle-sleep",

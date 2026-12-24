@@ -163,7 +163,7 @@ void printUsage(std::string_view executable) {
       " [--kv-spill always] [--verify-rows auto|all] [--mtp-depth DEPTH] [--mtp-precision 4bit|bf16]"
       " [--mtp-keep-list FILE] [--output-keep-list FILE] [--organs FILE[,FILE...]] [--organs-observe FILE[,FILE...]] [--log-reuse-divergence on|off]"
       " [--experts-per-token N] [--expert-weight-scale raw|mass]"
-      " [--ane-dense-ffn ROWS] [--ane-dense-ffn-precision w8a8|fp16] [--cpu-prefill off|on|SHARE]"
+      " [--ane-dense-ffn ROWS] [--ane-dense-ffn-precision w8a8|fp16] [--cpu-prefill auto|off|on|SHARE]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -288,11 +288,11 @@ AneDenseFfn takeAneDenseFfn(int &argc, char **argv) {
   return taken;
 }
 
-// serve-native's --cpu-prefill off|on|SHARE, taken out of argv as
+// serve-native's --cpu-prefill auto|off|on|SHARE, taken out of argv as
 // takeServedExperts takes its options: the share of a prompt chunk's attention
-// input projections the CPU computes (ops::CpuPrefill), 0 none.
+// input projections the CPU computes (ops::CpuPrefill), 0 none; auto by default.
 double takeCpuPrefill(int &argc, char **argv) {
-  double share = 0.0;
+  double share = ops::CpuPrefill::kAuto;
   int kept = 0;
   for (int index = 0; index < argc; ++index) {
     if (std::string_view(argv[index]) != "--cpu-prefill") {
@@ -301,9 +301,10 @@ double takeCpuPrefill(int &argc, char **argv) {
     }
     const std::string value = index + 1 < argc ? argv[++index] : "";
     char *end = nullptr;
-    share = value == "off" ? 0.0 : value == "on" ? ops::CpuPrefill::kShare : std::strtod(value.c_str(), &end);
+    share = value == "auto" ? ops::CpuPrefill::kAuto : value == "off" ? 0.0
+            : value == "on" ? ops::CpuPrefill::kShare : std::strtod(value.c_str(), &end);
     if (end && (value.empty() || *end || !(share > 0.0 && share <= ops::CpuPrefill::kMostShare)))
-      throw engine::UsageError("--cpu-prefill requires off, on or a share above 0 and up to 0.5");
+      throw engine::UsageError("--cpu-prefill requires auto, off, on or a share above 0 and up to 0.5");
   }
   argc = kept;
   return share;

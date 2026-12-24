@@ -35,7 +35,21 @@ public:
   // The least rows of a command it takes, and the share of the output columns
   // --cpu-prefill on gives the CPU.
   static constexpr uint32_t kMinimumRows = 1024, kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
-  static constexpr double kShare = 0.2, kMostShare = 0.5;
+  // Past its best share the GPU waits for the CPU. On an 18-core M3 Pro Gemma 4
+  // 26B-A4B reads twelve prompts of two agent loops, 166,706 tokens, beside the
+  // Neural Engine's dense FFN in 1.7% less time at 0.15 and 1.0% less at 0.2;
+  // cold prompts without the Neural Engine took 2.6% less at 0.2 and none at
+  // 0.25.
+  static constexpr double kShare = 0.15, kMostShare = 0.5;
+  // --cpu-prefill auto, the default: kShare on the GPU it was measured beside,
+  // for layers the split takes, and nothing elsewhere.
+  static constexpr double kAuto = -1.0;
+  // The share `asked` gives `layers` on `device`: 0 none.
+  [[nodiscard]] static double shareFor(double asked, std::span<const Projection *const> layers,
+                                       const DeviceCapabilities &device) noexcept;
+  // The memory a split of `layers` holds (bytes()), which the engine's plan
+  // counts; none for layers it does not take.
+  [[nodiscard]] static uint64_t plannedBytes(std::span<const Projection *const> layers, double share) noexcept;
 
   // The performance cores of this Mac (hw.perflevel0.logicalcpu); 0 where it
   // names none.
