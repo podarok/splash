@@ -1475,6 +1475,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+    result->cpuPrefillShare_ = config.cpuPrefillShare;
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1637,7 +1638,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
-          cacheIdentity_.buildId};
+          cacheIdentity_.buildId, cpuPrefillShare_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
