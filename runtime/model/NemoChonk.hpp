@@ -22,6 +22,7 @@ struct ModelRequest;
 
 namespace splash::model {
 
+class SsdReaders;
 class WeightMemory;
 
 struct NemoDraftOptions final {
@@ -53,6 +54,9 @@ struct NemoExpertStreaming final {
   uint64_t floorBytes = 0;
   // Retain demand decode reads in OS file cache outside memoryBytes (--expert-file-cache).
   bool fileCache = false;
+  // The threads that read the experts: the engine's, beside whose urgent
+  // reads the SSD cache's writes hold back; the store's own without them.
+  std::shared_ptr<SsdReaders> readers{};
 };
 
 struct NemoLaneSubmit final {

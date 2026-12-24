@@ -1953,6 +1953,7 @@ struct NemoChonk::Impl final {
         opts.elasticChunkBytes = 512ULL << 20;
         opts.prefillLayers = targetMoELayers;
         opts.fileCache = expertStreaming.fileCache;
+        opts.readers = expertStreaming.readers;
         opts.checkSources = [src = source] { src->checkUnchanged(); };
         expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
         for (auto &l : weights.layers)
@@ -1997,6 +1998,7 @@ struct NemoChonk::Impl final {
         opts.elasticChunkBytes = 512ULL << 20;
         opts.prefillLayers = targetMoELayers;
         opts.fileCache = expertStreaming.fileCache;
+        opts.readers = expertStreaming.readers;
         opts.checkSources = [owner] {
           owner->target->checkUnchanged();
           if (owner->mtp) owner->mtp->checkUnchanged();

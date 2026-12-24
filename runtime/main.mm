@@ -8,6 +8,7 @@
 #include "engine/Json.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/NativeArguments.hpp"
+#include "engine/ResidentCache.hpp"
 #include "model/ModelDescriptor.hpp"
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -379,6 +380,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       }
       break;
   }
+  // One pool reads the streamed experts and the SSD cache.
+  const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+  expertStreaming.readers = readers;
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
@@ -401,8 +405,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   }
   governor.ledger().close(claim);
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
-  KvPool pool(*target, target->pageCount());
-  Cache cache(pool, nullptr, {});
+  ResidentCache resident(resources, *target, readers);
   core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
   core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
@@ -411,7 +414,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   limits.imagePatchPixels = core.imagePatchPixels;
   limits.imageRowSeparators = ResidentModel::imageRowSeparators;
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
-  NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
+  NativeRuntime loop(config.nativeLoop, resident.cache(), *target, transport.outputSink(), limits);
   MemoryControl control(governor, backend, loop);
   loop.serveStatus([&] {
     const bool healthy = backend.healthy();
