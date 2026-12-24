@@ -15,13 +15,21 @@
 
 namespace {
 
-constexpr uint32_t kAttentionToolRev = 1;
+// Rev 2 (P83 A5): ANE_BINARY_POINT=B asks for B fractional bits in the accumulator (MIL's private ANEBinaryPoint);
+// ANE_KV_INPUTS=1 gives K and V as IOSurface inputs, as an engine would, not as constants; and Gemma 4's own grouping:
+// `gqa` shapes hold the K/V heads once, the queries of a group side by side along the rows (a row count of 8 R for the
+// full layers' eight heads a K/V head, 2 R for the sliding ones').
+constexpr uint32_t kAttentionToolRev = 2;
+const char *binaryPoint() { return std::getenv("ANE_BINARY_POINT"); }
+bool kvInputs() { return std::getenv("ANE_KV_INPUTS") != nullptr; }
 
 struct Shape final {
   const char *name;
   uint32_t heads, dim, context;
 };
-constexpr Shape kShapes[] = {{"sliding", 16, 256, 1024}, {"full", 16, 512, 4096}};
+constexpr Shape kShapes[] = {{"sliding", 16, 256, 1024}, {"full", 16, 512, 4096},      {"gqa4k", 2, 512, 4096},
+                             {"gqa8k", 2, 512, 8192},    {"gqa16k", 2, 512, 16384},    {"gqa32k", 2, 512, 32768},
+                             {"gqaslide", 8, 256, 1024}, {"gqaslide3k", 8, 256, 3072}};
 
 struct Case final {
   Shape shape;
@@ -34,7 +42,7 @@ struct Case final {
 };
 
 struct Attention final {
-  ane::Surface input, output;
+  ane::Surface input, output, keys, values;
   std::vector<_Float16> q, k, v; // q [H d][R], k and v [H][d][ctx]
   std::vector<uint8_t> blob;
   std::string mil, function;
@@ -57,7 +65,20 @@ Attention build(metal::MetalBackend &backend, const Case &c, uint64_t seed) {
     for (uint32_t r = 0; r < R; ++r)
       reinterpret_cast<_Float16 *>(in + uint64_t{ch} * a.input.strideBytes)[r] = a.q[uint64_t{ch} * R + r];
   Blob blob;
-  const uint64_t kOffset = blob.add(a.k), vOffset = blob.add(a.v);
+  uint64_t kOffset = 0, vOffset = 0;
+  if (kvInputs()) {
+    const auto fill = [&](ane::Surface &surface, const std::vector<_Float16> &from) {
+      surface = ane::Surface::create(backend, C, T, Element::Float16);
+      auto *to = static_cast<uint8_t *>(surface.buffer.contents());
+      for (uint32_t ch = 0; ch < C; ++ch)
+        std::memcpy(to + uint64_t{ch} * surface.strideBytes, from.data() + uint64_t{ch} * T, uint64_t{T} * 2);
+    };
+    fill(a.keys, a.k);
+    fill(a.values, a.v);
+    blob.add(std::vector<_Float16>(64));
+  } else {
+    kOffset = blob.add(a.k), vOffset = blob.add(a.v);
+  }
   a.blob = blob.finish();
 
   std::string body;
@@ -68,10 +89,16 @@ Attention build(metal::MetalBackend &backend, const Case &c, uint64_t seed) {
   };
   const std::string scale = fp16(1.0 / std::sqrt(double(d)));
   line(f16t(C, R) + " x_t = tensor_buffer_to_tensor<ios17>(input = x)");
-  line(blobConst("fp16", "[1, " + std::to_string(H) + ", " + std::to_string(d) + ", " + std::to_string(T) + "]", "k",
-                 kOffset));
-  line(blobConst("fp16", "[1, " + std::to_string(H) + ", " + std::to_string(d) + ", " + std::to_string(T) + "]", "v",
-                 vOffset));
+  const std::string kvShape = "[1, " + std::to_string(H) + ", " + std::to_string(d) + ", " + std::to_string(T) + "]";
+  if (kvInputs()) {
+    for (const std::string name : {"k", "v"}) {
+      line(f16t(C, T) + " " + name + "_t = tensor_buffer_to_tensor<ios17>(input = " + name + "_in)");
+      line(t(1, H, d, T) + " " + name + " = reshape(x = " + name + "_t, shape = tensor<int32, [4]>(" + kvShape + "))");
+    }
+  } else {
+    line(blobConst("fp16", kvShape, "k", kOffset));
+    line(blobConst("fp16", kvShape, "v", vOffset));
+  }
   const std::string mm = "matmul(transpose_x = bool(";
   if (!c.perHead) {
     line(t(1, H, d, R) + " q = reshape(x = x_t, shape = tensor<int32, [4]>([1, " + std::to_string(H) + ", " +
@@ -107,7 +134,9 @@ Attention build(metal::MetalBackend &backend, const Case &c, uint64_t seed) {
   std::string id = c.name();
   std::replace(id.begin(), id.end(), '-', '_');
   a.function = "attention_" + id + "_rev" + std::to_string(kAttentionToolRev);
-  a.mil = "program(1.3)\n{\n    func " + a.function + "<ios18>(" + a.input.bufferType(C, R) + " x) {\n" + body +
+  const std::string point = binaryPoint() ? std::string(" [ANEBinaryPoint = int32(") + binaryPoint() + ")]" : "";
+  const std::string kv = kvInputs() ? ", " + a.keys.bufferType(C, T) + " k_in, " + a.values.bufferType(C, T) + " v_in" : "";
+  a.mil = "program(1.3)" + point + "\n{\n    func " + a.function + "<ios18>(" + a.input.bufferType(C, R) + " x" + kv + ") {\n" + body +
           "    } -> (y);\n}\n";
   return a;
 }
@@ -204,7 +233,8 @@ int main(int argc, char **argv) {
         const Case &c = cases[i];
         const std::string head = "case=" + c.name() + " heads=" + std::to_string(c.shape.heads) + " dim=" +
                                  std::to_string(c.shape.dim) + " context=" + std::to_string(c.shape.context) +
-                                 " rows=" + std::to_string(c.rows);
+                                 " rows=" + std::to_string(c.rows) + " point=" + (binaryPoint() ? binaryPoint() : "own") +
+                                 " kv=" + (kvInputs() ? "inputs" : "constants");
         if (!resourcesOk()) {
           emit("event=guard " + tag + " next=\"" + c.name() + "\" " + resources() + " " + kResourceFloors +
                " verdict=INVALID(resources)");
@@ -234,7 +264,9 @@ int main(int argc, char **argv) {
         }
         std::filesystem::remove_all(cache);
         const double compileMs = millisecondsSince(start);
-        const std::vector<ane::Surface> inputs{a.input};
+        std::vector<ane::Surface> inputs;
+        for (const std::string &name : program->inputs(program->procedure(a.function)))
+          inputs.push_back(name == "k_in" ? a.keys : name == "v_in" ? a.values : a.input);
         Runner runner(backend, *program, program->bind(program->procedure(a.function), inputs, a.output));
         std::memset(a.output.buffer.contents(), 0x7e, a.output.buffer.sizeBytes()); // fp16 NaN pattern
         runner.run(1);
