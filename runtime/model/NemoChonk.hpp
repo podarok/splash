@@ -138,8 +138,8 @@ public:
   static uint64_t pageBytes();
   // The version of what captureState and a page's spans hold, beside their
   // sizes: a change to their order or meaning raises it, and with it every
-  // persistent cache starts anew.
-  static constexpr uint32_t cacheFormat = 1;
+  // persistent cache starts anew. States of fewer served experts are others.
+  static constexpr uint32_t cacheFormat = 1 + 256 * (LATENT_MODEL_ROUTES - LATENT_ROUTES);
   // A SHA-256 of the weights installed at `root`, by the content digests its
   // model.json records of them: the same for the same pack wherever its files
   // lie and whenever they were written. std::invalid_argument without them.

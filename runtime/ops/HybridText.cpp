@@ -73,11 +73,11 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   expertOut_ = backend.view(packed, 0, routeBytes);
   routedOut_ = backend.view(packed, 0, padded * WIDE_WIDTH * 2);
   scales_ = bytes(rows * LATENT_ROUTES * 4);
-  expertHidden_ = bytes((uint64_t{rows} * LATENT_ROUTES + 64) * LATENT_HIDDEN * 2);
+  expertHidden_ = bytes((uint64_t{rows} * LATENT_MODEL_ROUTES + 64) * LATENT_HIDDEN * 2);
   // Reuse the expert hidden rows for temporary delta buffers. Keep the
   // extra 64 zero rows beyond the end intact for the tiled projections.
   constexpr auto widths = DeltaProduct::widths;
-  static_assert((widths[0] + widths[1] + widths[2] + GDP_OUTPUT) * 2 <= LATENT_ROUTES * LATENT_HIDDEN);
+  static_assert((widths[0] + widths[1] + widths[2] + GDP_OUTPUT) * 2 <= LATENT_MODEL_ROUTES * LATENT_HIDDEN);
   uint64_t offset = 0;
   for (uint32_t i = 0; i < widths.size(); ++i) {
     delta.convolved[i] = backend.view(expertHidden_, offset, uint64_t{rows} * widths[i] * 4);
@@ -85,7 +85,7 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   }
   delta.recurrent = backend.view(expertHidden_, offset, uint64_t{rows} * GDP_OUTPUT * 4);
   offset += delta.recurrent.sizeBytes();
-  const uint64_t usable = uint64_t{rows} * LATENT_ROUTES * LATENT_HIDDEN * 2;
+  const uint64_t usable = uint64_t{rows} * LATENT_MODEL_ROUTES * LATENT_HIDDEN * 2;
   // Small workspaces can have more padding than usable rows. Fall back
   // to a separate allocation if the view would overlap the guard rows.
   auto temporary = [&](uint64_t size) {
@@ -130,7 +130,7 @@ void HybridText::initializeConstants() const noexcept {
   std::fill_n(static_cast<uint16_t *>(zeros_.contents()), GDP_PACKED_WIDTH, uint16_t{});
   std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) + uint64_t{capacity_} * LATENT_ROUTES * LATENT_WIDTH,
               uint64_t{64} * LATENT_WIDTH, uint16_t{});
-  std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{capacity_} * LATENT_ROUTES * LATENT_HIDDEN,
+  std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{capacity_} * LATENT_MODEL_ROUTES * LATENT_HIDDEN,
               uint64_t{64} * LATENT_HIDDEN, uint16_t{});
 }
 

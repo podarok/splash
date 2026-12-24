@@ -128,7 +128,7 @@ void checkParameters(const std::filesystem::path &directory, bool vision) {
         ![delta[@"num_householder"] isEqual:@(GDP_STEPS)] || ![delta[@"conv_kernel_size"] isEqual:@(GDP_TAPS)] ||
         ![delta[@"n_qk_heads"] isEqual:@(GDP_HEADS)] || ![delta[@"n_v_heads"] isEqual:@(GDP_HEADS)] ||
         ![delta[@"qk_head_dim"] isEqual:@(GDP_KEY)] || ![delta[@"v_head_dim"] isEqual:@(GDP_VALUE)] ||
-        ![moe[@"num_experts"] isEqual:@(LATENT_EXPERTS)] || ![moe[@"num_experts_per_tok"] isEqual:@(LATENT_ROUTES)] ||
+        ![moe[@"num_experts"] isEqual:@(LATENT_EXPERTS)] || ![moe[@"num_experts_per_tok"] isEqual:@(LATENT_MODEL_ROUTES)] ||
         ![moe[@"expert_latent_dim"] isEqual:@(LATENT_WIDTH)] || ![moe[@"expert_hidden_dim"] isEqual:@(LATENT_HIDDEN)] ||
         ![moe[@"routed_scale"] isEqual:@3.16] || ![moe[@"shortcut_moe_pos1"] isEqual:@YES])
       throw WeightStoreError("unsupported Nano checkpoint geometry");
@@ -743,7 +743,7 @@ void checkGgufMetadata(const GgufFile &file) {
   reqU("nemochonk.attention.key_length", SPARSE_MQA_WIDTH);
   reqU("nemochonk.attention.value_length", SPARSE_MQA_WIDTH);
   reqU("nemochonk.expert_count", LATENT_EXPERTS);
-  reqU("nemochonk.expert_used_count", LATENT_ROUTES);
+  reqU("nemochonk.expert_used_count", LATENT_MODEL_ROUTES);
   reqU("nemochonk.expert_shared_count", 1);
   reqU("nemochonk.moe_latent_size", LATENT_WIDTH);
   reqU("nemochonk.hyper_connection.count", 3);

@@ -9,7 +9,13 @@
 #define LATENT_WIDTH 768u
 #define LATENT_HIDDEN 4096u
 #define LATENT_EXPERTS 512u
-#define LATENT_ROUTES 10u
+// The experts the model was trained to mix for a token, and those served: the
+// best LATENT_ROUTES of the same order. The mixture is normalized after its
+// sum (latent_combine), so fewer need no new scale.
+#define LATENT_MODEL_ROUTES 10u
+#ifndef LATENT_ROUTES
+#define LATENT_ROUTES LATENT_MODEL_ROUTES
+#endif
 
 // Each thread stages one column of a 32-value MXFP4 block.
 #define LATENT_EXPAND_TILE 32u
