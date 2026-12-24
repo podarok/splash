@@ -14,7 +14,7 @@
 // sum (latent_combine), so fewer need no new scale.
 #define LATENT_MODEL_ROUTES 10u
 #ifndef LATENT_ROUTES
-#define LATENT_ROUTES LATENT_MODEL_ROUTES
+#define LATENT_ROUTES 6u
 #endif
 
 // Each thread stages one column of a 32-value MXFP4 block.
