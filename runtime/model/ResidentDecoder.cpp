@@ -656,13 +656,13 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
                                  NemoExpertStreaming expertStreaming,
                                  std::optional<std::filesystem::path> draftDirectory)
     : lanes_(lanes),
-      commandRows_(prefillCommandRows(context, expertStreaming.memoryBytes != 0)),
+      commandRows_(prefillCommandRows(context, NemoChonk::readsExperts(expertStreaming.memoryBytes))),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
-      model_(backend, directory, context, prefillChunkRows(context, expertStreaming.memoryBytes != 0), imagePatches,
+      model_(backend, directory, context, prefillChunkRows(context, NemoChonk::readsExperts(expertStreaming.memoryBytes)), imagePatches,
              lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
-             prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
+             prefillGroupChunks(context, NemoChonk::readsExperts(expertStreaming.memoryBytes))),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }

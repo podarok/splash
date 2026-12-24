@@ -1282,6 +1282,27 @@ uint64_t LatentExpertStore::totalBytes(uint32_t numLayers) noexcept {
   return slotTableBytesFor(numLayers) + uint64_t{numLayers} * LATENT_EXPERTS * LATENT_EXPERT_SLOT_STRIDE;
 }
 
+uint64_t LatentExpertStore::totalBytes(std::span<const std::pair<uint32_t, uint32_t>> layers) noexcept {
+  auto formatOf = [](uint32_t type) {
+    uint32_t format = 0;
+    while (format < GGUF_FMT_COUNT && !(kQuantFormats[format].ggml_type == type &&
+                                        (format == GGUF_FMT_MXFP4 || latentGridFormat(format))))
+      ++format;
+    return format;
+  };
+  uint64_t total = slotTableBytesFor(static_cast<uint32_t>(layers.size()));
+  bool plain = true;
+  uint64_t slots = 0;
+  for (const auto &[w1, w2] : layers) {
+    const uint32_t f1 = formatOf(w1), f2 = formatOf(w2);
+    if (f1 == GGUF_FMT_COUNT || f2 == GGUF_FMT_COUNT) return 0;
+    plain = plain && f1 == GGUF_FMT_MXFP4 && f2 == GGUF_FMT_MXFP4;
+    slots += (layerLayout(f1, f2).bytes() + 255u) & ~uint64_t{255};
+  }
+  if (plain) slots += layers.size() * kHostPageBytes;
+  return total + slots * LATENT_EXPERTS;
+}
+
 LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
                                      std::vector<std::vector<LatentExpertSource>> layers,
                                      std::shared_ptr<const void> sourcesOwner, LatentExpertStoreOptions options) {

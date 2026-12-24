@@ -24,6 +24,7 @@ public:
   static bool trunkIsQ8(const std::filesystem::path &directory) { return NemoChonk::trunkIsQ8(directory); }
   static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
+  static bool expertsNeedStore() noexcept { return NemoChonk::expertsNeedStore(); }
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
                                  bool externalDraft = false, uint32_t imagePatches = 0,
                                  bool streamedExperts = false) {

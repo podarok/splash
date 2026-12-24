@@ -95,6 +95,9 @@ public:
   [[nodiscard]] static uint64_t minimumBytes(uint32_t numLayers) noexcept;
   // Total bytes to hold every routed expert across `numLayers` layers.
   [[nodiscard]] static uint64_t totalBytes(uint32_t numLayers) noexcept;
+  // The same for GGUF layers, each given by its matrices' GGML types (w1, w2),
+  // in slots of its own size; 0 where a type is not one the store reads.
+  [[nodiscard]] static uint64_t totalBytes(std::span<const std::pair<uint32_t, uint32_t>> layers) noexcept;
 
   // ops::LatentExpertStream
   void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,

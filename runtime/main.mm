@@ -359,8 +359,15 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
   const uint64_t charged = governor.snapshot().chargedBytes;
   const uint64_t budget = limit > charged ? limit - charged : 0;
+  // Experts of the grid formats run from the store alone: with all of them in
+  // memory it is as large as they are and reads none once it is full.
+  const ResidentModel::ExpertStreaming everyExpert =
+      ResidentModel::expertsNeedStore()
+          ? ResidentModel::ExpertStreaming{.memoryBytes = allExperts, .floorBytes = allExperts}
+          : ResidentModel::ExpertStreaming{};
   switch (resources.expertMemory.mode) {
     case StreamedSetting::Mode::Off:
+      expertStreaming = everyExpert;
       break;
     case StreamedSetting::Mode::Size:
     case StreamedSetting::Mode::Loaded:
@@ -371,6 +378,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
         expertStreaming = {.memoryBytes = resources.expertMemory.bytes,
                            .floorBytes = resources.expertMemory.bytes,
                            .fileCache = resources.expertFileCache};
+      else expertStreaming = everyExpert;
       break;
     case StreamedSetting::Mode::Auto:
       if (residentBytes > budget) {
@@ -382,6 +390,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
         expertStreaming = {.memoryBytes = std::min(budget - nonExpert, allExperts),
                            .floorBytes = 0,
                            .fileCache = resources.expertFileCache};
+      } else {
+        expertStreaming = everyExpert;
       }
       break;
   }

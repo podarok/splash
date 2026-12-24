@@ -95,6 +95,12 @@ public:
   static void inspectDraft(const std::filesystem::path &configPath);
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
+  // Whether this pack's experts (trunkIsQ8 has read its header) run from the
+  // expert store alone, even with all of them in memory.
+  static bool expertsNeedStore() noexcept;
+  // Whether a store of this size reads experts while it serves: one that holds
+  // them all needs no prompt chunks grouped over a read.
+  static bool readsExperts(uint64_t expertMemoryBytes) noexcept;
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
                                  bool externalDraft = false, uint32_t imagePatches = 0,
                                  bool streamedExperts = false);
