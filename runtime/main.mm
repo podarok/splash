@@ -347,7 +347,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   auto admit = governor.allocationAdmission();
   std::unique_ptr<ResidentModel> target;
   const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
-  const bool q8Trunk = quantizeTrunk || ResidentModel::trunkIsQ8(resources.modelRoot / "target");
+  // Always asked: it also measures the pack's trunk and experts for the plan below.
+  const bool packTrunkQ8 = ResidentModel::trunkIsQ8(resources.modelRoot / "target");
+  const bool q8Trunk = quantizeTrunk || packTrunkQ8;
   const auto draftPath = resources.modelRoot / "draft";
   const std::optional<std::filesystem::path> draftDir =
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
