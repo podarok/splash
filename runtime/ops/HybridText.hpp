@@ -266,7 +266,9 @@ private:
 
   metal::MetalBackend &backend_;
   DenseLinear linear_;
-  uint32_t capacity_, context_, served_;
+  uint32_t capacity_, context_;
+  // Probe (I206): predict() lowers it for the predictor's own routing.
+  mutable uint32_t served_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer foreseenInput_, foreseenLogits_, foreseenRoutes_, foreseenScales_;

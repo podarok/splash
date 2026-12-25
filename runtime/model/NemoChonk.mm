@@ -608,6 +608,42 @@ void readGgufRaw(const GgufFile &file, const GgufTensor &t, std::span<uint8_t> d
 
 constexpr uint32_t kGgmlQ4K = 12, kGgmlQ5K = 13, kGgmlQ6K = 14, kGgmlIQ2XXS = 16, kGgmlIQ4XS = 23;
 
+// Probe (I206): 256 floats as one Q4_K block, each 32 of them on its own 16 levels; the inverse of dequantGgmlBlock.
+void encodeQ4K(const float *x, uint8_t *b) {
+  float step[8], least[8], maxStep = 0.f, maxLeast = 0.f;
+  for (uint32_t j = 0; j < 8; ++j) {
+    float low = 0.f, high = 0.f;
+    for (uint32_t i = 0; i < 32; ++i) low = std::min(low, x[j * 32u + i]), high = std::max(high, x[j * 32u + i]);
+    step[j] = (high - low) / 15.f;
+    least[j] = -low;
+    maxStep = std::max(maxStep, step[j]);
+    maxLeast = std::max(maxLeast, least[j]);
+  }
+  const __fp16 d = __fp16(maxStep / 63.f), dmin = __fp16(maxLeast / 63.f);
+  std::memcpy(b, &d, 2);
+  std::memcpy(b + 2, &dmin, 2);
+  uint32_t s[8], m[8];
+  for (uint32_t j = 0; j < 8; ++j) {
+    s[j] = float(d) > 0.f ? std::min(63u, uint32_t(std::lround(step[j] / float(d)))) : 0u;
+    m[j] = float(dmin) > 0.f ? std::min(63u, uint32_t(std::lround(least[j] / float(dmin)))) : 0u;
+  }
+  uint8_t *sc = b + 4;
+  for (uint32_t j = 0; j < 4; ++j) {
+    sc[j] = uint8_t(s[j] | (s[j + 4] >> 4) << 6);
+    sc[j + 4] = uint8_t(m[j] | (m[j + 4] >> 4) << 6);
+    sc[j + 8] = uint8_t((s[j + 4] & 15u) | (m[j + 4] & 15u) << 4);
+  }
+  for (uint32_t j = 0; j < 8; ++j) {
+    uint8_t *codes = b + 16 + (j >> 1) * 32u;
+    const float unit = float(d) * float(s[j]), zero = float(dmin) * float(m[j]);
+    for (uint32_t i = 0; i < 32; ++i) {
+      const long code = unit > 0.f ? std::clamp(std::lround((x[j * 32u + i] + zero) / unit), 0l, 15l) : 0l;
+      if (j & 1u) codes[i] = uint8_t(codes[i] | code << 4);
+      else codes[i] = uint8_t(code);
+    }
+  }
+}
+
 // One block of 256 weights of ggml's Q4_K, Q5_K, Q6_K, IQ4_XS or IQ2_XXS.
 void dequantGgmlBlock(uint32_t type, const uint8_t *b, float *out) {
   auto half = [](const uint8_t *p) {
@@ -883,14 +919,14 @@ public:
       auto norm = [&](const std::string &name) { return tensorBf16(*predFile, name, {WIDE_WIDTH}, 1u, WIDE_WIDTH); };
       result.predictor = {norm(p + "nextn.enorm.weight"),
                           norm(p + "nextn.hnorm.weight"),
-                          trunkMatrix(*predFile, p + "nextn.eh_proj.weight", WIDE_WIDTH, 2u * WIDE_WIDTH),
+                          predictorMatrix(*predFile, p + "nextn.eh_proj.weight", WIDE_WIDTH, 2u * WIDE_WIDTH),
                           norm(p + "attn_norm.weight"),
                           norm(p + "ffn_pre_exp_norm.weight"),
                           norm(p + "ffn_norm.weight"),
                           norm(p + "nextn.shared_head_norm.weight"),
                           sparse(*predFile, p),
-                          trunkMatrix(*predFile, p + "ffn_up_shexp.weight", LATENT_HIDDEN, WIDE_WIDTH),
-                          trunkMatrix(*predFile, p + "ffn_down_shexp.weight", WIDE_WIDTH, LATENT_HIDDEN),
+                          predictorMatrix(*predFile, p + "ffn_up_shexp.weight", LATENT_HIDDEN, WIDE_WIDTH),
+                          predictorMatrix(*predFile, p + "ffn_down_shexp.weight", WIDE_WIDTH, LATENT_HIDDEN),
                           latent(*predFile, p)};
     }
     return result;
@@ -1182,6 +1218,40 @@ private:
     const bool useQ8 = quantizeTrunk_ || t.type != ggml::kBF16;
     if (useQ8) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in);
     return {packBf16Parts(file, name, {{t, out, 0u}}, out, in), out, in};
+  }
+
+  // Probe (I206): a predictor matrix stored as Q8_0, loaded as Q4_K rows.
+  TextMatrix predictorMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
+    const GgufTensor &t = file.require(name);
+    if (!std::getenv("NANO_PRED_Q4") || t.type != ggml::kQ8_0 || in % 256u) return trunkMatrix(file, name, out, in);
+    TextMatrix m{{}, out, in};
+    m.trunkFormat = "q4k";
+    const uint64_t rowBytes = m.trunkRowBytes();
+    countFixed(rowBytes * out);
+    if (!storage_) return m;
+    m.values = storage_->loadBuffer(
+        name + ".q4k", rowBytes * out, [&file, t, out, in, name](std::span<uint8_t> dst, const MetalBuffer &) {
+          std::vector<uint8_t> raw(t.bytes);
+          readGgufRaw(file, t, raw);
+          std::memset(dst.data(), 0, dst.size());
+          double error = 0, norm = 0;
+          float x[256], back[256];
+          for (uint64_t at = 0, block = 0; block < uint64_t{out} * in / 256u; ++block) {
+            for (uint32_t g = 0; g < 8; ++g, at += 34u) {
+              uint16_t d16;
+              std::memcpy(&d16, raw.data() + at, 2);
+              const float d = fp16ToFloat(d16);
+              const auto *q = reinterpret_cast<const int8_t *>(raw.data() + at + 2);
+              for (uint32_t k = 0; k < 32u; ++k) x[g * 32u + k] = d * float(q[k]);
+            }
+            uint8_t *to = dst.data() + block * 144u;
+            encodeQ4K(x, to);
+            dequantGgmlBlock(kGgmlQ4K, to, back);
+            for (uint32_t i = 0; i < 256; ++i) error += (x[i] - back[i]) * (x[i] - back[i]), norm += x[i] * x[i];
+          }
+          std::fprintf(stderr, "probe_q4 tensor=%s relative_error=%.4f\n", name.c_str(), std::sqrt(error / norm));
+        });
+    return m;
   }
 
   Delta delta(const GgufFile &file, const std::string &p) {

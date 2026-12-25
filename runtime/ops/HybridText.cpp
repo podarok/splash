@@ -928,6 +928,14 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
     requireBytes(embedding.values, uint64_t{262144} * WIDE_WIDTH * 2, "prediction embeddings");
     graph.add("prediction_pair", {ids, embedding.values, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
   }
+  // Probe (I206): fewer routed experts for the predictor alone.
+  struct Served {
+    uint32_t &now;
+    uint32_t was;
+    ~Served() { now = was; }
+  } const restore{served_, served_};
+  if (const char *n = std::getenv("NANO_PRED_EXPERTS"))
+    served_ = std::min<uint32_t>(served_, std::max(1L, std::strtol(n, nullptr, 10)));
   project(graph, w.projection, expanded_, prediction, rows);
   auto norm = [&](MetalBuffer weight, MetalBuffer out) {
     graph.add("prediction_norm", {prediction, std::move(weight), std::move(out)}, {rows, 1, 1});
