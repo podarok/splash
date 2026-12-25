@@ -2206,6 +2206,18 @@ struct NemoChonk::Impl final {
     text.proposeProxy(graph, weights.output, screenHead, in, screenParams, batchGreedyIds, screenDist, rows);
   }
 
+  // A sampled row's logits from the screen: its candidates' alone. A grammar that allows none of them breaks.
+  void projectHead(CommandGraph &graph, const MetalBuffer &in, uint32_t rows) {
+    if (!screenOn || !weights.output.trunkFormat || !weights.output.tokenRows || rows > 8) {
+      text.project(graph, weights.output, in, batchLogits, rows, true);
+      return;
+    }
+    std::array<uint32_t, 8> masks{};
+    masks.fill(TEXT_ALLOW_ALL);
+    screenArgmax(graph, in, rows, masks);
+    text.screenLogits(graph, weights.output, batchLogits, rows);
+  }
+
   // External DFlash2 draft state (populated only when draftDirectory is given).
   uint32_t dflashMaskToken = 0;
   bool dflashBlockReadoutTaps = false;
@@ -3645,7 +3657,7 @@ struct NemoChonk::Impl final {
         for (const auto &item : batch)
           if (item.last) lanes[item.lane].usedGpuArgmax = true;
       } else {
-        text.project(graph, weights.output, headIn, batchLogits, totalVerifyRows, true);
+        projectHead(graph, headIn, totalVerifyRows);
         auto *maskPtr = static_cast<uint32_t *>(verifyRowMasks.contents());
         auto *fPtr = static_cast<TextLogitsFilterRow *>(filterRowParams.contents());
         for (const auto &item : batch) {
@@ -3867,8 +3879,11 @@ struct NemoChonk::Impl final {
           predLanes.push_back({p, 1u, L.used - 1 + j, L.pages});
           const uint32_t draftMask = item.options.allowMask ? item.options.allowMask : TEXT_ALLOW_ALL;
           const uint64_t seed = item.options.seed + uint64_t{j} * 0x9e3779b97f4a7c15ULL;
+          // Probe I214: SPLASH_DRAFT_SHARP=k drafts at the request's temperature divided by k.
+          static const char *sharpEnv = std::getenv("SPLASH_DRAFT_SHARP");
+          static const float sharp = sharpEnv ? std::strtof(sharpEnv, nullptr) : 1.0f;
           rowParamBase[j * numLanes + p] = TextDraftRowParams{draftMask,
-                                                              item.options.invTemperature,
+                                                              item.options.invTemperature * sharp,
                                                               static_cast<uint32_t>(seed & 0xffffffffULL),
                                                               static_cast<uint32_t>(seed >> 32),
                                                               0u,
@@ -4136,7 +4151,7 @@ struct NemoChonk::Impl final {
         for (const auto &item : batch)
           if (item.last) lanes[item.lane].usedGpuArgmax = true;
       } else {
-        text.project(graph, weights.output, headIn, batchLogits, totalVerifyRows, true);
+        projectHead(graph, headIn, totalVerifyRows);
         auto *maskPtr = static_cast<uint32_t *>(verifyRowMasks.contents());
         auto *fPtr = static_cast<TextLogitsFilterRow *>(filterRowParams.contents());
         for (const auto &item : batch) {
@@ -4427,6 +4442,17 @@ uint32_t NemoChonk::verifiedArgmax(uint32_t index, uint32_t laneIndex) const {
 std::span<const float> NemoChonk::verifiedLogits(uint32_t index, uint32_t laneIndex) const {
   const auto &L = impl_->laneAt(laneIndex);
   if (index > L.pending || !L.hasLogits) throw std::out_of_range("verification index");
+  static int dumps = 0;
+  if (std::getenv("SPLASH_HEAD_DUMP") && dumps < 4) {
+    ++dumps;
+    const float *row = static_cast<const float *>(impl_->batchLogits.contents()) + uint64_t{L.verifyOffset + index} * vocabulary;
+    uint32_t on = 0, best = 0;
+    for (uint32_t t = 0; t < vocabulary; ++t) {
+      if (row[t] > -1e30f) ++on;
+      if (row[t] > row[best]) best = t;
+    }
+    std::fprintf(stderr, "probe: row %u on %u best %u value %g first %g\n", L.verifyOffset + index, on, best, row[best], row[0]);
+  }
   return {static_cast<const float *>(impl_->batchLogits.contents()) + uint64_t{L.verifyOffset + index} * vocabulary,
           vocabulary};
 }
