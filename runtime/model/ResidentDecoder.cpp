@@ -3,7 +3,6 @@
 
 #include "AwakeClock.hpp"
 #include "metal/abi/LatentExperts.h"
-#include "metal/abi/SparseSelect.h"
 
 #include <algorithm>
 #include <cmath>
@@ -249,11 +248,6 @@ struct ResidentDecoder::Sequence final {
   bool constrained, ignoreEos, tools, thinking;
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0, limit = 0, generated = 0;
-  double mtpAcceptEma = 0.70;
-  double dflashAccNum = 3.5;
-  double dflashAccDen = 5.0;
-  uint32_t draftCooldown = 0;
-  uint32_t mtpCooldown = 0;
   LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
   std::unordered_map<uint32_t, uint32_t> counts;
@@ -294,98 +288,29 @@ struct ResidentDecoder::Sequence final {
     return !hasPenalties();
   }
 
-  // Past the sparse key limit, each target step also pays for selection.
-  bool longContext() const { return prefill + generated > SPARSE_KEYS; }
-
-  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false, bool streamedExperts = false) {
+  // A fixed count a lane drafts: the most rows a verify block of that many
+  // lanes holds, as every family drafts a fixed depth (Runtime's
+  // kDecodeRows - 1). An estimator that scaled this to what a stretch
+  // accepted needs an A/B against this rule first (CONTRIBUTING.md).
+  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false) {
     if (limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
     if (externalDraft) {
       if (!predicts(2u) || activeLanes >= 4) return 0;
-      uint32_t maxCap = activeLanes == 1 ? NemoChonk::maxExternalProposals : (activeLanes == 2 ? 3u : 1u);
-      maxCap = std::min(maxCap, remaining);
+      uint32_t cap = activeLanes == 1 ? NemoChonk::maxExternalProposals : (activeLanes == 2 ? 3u : 1u);
+      cap = std::min(cap, remaining);
       if (thinking && budget) {
         if (generated + 2 >= budget->tokens) return 0;
-        maxCap = std::min(maxCap, budget->tokens - generated - 2);
+        cap = std::min(cap, budget->tokens - generated - 2);
       }
-      if (!maxCap) return 0;
-      if (draftCooldown > 0) {
-        --draftCooldown;
-        if (draftCooldown > 0) return 0;
-        // Probe after cooldown so drafting recovers when output becomes predictable.
-        dflashAccNum = std::max(dflashAccNum, 0.48 * dflashAccDen);
-        return std::min<uint32_t>(2u, maxCap);
-      }
-      const double p = std::clamp(dflashAccNum / std::max(dflashAccDen, 1e-6), 0.05, 0.95);
-      const double singleMs = activeLanes == 1 ? (longContext() ? 18.0 : 14.0) : (activeLanes == 2 ? 21.5 : 29.5);
-      const double baseMs = singleMs + (streamedExperts ? 4.3 : 3.8);
-      const double rowMs = activeLanes == 1 ? (streamedExperts ? 3.8 : 2.4) : (activeLanes == 2 ? 4.0 : 4.8);
-      uint32_t bestK = longContext() ? 1u : 0u;
-      double bestRate = longContext() ? 0.0 : (1.0 / singleMs);
-      double expected = 1.0, pPow = 1.0;
-      for (uint32_t k = 1; k <= maxCap; ++k) {
-        pPow *= p;
-        expected += pPow;
-        const double rate = expected / (baseMs + rowMs * k);
-        if (rate > bestRate) {
-          bestRate = rate;
-          bestK = k;
-        }
-      }
-      if (!bestK) draftCooldown = 6u;
-      return bestK;
+      return cap;
     }
     if (!predicts()) return 0;
-    uint32_t cap = NemoChonk::predictionDepth;
-    if (activeLanes >= 4) {
-      // With 512 routed MXFP4 experts (top-10/tok), B >= 4 lanes already
-      // saturate distinct experts; skipping MTP avoids 3x draft passes and
-      // 4x verify-row expansion while keeping predictor KV warm for resume.
-      return 0;
-    } else if (activeLanes == 3) {
-      cap = 1;
-    } else if (activeLanes == 2) {
-      // Streamed experts, a command for both lanes on an M3 Pro: 45.7, 57.8,
-      // 80.5 and 91.1 ms with 0 to 3 drafts a lane. A second draft alone never
-      // pays; three pay once three quarters are accepted.
-      // ponytail: one chip's costs; measure them at the start where another differs.
-      if (streamedExperts)
-        cap = mtpAcceptEma >= 0.76 ? 3u : 1u;
-      else
-        cap = mtpAcceptEma >= 0.70 ? 3u : 2u;
-    } else if (!longContext() && mtpCooldown > 0) {
-      return 0;
-    } else if (streamedExperts) {
-      // One lane on the same Mac: 32.4, 42.4, 46.5 and 55.6 ms.
-      cap = mtpAcceptEma >= 0.78 ? 3u : (mtpAcceptEma >= 0.36 ? 2u : 1u);
-    } else {
-      cap = mtpAcceptEma >= 0.55 ? 3u : (mtpAcceptEma >= 0.34 ? 2u : 1u);
-    }
-    return std::min(cap, remaining);
-  }
-
-  void noteMtpAcceptance(uint32_t drafted, uint32_t accepted, bool externalDraft = false) {
-    if (!drafted) return;
-    const uint32_t denom = std::min(drafted, accepted + 1);
-    if (externalDraft) {
-      // Ratio of decayed accepted successes to Bernoulli verification trials is
-      // an unbiased geometric acceptance estimator (avoiding Jensen's downward
-      // bias in E[accepted / min(drafted, accepted + 1)]).
-      constexpr double decay = 0.85;
-      dflashAccNum = decay * dflashAccNum + double(accepted);
-      dflashAccDen = decay * dflashAccDen + double(denom);
-      return;
-    }
-    const double observed = double(accepted) / double(denom);
-    mtpAcceptEma = 0.85 * mtpAcceptEma + 0.15 * observed;
-    if (!longContext() && mtpAcceptEma < 0.10) {
-      mtpCooldown = 4;
-      mtpAcceptEma = 0.22;
-    }
-  }
-
-  void noteMtpSkipped() {
-    if (mtpCooldown > 0) --mtpCooldown;
+    // With 512 routed MXFP4 experts (top-10/tok), B >= 4 lanes already
+    // saturate distinct experts; skipping MTP avoids 3x draft passes and
+    // 4x verify-row expansion while keeping predictor KV warm for resume.
+    if (activeLanes >= 4) return 0;
+    return std::min(activeLanes == 3 ? 1u : NemoChonk::predictionDepth, remaining);
   }
 
   bool usesGpuVerifyArgmax(uint32_t lookahead = NemoChonk::predictionDepth + 1) const {
@@ -748,9 +673,6 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
-  sequence.draftCooldown = 0;
-  sequence.dflashAccNum = 3.5;
-  sequence.dflashAccDen = 5.0;
   sequence.lookup = LookupIndex();
   sequence.lookup.append(request.prompt);
   // Always keep predictor KV and prevReadout current when a predictor is
@@ -1063,7 +985,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const uint32_t room = pageCap > usedNow + 1 ? (pageCap - usedNow - 1) : 0u;
     uint32_t count =
         (externalDraft || model_.hasPredictor())
-            ? std::min(s.targetProposals(activeLanes, externalDraft, model_.streamsExperts()), room)
+            ? std::min(s.targetProposals(activeLanes, externalDraft), room)
             : 0u;
     uint32_t extCount = 0;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};
@@ -1132,7 +1054,6 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         auto &s = *sequences_.at(e.requestId);
         auto &r = results[e.resultIndex];
         if (!e.count) {
-          s.noteMtpSkipped();
           if (e.gpuArgmax) {
             model_.finishStep(e.lane, false);
             const uint32_t next = model_.verifiedArgmax(0, e.lane);
@@ -1233,8 +1154,6 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             ++r.acceptedDraftTokens;
           }
         }
-        if (!e.isLookup && r.failure.empty() && !r.finished)
-          s.noteMtpAcceptance(verifyLimit, r.acceptedDraftTokens, e.isDFlash);
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);
       }
       // After every lane's rows are committed: a step that fell short of the position leaves no checkpoint.
