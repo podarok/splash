@@ -3411,9 +3411,9 @@ inline void text_proxy_select_top64(device const float *cand_val, device const u
                                     uint tid, uint lane, uint sg) {
   device const float *cv = cand_val + ulong(row) * n_cands;
   device const uint *cr = cand_row + ulong(row) * n_cands;
-  float lv[9];
-  uint lr[9];
-  for (uint k = 0; k < 9u; ++k) {
+  float lv[48];
+  uint lr[48];
+  for (uint k = 0; k < 48u; ++k) {
     const uint idx = k * 512u + tid;
     if (idx < n_cands) {
       const float v = cv[idx];
@@ -3428,7 +3428,7 @@ inline void text_proxy_select_top64(device const float *cand_val, device const u
     float t_best = -INFINITY;
     uint t_row = UINT_MAX;
     uint t_pos = 0u;
-    for (uint k = 0; k < 9u; ++k) {
+    for (uint k = 0; k < 48u; ++k) {
       if (lv[k] > t_best || (lv[k] == t_best && lr[k] < t_row)) {
         t_best = lv[k];
         t_row = lr[k];

@@ -2194,6 +2194,18 @@ struct NemoChonk::Impl final {
   std::vector<uint32_t> proxyDirtySlots;
   uint32_t proxyCtxCursor = 0;
 
+  // Probe I047: SPLASH_HEAD_SCREEN=1 takes a greedy token from a 2-bit screen of all head rows and an exact
+  // rescore of its top 64, instead of every row's logit.
+  const bool screenOn = std::getenv("SPLASH_HEAD_SCREEN") && std::getenv("SPLASH_HEAD_SCREEN")[0] == '1';
+  ops::ProxyDraftHead screenHead;
+  MetalBuffer screenParams, screenDist;
+
+  void screenArgmax(CommandGraph &graph, const MetalBuffer &in, uint32_t rows, const std::array<uint32_t, 8> &masks) {
+    auto *params = static_cast<TextDraftRowParams *>(screenParams.contents());
+    for (uint32_t r = 0; r < rows; ++r) params[r] = TextDraftRowParams{masks[r], 0.0f, 0u, 0u, 0u, {}};
+    text.proposeProxy(graph, weights.output, screenHead, in, screenParams, batchGreedyIds, screenDist, rows);
+  }
+
   // External DFlash2 draft state (populated only when draftDirectory is given).
   uint32_t dflashMaskToken = 0;
   bool dflashBlockReadoutTaps = false;
@@ -2790,6 +2802,24 @@ struct NemoChonk::Impl final {
     CommandGraph initGraph(8);
     text.packProxyRows(initGraph, weights.output, proxyHead, proxyPackPairs, baseCount, draftList.empty(), 0u);
     static_cast<void>(backend.submitCommandAsync(initGraph.command()).wait());
+    if (screenOn && weights.output.trunkFormat) {
+      const uint32_t rows = weights.output.outputs;
+      screenHead.capacityRows = (rows + TEXT_PROXY_TILE_ROWS - 1u) / TEXT_PROXY_TILE_ROWS * TEXT_PROXY_TILE_ROWS;
+      screenHead.activeRows = rows;
+      const uint64_t lanes32 = uint64_t{screenHead.capacityRows} * TEXT_PROXY_GPS;
+      screenHead.codes = shared(backend, lanes32 * 16u, "screen head codes");
+      screenHead.scales = shared(backend, lanes32 * 4u, "screen head scales");
+      screenHead.dv2v = shared(backend, uint64_t{screenHead.capacityRows} * 4u, "screen head vocab");
+      screenParams = shared(backend, 8u * sizeof(TextDraftRowParams), "screen head params");
+      screenDist = shared(backend, 8u * sizeof(TextProxySampleDist), "screen head dist");
+      std::memset(screenHead.codes.contents(), 0, lanes32 * 16u);
+      std::memset(screenHead.scales.contents(), 0, lanes32 * 4u);
+      std::fill_n(static_cast<uint32_t *>(screenHead.dv2v.contents()), screenHead.capacityRows, UINT32_MAX);
+      CommandGraph screenGraph(8);
+      text.packProxyRows(screenGraph, weights.output, screenHead, proxyPackPairs, rows, true, 0u);
+      static_cast<void>(backend.submitCommandAsync(screenGraph.command()).wait());
+      std::fprintf(stderr, "probe: head screen over %u rows\n", rows);
+    }
   }
 
   void releaseKvHistory() {
@@ -3591,7 +3621,16 @@ struct NemoChonk::Impl final {
 
     if (totalVerifyRows > 0) {
       const MetalBuffer &headIn = draftHidden;
-      if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.trunkFormat) {
+      if (allLastGpuArgmax && totalVerifyRows <= 8 && screenOn && weights.output.trunkFormat) {
+        std::array<uint32_t, 8> masks{};
+        for (const auto &item : batch) {
+          if (!item.last) continue;
+          auto &L = lanes[item.lane];
+          for (uint32_t r = 0; r < L.verifyCount; ++r) masks[L.verifyOffset + r] = item.options.allowMask;
+          L.usedGpuArgmax = true;
+        }
+        screenArgmax(graph, headIn, totalVerifyRows, masks);
+      } else if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.trunkFormat) {
         if (sameAllowMask) {
           text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
         } else {
@@ -4073,7 +4112,16 @@ struct NemoChonk::Impl final {
         headIn = draftHidden;
       }
 
-      if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.trunkFormat) {
+      if (allLastGpuArgmax && totalVerifyRows <= 8 && screenOn && weights.output.trunkFormat) {
+        std::array<uint32_t, 8> masks{};
+        for (const auto &item : batch) {
+          if (!item.last) continue;
+          auto &L = lanes[item.lane];
+          for (uint32_t r = 0; r < L.verifyCount; ++r) masks[L.verifyOffset + r] = item.options.allowMask;
+          L.usedGpuArgmax = true;
+        }
+        screenArgmax(graph, headIn, totalVerifyRows, masks);
+      } else if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.trunkFormat) {
         if (sameAllowMask) {
           text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
         } else {

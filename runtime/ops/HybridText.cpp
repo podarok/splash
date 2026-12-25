@@ -117,8 +117,9 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   mqaMeta_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * 8);
   proxyXHalf_ = bytes(uint64_t{8} * WIDE_WIDTH * 2);
   proxyXBias_ = bytes(uint64_t{8} * TEXT_PROXY_BLOCKS * 4);
-  proxyCandVal_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
-  proxyCandRow_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
+  // Probe I047: room for a screen of the target head's rows.
+  proxyCandVal_ = bytes(uint64_t{8} * 6144 * 4 * 4);
+  proxyCandRow_ = bytes(uint64_t{8} * 6144 * 4 * 4);
 }
 
 void HybridText::initializeConstants() const noexcept {
@@ -1040,7 +1041,7 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
                               const MetalBuffer &in, const MetalBuffer &rowParams, const MetalBuffer &idsOut,
                               const MetalBuffer &sampleDist, uint32_t rows) const {
   if (!rows || rows > 8 || head.inputs != WIDE_WIDTH || !proxy.activeRows || proxy.activeRows > proxy.capacityRows ||
-      proxy.capacityRows > TEXT_PROXY_TOTAL_ROWS || proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
+      proxy.capacityRows > 6144u * TEXT_PROXY_TILE_ROWS || proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
     throw std::invalid_argument("invalid proxy draft proposal");
   const uint32_t nTiles = (proxy.activeRows + TEXT_PROXY_TILE_ROWS - 1u) / TEXT_PROXY_TILE_ROWS;
   const uint64_t capTiles = proxy.capacityRows / TEXT_PROXY_TILE_ROWS;
