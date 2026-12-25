@@ -290,7 +290,9 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                                                        : (epilogue == TextEpilogue::Add ? kSingleAdd : kSingleBf16));
     graph.add(table[rows - 5], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows, m.stride},
               {(m.outputs + 3) / 4, 1, 1}, {128, 1, 1});
-  } else if (rows >= 16 && m.inputs % 32 == 0) {
+  } else if (rows >= 16 && m.inputs % 32 == 0 &&
+             KernelCalibration::of(backend_.capabilities()).matmulLanes == MatmulLanes::Quads) {
+    // The float tile is compiled for lanes of four columns: on lanes of pairs it permutes the product silently.
     const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}, 0};
     graph.add(floatOutput ? "gguf_float_na_bf16_f32" : "gguf_float_na_bf16_bf16",
               {x, m.values, out, m.values, out}, p, {(m.outputs + 31) / 32, (rows + 63) / 64, 1}, {128, 1, 1});
