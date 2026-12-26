@@ -101,6 +101,12 @@ struct NemoKv final {
   uint32_t window = 0;
   // As many tokens behind the window keep theirs, in the pages attention chose keys of most often for their age.
   uint32_t kept = 0;
+  // The target's first `earlyLayers` sparse layers keep theirs as `early`: a loss there moves the predictions most.
+  ops::SparseKv early = ops::SparseKv::Fp8;
+  uint32_t earlyLayers = 0;
+  [[nodiscard]] constexpr ops::SparseKv layer(size_t sparse) const noexcept {
+    return sparse < earlyLayers ? early : target;
+  }
   static constexpr uint32_t maximumRefined = 65'536;
   bool operator==(const NemoKv &) const = default;
 };
