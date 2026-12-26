@@ -2163,9 +2163,9 @@ static uint32_t finePageCount(const NemoKv &kv, uint64_t rows, uint32_t lanes) {
 }
 
 static uint64_t finePageBytes(const NemoLayout &layout) {
-  const uint64_t layers =
-      (layout.kv.target == ops::SparseKv::Int4 ? static_cast<uint64_t>(std::ranges::count(kLayers, '*')) : 0u) +
-      (layout.hasPredictor && layout.kv.predictor == ops::SparseKv::Int4);
+  uint64_t layers = layout.hasPredictor && layout.kv.predictor == ops::SparseKv::Int4;
+  for (size_t i = 0; i < static_cast<size_t>(std::ranges::count(kLayers, '*')); ++i)
+    layers += layout.kv.layer(i) == ops::SparseKv::Int4;
   return layers * kv::kPageTokens * SPARSE_MQA_WIDTH;
 }
 
@@ -2930,13 +2930,14 @@ struct NemoChonk::Impl final {
     auto scales = [&](const char *name, const ops::SparseKvFormat &format) {
       return format.scaleBytes ? cache(name, positions * format.scaleBytes) : MetalBuffer{};
     };
-    const auto &targetKv = ops::sparseKvFormat(kvFormats.target);
     const auto &predictorKv = ops::sparseKvFormat(kvFormats.predictor);
-    for (size_t i = 0; i < targetSparse; ++i)
-      history.push_back({cache("sparse keys", positions * targetKv.bytes), scales("sparse key scales", targetKv),
-                         cache("sparse values", positions * targetKv.bytes), scales("sparse value scales", targetKv),
+    for (size_t i = 0; i < targetSparse; ++i) {
+      const auto &layerKv = ops::sparseKvFormat(kvFormats.layer(i));
+      history.push_back({cache("sparse keys", positions * layerKv.bytes), scales("sparse key scales", layerKv),
+                         cache("sparse values", positions * layerKv.bytes), scales("sparse value scales", layerKv),
                          cache("index keys", positions * SPARSE_INDEX_WIDTH), cache("index scales", indexScaleBytes),
-                         kvFormats.target});
+                         layerKv.kv});
+    }
     if (hasPredictor) {
       history.push_back({cache("predictor keys", positions * predictorKv.bytes),
                          scales("predictor key scales", predictorKv),
@@ -4876,8 +4877,9 @@ uint64_t NemoChonk::pageBytes(NemoLayout layout) {
     return 2 * (format.bytes + format.scaleBytes) + SPARSE_INDEX_WIDTH +
            ops::SparseHistory::indexScaleBytes(layout.int8Activations);
   };
-  return kv::kPageTokens *
-         (targetLayers * layerBytes(layout.kv.target) + layout.hasPredictor * layerBytes(layout.kv.predictor));
+  uint64_t bytes = layout.hasPredictor * layerBytes(layout.kv.predictor);
+  for (size_t i = 0; i < targetLayers; ++i) bytes += layerBytes(layout.kv.layer(i));
+  return kv::kPageTokens * bytes;
 }
 
 uint64_t NemoChonk::kvPageBytes() const noexcept {
