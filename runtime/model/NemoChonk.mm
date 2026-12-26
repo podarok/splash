@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -4795,15 +4796,66 @@ std::string NemoChonk::packIdentity(const std::filesystem::path &root) {
   }
 }
 
-uint64_t NemoChonk::stateSnapshotBytes(bool externalDraft) {
+namespace {
+constexpr size_t kMemoryValues = size_t{GDP_OUTPUT} * GDP_KEY;
+constexpr size_t statesGroup(NemoStates states) { return states == NemoStates::Fp16 ? 128 : 32; }
+
+// Scales, then codes: each group over its largest magnitude, which takes the last code.
+template <class Code> void packGroups(const float *memory, uint8_t *packed, size_t group, float top) {
+  auto *scales = reinterpret_cast<float *>(packed);
+  auto *codes = reinterpret_cast<Code *>(packed + kMemoryValues / group * 4);
+  for (size_t g = 0; g < kMemoryValues / group; ++g) {
+    const float *values = memory + g * group;
+    // Magnitudes order as their bits do, and integers vectorize.
+    int32_t peak = 0;
+    for (size_t i = 0; i < group; ++i) peak = std::max(peak, std::bit_cast<int32_t>(values[i]) & 0x7FFFFFFF);
+    const float scale = std::bit_cast<float>(peak) / top;
+    const bool usable = std::isnormal(scale);
+    scales[g] = usable ? scale : 0.0F;
+    for (size_t i = 0; i < group; ++i) {
+      const float level = usable ? values[i] / scale : 0.0F;
+      if constexpr (std::is_same_v<Code, int8_t>) codes[g * group + i] = static_cast<int8_t>(std::rint(level));
+      else codes[g * group + i] = static_cast<Code>(level);
+    }
+  }
+}
+
+template <class Code> void unpackGroups(const uint8_t *packed, float *memory, size_t group) {
+  const auto *scales = reinterpret_cast<const float *>(packed);
+  const auto *codes = reinterpret_cast<const Code *>(packed + kMemoryValues / group * 4);
+  for (size_t g = 0; g < kMemoryValues / group; ++g)
+    for (size_t i = 0; i < group; ++i) memory[g * group + i] = float(codes[g * group + i]) * scales[g];
+}
+} // namespace
+
+uint64_t NemoChonk::packedMemoryBytes(NemoStates states) noexcept {
+  if (states == NemoStates::Exact) return ops::DeltaProduct::stateBytes;
+  return kMemoryValues / statesGroup(states) * 4 + kMemoryValues * (states == NemoStates::Fp16 ? 2 : 1);
+}
+
+void NemoChonk::packMemory(NemoStates states, const float *memory, uint8_t *packed) noexcept {
+  if (states == NemoStates::Exact) std::memcpy(packed, memory, ops::DeltaProduct::stateBytes);
+  else if (states == NemoStates::Fp16) packGroups<_Float16>(memory, packed, statesGroup(states), 1.0F);
+  else packGroups<int8_t>(memory, packed, statesGroup(states), 127.0F);
+}
+
+void NemoChonk::unpackMemory(NemoStates states, const uint8_t *packed, float *memory) noexcept {
+  if (states == NemoStates::Exact) std::memcpy(memory, packed, ops::DeltaProduct::stateBytes);
+  else if (states == NemoStates::Fp16) unpackGroups<_Float16>(packed, memory, statesGroup(states));
+  else unpackGroups<int8_t>(packed, memory, statesGroup(states));
+}
+
+uint64_t NemoChonk::stateSnapshotBytes(bool externalDraft, NemoStates states) {
   const uint64_t deltaLayers = static_cast<uint64_t>(std::ranges::count(kLayers, 'M'));
-  uint64_t perLayer = ops::DeltaProduct::stateBytes;
+  uint64_t perLayer = packedMemoryBytes(states);
   for (uint32_t j = 0; j < 3; ++j) perLayer += uint64_t{GDP_TAPS - 1} * ops::DeltaProduct::widths[j] * 2;
   const uint64_t base = deltaLayers * perLayer + Impl::rowBytes;
   return externalDraft ? (base + ops::DraftAttention::contextWindowBytes(WIDE_WIDTH)) : base;
 }
 
-uint64_t NemoChonk::snapshotBytes() const noexcept { return stateSnapshotBytes(impl_->hasExternalDraft); }
+uint64_t NemoChonk::snapshotBytes() const noexcept {
+  return stateSnapshotBytes(impl_->hasExternalDraft, impl_->kvFormats.states);
+}
 
 void NemoChonk::captureState(uint32_t laneIndex, std::span<uint8_t> dst) const { writeState(laneIndex, 0u, dst); }
 
@@ -4832,10 +4884,9 @@ void NemoChonk::writeState(uint32_t laneIndex, uint32_t back, std::span<uint8_t>
       std::memcpy(dst.data() + off, src, bytes);
       off += bytes;
     }
-    const size_t memBytes = ops::DeltaProduct::stateBytes;
-    const auto *src = static_cast<const uint8_t *>(s.memory.contents()) + slot * memBytes;
-    std::memcpy(dst.data() + off, src, memBytes);
-    off += memBytes;
+    packMemory(impl_->kvFormats.states, static_cast<const float *>(s.memory.contents()) + slot * kMemoryValues,
+               dst.data() + off);
+    off += packedMemoryBytes(impl_->kvFormats.states);
   }
   // The newest row's readout is kept per lane; an earlier one is still in the step's rows.
   const auto *readout =
@@ -4862,9 +4913,8 @@ void NemoChonk::restoreState(uint32_t laneIndex, uint32_t boundary, std::span<co
       std::memcpy(s.history[j].contents(), src.data() + off, bytes);
       off += bytes;
     }
-    const size_t memBytes = ops::DeltaProduct::stateBytes;
-    std::memcpy(s.memory.contents(), src.data() + off, memBytes);
-    off += memBytes;
+    unpackMemory(impl_->kvFormats.states, src.data() + off, static_cast<float *>(s.memory.contents()));
+    off += packedMemoryBytes(impl_->kvFormats.states);
     s.slot = 0;
   }
   auto *readout = static_cast<uint8_t *>(impl_->prevReadouts.contents()) + size_t{laneIndex} * Impl::rowBytes;

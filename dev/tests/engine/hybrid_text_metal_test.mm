@@ -2082,6 +2082,33 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     model.commit(0);
   }
 
+  // A delta layer's memory through a cached copy: within half a code of its group's largest value, zeros stay zeros.
+  {
+    const size_t values = splash::ops::DeltaProduct::stateBytes / sizeof(float);
+    std::vector<float> memory(values), back(values);
+    for (size_t i = 0; i < values; ++i)
+      memory[i] = i < 256 ? 0.0F : std::sin(float(i) * 0.37F) * std::exp2(float(int((i / 128) % 60) - 30));
+    using splash::model::NemoStates;
+    for (const auto states : {NemoStates::Exact, NemoStates::Fp16, NemoStates::Int8}) {
+      std::vector<uint8_t> packed(NemoChonk::packedMemoryBytes(states));
+      NemoChonk::packMemory(states, memory.data(), packed.data());
+      std::ranges::fill(back, -1.0F);
+      NemoChonk::unpackMemory(states, packed.data(), back.data());
+      const size_t group = states == NemoStates::Int8 ? 32 : 128;
+      const float half = states == NemoStates::Exact ? 0.0F : states == NemoStates::Fp16 ? 0x1p-11F : 0.501F / 127.0F;
+      for (size_t g = 0; g < values; g += group) {
+        float peak = 0.0F;
+        for (size_t i = g; i < g + group; ++i) peak = std::max(peak, std::abs(memory[i]));
+        for (size_t i = g; i < g + group; ++i)
+          require(std::abs(back[i] - memory[i]) <= peak * half, "a packed delta memory is off by more than half a code");
+      }
+    }
+    require(NemoChonk::packedMemoryBytes(NemoStates::Exact) == splash::ops::DeltaProduct::stateBytes &&
+                NemoChonk::stateSnapshotBytes(false, NemoStates::Int8) <
+                    NemoChonk::stateSnapshotBytes(false, NemoStates::Fp16),
+            "packed state sizes");
+  }
+
   // Cached KV pages must survive idle weight release and restore intact so
   // prefix-cache hits produce identical next-token logits afterward.
   {

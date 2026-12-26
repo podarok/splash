@@ -93,10 +93,15 @@ struct NemoProposalDist final {
   std::span<const float> probs;
 };
 
+// What a cached copy of the delta layers' FP32 memory holds, beside an FP32 scale a group of values: FP16 a scale per
+// 128 values, INT8 one per 32.
+enum class NemoStates : uint8_t { Exact, Fp16, Int8 };
+
 // --sparse-kv-format: the sparse layers' keys and values and the predictor's.
 struct NemoKv final {
   ops::SparseKv target = ops::SparseKv::Fp8;
   ops::SparseKv predictor = ops::SparseKv::Fp8;
+  NemoStates states = NemoStates::Exact;
   bool operator==(const NemoKv &) const = default;
 };
 
@@ -244,7 +249,11 @@ public:
   // model.json records of them: the same for the same pack wherever its files
   // lie and whenever they were written. std::invalid_argument without them.
   static std::string packIdentity(const std::filesystem::path &root);
-  static uint64_t stateSnapshotBytes(bool externalDraft = false);
+  static uint64_t stateSnapshotBytes(bool externalDraft = false, NemoStates states = NemoStates::Exact);
+  // A delta layer's memory as a cached copy holds it, and back.
+  static uint64_t packedMemoryBytes(NemoStates states) noexcept;
+  static void packMemory(NemoStates states, const float *memory, uint8_t *packed) noexcept;
+  static void unpackMemory(NemoStates states, const uint8_t *packed, float *memory) noexcept;
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
   void captureState(uint32_t lane, std::span<uint8_t> dst) const;
   // The state of `tokens`, a position the lane's last decode step reached: what a reply's checkpoint holds. False
