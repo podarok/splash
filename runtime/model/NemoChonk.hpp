@@ -241,6 +241,9 @@ public:
   [[nodiscard]] metal::CommandTicket submitBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
                                                  Phase phase);
   [[nodiscard]] uint32_t proposal(uint32_t index, uint32_t lane = 0) const;
+  // Experiment of I263 to I265 (EC_PROBE): the output head over the state after layer 0 to 39 of a decode step's row, or
+  // over the predictor's own state for draft `row` with layer 40.
+  [[nodiscard]] std::span<const float> probedLogits(uint32_t layer, uint32_t row) const;
   [[nodiscard]] uint32_t dflashProposalCount(uint32_t lane = 0) const;
   [[nodiscard]] NemoProposalDist proposalDist(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;

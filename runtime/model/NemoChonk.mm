@@ -2361,6 +2361,15 @@ struct NemoChonk::Impl final {
   MetalBuffer draftRowParams, packVerifyMeta, packCacheMeta, gatherIndices;
   MetalBuffer mtpCacheTokens, mtpCacheHidden;
   MetalBuffer batchGreedyIds, verifyRowMasks, batchLogits;
+  // Experiment of I263 to I265, never for a pull request. EC_PROBE set: a decode step of one lane also reads the state
+  // after every layer, and each draft's state, through the output head. Rows: by layer, then the predictor's drafts.
+  static constexpr uint32_t kProbeRows = 40u * 3u + 3u;
+  const bool probing = std::getenv("EC_PROBE") != nullptr;
+  MetalBuffer probeHidden, probeLogits;
+  uint32_t probedRows = 0, probedDrafts = 0;
+  MetalBuffer probeRow(uint32_t row, uint32_t rows) {
+    return backend.view(probeHidden, uint64_t{row} * rowBytes, uint64_t{rows} * rowBytes);
+  }
   MetalBuffer filterRowParams, filterSummaries, filterTgSums, filterCandidates;
 
   // Built-in 2-bit proxy draft head + 512-token dynamic context ring.
@@ -2852,6 +2861,10 @@ struct NemoChonk::Impl final {
     verifyRowMasks = shared(backend, uint64_t{maxVerifyTotal} * 4, "verify row masks");
     const uint32_t logitsRows = std::max(maxVerifyTotal, dflashHeadStorageRows);
     batchLogits = shared(backend, uint64_t{logitsRows} * vocabulary * 4, "batch output logits");
+    if (probing) {
+      probeHidden = shared(backend, uint64_t{kProbeRows} * rowBytes, "probe states");
+      probeLogits = shared(backend, uint64_t{kProbeRows} * vocabulary * 4, "probe logits");
+    }
     if (!keptTokens.empty()) {
       ops::TextMatrix &head = weights.output;
       head.vocabulary = vocabulary;
@@ -4187,7 +4200,11 @@ struct NemoChonk::Impl final {
         auto distView = backend.view(proxySampleDist, uint64_t{j} * numLanes * sizeof(TextProxySampleDist),
                                      uint64_t{activeP} * sizeof(TextProxySampleDist));
         text.proposeProxy(graph, weights.output, proxyHead, text.prediction, rpView, outIds, distView, activeP);
+        if (probing && j < 3u)
+          ops::RowCopy::add(graph, text.prediction, {0u, WIDE_WIDTH, 0u}, probeHidden,
+                            {40u * 3u + j, WIDE_WIDTH, 0u}, 1u, WIDE_WIDTH);
       }
+      probedDrafts = std::min(maxProp, 3u);
       text.packVerifyIds(graph, anchorIds, draftIds, packVerifyMeta, targetIds, P);
     }
     // 2. Batched target forward pass across all lanes' rows.
@@ -4256,9 +4273,16 @@ struct NemoChonk::Impl final {
       }
       pendingWriter = &m.writer;
     };
+    const bool probe = probing && !isPrefillStep && batch.size() == 1 && totalRows <= 3u && weights.layers.size() == 40u;
+    probedRows = probe ? totalRows : 0u;
     for (size_t layerIdx = 0; layerIdx < weights.layers.size(); ++layerIdx) {
       const auto &layer = weights.layers[layerIdx];
       bool inputReady = false;
+      if (probe && layerIdx) {
+        if (pendingWriter) text.write(graph, *pendingWriter, totalRows);
+        pendingWriter = nullptr;
+        text.read(graph, weights.readout, probeRow(uint32_t(layerIdx - 1) * totalRows, totalRows), totalRows);
+      }
       if (layer.ffn && layer.ffn->shortcut) {
         if (layer.mixer) {
           emitReadPair(layer.ffn->shortcut->reader, text.shortcut, layer.mixer->reader, text.input);
@@ -4456,6 +4480,16 @@ struct NemoChonk::Impl final {
           text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterTgSums, filterCandidates,
                             totalVerifyRows, vocabulary);
       }
+    }
+
+    if (probe && anyReadout) {
+      ops::RowCopy::add(graph, batchReadout, {0u, WIDE_WIDTH, 0u}, probeHidden, {39u * totalRows, WIDE_WIDTH, 0u},
+                        totalRows, WIDE_WIDTH);
+      text.project(graph, weights.output, probeRow(0, 40u * totalRows), probeLogits, 40u * totalRows, true);
+      if (probedDrafts)
+        text.project(graph, weights.output, probeRow(40u * 3u, probedDrafts),
+                     backend.view(probeLogits, uint64_t{40u * 3u} * vocabulary * 4, uint64_t{probedDrafts} * vocabulary * 4),
+                     probedDrafts, true);
     }
 
     // 4. Draft context update: DFlash2 prefill context or built-in MTP KV rebuild.
@@ -4792,6 +4826,13 @@ uint32_t NemoChonk::verifiedArgmax(uint32_t index, uint32_t laneIndex) const {
   const auto &L = impl_->laneAt(laneIndex);
   if (index > L.pending || !L.usedGpuArgmax) throw std::out_of_range("verification argmax index");
   return static_cast<const uint32_t *>(impl_->batchGreedyIds.contents())[L.verifyOffset + index];
+}
+
+std::span<const float> NemoChonk::probedLogits(uint32_t layer, uint32_t row) const {
+  const bool draft = layer == 40u;
+  if (layer > 40u || row >= (draft ? impl_->probedDrafts : impl_->probedRows)) throw std::out_of_range("probed row");
+  const uint64_t at = draft ? 40u * 3u + row : layer * impl_->probedRows + row;
+  return {static_cast<const float *>(impl_->probeLogits.contents()) + at * vocabulary, vocabulary};
 }
 
 std::span<const float> NemoChonk::verifiedLogits(uint32_t index, uint32_t laneIndex) const {
