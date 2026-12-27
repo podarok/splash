@@ -108,6 +108,8 @@ class Prompt:
     response_format: dict | None
     # What the request answers (reasoning_steps); None without --reasoning-by-step.
     step: str | None = None
+    # Whether the turns that continue a run are marked low (--reasoning-by-step low).
+    low_steps: bool = False
 
     @property
     def constrained(self):
@@ -297,9 +299,10 @@ class Frontend:
         if strict_thinking not in STRICT_THINKING_MODES:
             raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
-        # The most tokens a request that only continues a run thinks; None without
-        # --reasoning-by-step.
-        self.continued_thinking = reasoning_by_step
+        # A request that only continues a run is marked low, or thinks for at most
+        # so many tokens (--reasoning-by-step).
+        self.low_steps = reasoning_by_step == "low"
+        self.continued_thinking = None if self.low_steps else reasoning_by_step
         self.reasoning_instruction = reasoning_instruction
         # What each request answered, under --reasoning-by-step; None without it.
         self.reasoning_steps = (
@@ -908,6 +911,7 @@ class Frontend:
             if response_schema is not None
             else None,
             step=step,
+            low_steps=self.low_steps,
         )
 
     def _tokenize(self, text, *, add_special_tokens=False):
@@ -1188,7 +1192,7 @@ class Frontend:
         )
         if prompt.step is not None:
             self.reasoning_steps.add([prompt.step])
-        if prompt.step == CONTINUED:
+        if prompt.step == CONTINUED and self.continued_thinking is not None:
             budget = options.thinking_token_budget
             if budget is None or budget > self.continued_thinking:
                 options = replace(

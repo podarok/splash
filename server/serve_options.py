@@ -495,6 +495,12 @@ def parse_thinking_token_budget(value):
     return _whole(value, 0, math.inf, "must be a nonnegative integer")
 
 
+def parse_reasoning_by_step(value):
+    if value == "low":
+        return value
+    return _whole(value, 0, math.inf, "must be 'low' or a nonnegative integer")
+
+
 def parse_reasoning_instruction(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must not be empty")
@@ -1124,11 +1130,11 @@ SERVE_OPTIONS = (
         "--reasoning-by-step",
         "api",
         dict(
-            type=parse_thinking_token_budget,
-            metavar="TOKENS",
+            type=parse_reasoning_by_step,
+            metavar="low|TOKENS",
             help="NemoChonk Nano: a request that answers tool results alone, "
-            "none of them a failure, thinks for at most TOKENS, 0 for not at "
-            "all; one that answers a person or a failed call reasons as it "
+            "none of them a failure, reasons at effort low, or thinks for at "
+            "most TOKENS, 0 for not at all; one that answers a person or a failed call reasons as it "
             "asks; experimental (default: off)",
         ),
         needs="steady_history",

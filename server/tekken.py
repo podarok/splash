@@ -24,6 +24,7 @@ from .chat_format import TEKKEN, TEKKEN_THINKING
 from .chat_messages import media_urls
 from .errors import APIError, remaining_request_time
 from .frontend import Prompt, RenderedPrompt, _head_tokens
+from .reasoning_steps import CONTINUED, step_of
 
 
 def _placeholder(_chunk):
@@ -249,6 +250,38 @@ class Tekken:
         )
         return self.render(prompt, deadline, self._turn_openings, True, [])
 
+    def _marked(self, tokens, messages, level, add_generation_prompt):
+        """The prompt with the settings block again before each assistant turn at which the effort changes: low where
+        the turn only continues a run, else the request's level. A past turn's block follows from the messages before
+        it, so every later prompt repeats it and keeps the cache."""
+        # Where an assistant turn follows a person's message or results.
+        starts = [
+            i
+            for i in range(1, len(tokens) + 1)
+            if tokens[i - 1] in (4, 8)
+            and (i == len(tokens) or tokens[i] not in (3, 7, 17))
+        ]
+        levels = [
+            "low" if step_of(messages[:k]) == CONTINUED else level
+            for k in range(1, len(messages) + 1)
+            if messages[k - 1]["role"] in ("user", "tool")
+            and (k == len(messages) or messages[k]["role"] == "assistant")
+        ]
+        if len(starts) != len(levels):
+            return tokens
+        marked, written, now = [], 0, level
+        for start, wanted in zip(starts, levels, strict=True):
+            if wanted == now or (start == len(tokens) and not add_generation_prompt):
+                continue
+            settings = json.dumps({"reasoning_effort": wanted})
+            marked += tokens[written:start]
+            marked += self.encode(
+                f"[MODEL_SETTINGS]{settings}[/MODEL_SETTINGS]",
+                add_special_tokens=False,
+            )
+            written, now = start, wanted
+        return marked + tokens[written:]
+
     def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
         effort = prompt.template_effort or prompt.reasoning_effort or "none"
         thinking = (
@@ -302,6 +335,8 @@ class Tekken:
                 messages, tools=prompt.tools or None, reasoning_effort=level
             )
             tokens = self.mistral.encode_chat_completion(request).tokens
+            if prompt.low_steps and level != "low":
+                tokens = self._marked(tokens, messages, level, add_generation_prompt)
         except (MistralCommonException, ValueError, TypeError) as error:
             raise APIError(
                 400, "Invalid Mistral conversation", "invalid_messages"

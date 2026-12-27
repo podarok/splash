@@ -264,7 +264,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | Thinking tokens of a request that sets no budget. See [thinking token budget](#thinking-token-budget). |
 | `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token, which stands for Inkling 2's `<|end_message|>` and Muse Glimmer's `<|eom|>`; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
 | `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | While a request's thinking is open, never end its output on a stop token: `auto`, only a request that offers tools, as an agent's turn does; `on` (the flag alone), every one; `off`, none. See [strict thinking](#strict-thinking). |
-| `--reasoning-by-step` | Off | NemoChonk Nano: the most tokens a request thinks that answers tool results alone, none of them a failure; 0 for none. Any other reasons as it asks. Experimental. See [reasoning by step](#reasoning-by-step). |
+| `--reasoning-by-step` | Off | NemoChonk Nano: how a request reasons that answers tool results alone, none of them a failure: `low`, or the most tokens it thinks, 0 for none. Any other reasons as it asks. Experimental. See [reasoning by step](#reasoning-by-step). |
 | `--reasoning-instruction` | None | NemoChonk Nano: text added at the end of every chat's first system message, or as one where a chat has none, such as the language to reason in. Experimental. |
 | `--chat-template-file` | The model's own | A Jinja chat template to render every request with, in place of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
@@ -2138,8 +2138,12 @@ is written as one that did not reason.
 `/status` `reasoning_by_step` counts the chat requests since the server started:
 `asked` and `failed`, which kept their effort, and `continued`, which were capped.
 
-A cap leaves the effort at the prompt's start alone; another effort there would read
-the whole chat again. With 0 a run may go in a circle: whether a result already
+`--reasoning-by-step low` sets no cap: such a request reasons at effort `low`. The
+effort stands at the prompt's start, where another would read the whole chat again,
+so Splash writes the settings block a second time, where the assistant's turn
+starts, at each turn whose effort differs from the last one's. Later prompts repeat
+the blocks of past turns, so the cache holds. The model was not trained on a block
+there. With 0 a run may go in a circle: whether a result already
 answers the question is a decision too.
 
 ## Agent launchers

@@ -479,6 +479,53 @@ class TekkenTest(unittest.TestCase):
                 self.assertEqual(capped.thinking_token_budget, used)
         self.assertEqual(job(thinking_token_budget=4096).thinking_token_budget, 4096)
 
+    def test_a_step_that_continues_is_marked_low_where_its_turn_starts(self):
+        marked = self.frontend(8192, reasoning_by_step="low")
+        ask = dict(role="user", content="ask")
+
+        def turn(call, *results):
+            said = dict(self.called(call_id=call), reasoning_content="why")
+            return [
+                said,
+                *(dict(role="tool", tool_call_id=call, content=text) for text in results),
+            ]
+
+        def ids(app, messages, effort="medium"):
+            body = dict(model="test-model", messages=messages, reasoning_effort=effort)
+            return list(app.prepare(body, deadline=fixtures.FOREVER).prompt_tokens)
+
+        def block(ids):
+            start = ids.index(36)
+            return ids[start : ids.index(37) + 1]
+
+        low = block(ids(self.app, [ask], "low"))
+        high = block(ids(self.app, [ask], "high"))
+        self.assertNotEqual(low, high)
+        chat, last = [ask], []
+        for added, marks in (
+            ([], [high]),
+            (turn("call1", "ok", "ok"), [high, low]),
+            # The effort in force is not written again.
+            (turn("call2", "ok"), [high, low]),
+            (turn("call3", "Error: x"), [high, low, high]),
+            (turn("call4", "ok"), [high, low, high, low]),
+            ([dict(role="assistant", content="done"), ask], [high, low, high, low, high]),
+        ):
+            chat = [*chat, *added]
+            with self.subTest(messages=len(chat)):
+                now = ids(marked, chat)
+                # Each prompt begins with the whole of the one before.
+                self.assertEqual(now[: len(last)], last)
+                last = now
+                found, rest = [], now
+                while 36 in rest:
+                    found.append(block(rest))
+                    rest = rest[rest.index(37) + 1 :]
+                self.assertEqual(found, marks)
+        self.assertEqual(now[-len(high) :], high)
+        # At low there is nothing to mark.
+        self.assertEqual(ids(marked, chat[:-2], "low"), ids(self.app, chat[:-2], "low"))
+
     def test_a_reasoning_instruction_ends_the_first_system_message(self):
         told = self.frontend(8192, reasoning_instruction="Reason so.")
         ask = dict(role="user", content="ask")
