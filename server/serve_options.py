@@ -750,6 +750,20 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--mtp-keep-list"),
     ),
     ServeOption(
+        "--mtp-adapter",
+        "requests",
+        dict(
+            type=parse_output_keep_list,
+            default=None,
+            metavar="FILE",
+            help="NemoChonk Nano: a small trained correction of the "
+            "predictor's states, used for drafts behind the tokens the file "
+            "names, such as those of one language; the target still chooses "
+            "every token (default: none)",
+        ),
+        engine=EngineArgument("--mtp-adapter"),
+    ),
+    ServeOption(
         "--ane-delta",
         "requests",
         dict(

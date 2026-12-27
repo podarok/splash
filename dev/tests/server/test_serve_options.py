@@ -233,6 +233,11 @@ OPTIONS = {
         {"/tmp/draft.txt": "/tmp/draft.txt"},
         ("",),
     ),
+    "--mtp-adapter": values(
+        "--mtp-adapter",
+        {"/tmp/adapter.bin": "/tmp/adapter.bin"},
+        ("",),
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

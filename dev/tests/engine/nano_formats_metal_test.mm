@@ -894,6 +894,82 @@ void draftList(MetalBackend &backend, Fmt f) {
   std::printf("%-15s a list's base drafts its tokens past the first rows\n", what.c_str());
 }
 
+// --mtp-adapter: rows behind a marked token equal the CPU's sum, the others stay bit for bit, and a bad file is refused.
+void draftAdapter(MetalBackend &backend) {
+  constexpr uint32_t kRows = 3, kRank = 5, kIn = WIDE_WIDTH;
+  std::mt19937 rng(0x61646170);
+  auto value = [&](float scale) { return float(int(rng() % 20001) - 10000) * 1e-4F * scale; };
+  splash::model::NemoDraftAdapter file{kRank, {7, 300}, std::vector<float>(kRank * kIn), std::vector<float>(kRank * kIn)};
+  for (float &v : file.down) v = value(0.05F);
+  for (float &v : file.up) v = value(0.5F);
+
+  const TemporaryDirectory directory("nano-adapter");
+  const auto path = directory.path() / "adapter.bin";
+  auto read = [&](const splash::model::NemoDraftAdapter &from, uint32_t rank, size_t cut = 0, const std::string &tail = "") {
+    std::string out = "# splash-mtp-adapter v1 vocab=262144 width=3072 rank=" + std::to_string(rank) +
+                      " behind=" + std::to_string(from.behind.size()) + "\n";
+    auto put = [&](const auto &v) { out.append(reinterpret_cast<const char *>(v.data()), v.size() * 4); };
+    put(from.behind), put(from.down), put(from.up);
+    out.resize(out.size() - cut);
+    writeFile(path, out + tail);
+    return splash::model::readNemoDraftAdapter(path);
+  };
+  const auto got = read(file, kRank);
+  require(got.rank == kRank && got.behind == file.behind && got.down == file.down && got.up == file.up,
+          "a draft adapter reads otherwise than written");
+  rejects([&] { read(file, kRank, 4); }, "shorter", "a short adapter was accepted");
+  rejects([&] { read(file, kRank, 0, "x"); }, "longer", "a long adapter was accepted");
+  rejects([&] { read(file, 0); }, "rank", "an adapter of no rank was accepted");
+  rejects([&] { read(file, 257); }, "rank", "an adapter past the largest rank was accepted");
+  auto bad = file;
+  bad.behind[1] = 262144;
+  rejects([&] { read(bad, kRank); }, "vocabulary", "an adapter's token off the vocabulary was accepted");
+  bad = file;
+  bad.up[9] = std::numeric_limits<float>::quiet_NaN();
+  rejects([&] { read(bad, kRank); }, "finite", "an adapter with a NaN was accepted");
+
+  const splash::ops::DraftAdapter adapter{sharedBuffer(backend, 512), sharedBuffer(backend, file.down.size() * 4),
+                                          sharedBuffer(backend, file.up.size() * 4), kRank};
+  std::memset(adapter.behind.contents(), 0, 512);
+  for (const uint32_t token : file.behind) data<uint8_t>(adapter.behind)[token] = 1;
+  std::ranges::copy(file.down, data<float>(adapter.down));
+  std::ranges::copy(file.up, data<float>(adapter.up));
+  const auto x = sharedBuffer(backend, uint64_t{kRows} * kIn * 2), out = sharedBuffer(backend, uint64_t{kRows} * kIn * 2);
+  for (uint32_t i = 0; i < kRows * kIn; ++i) data<uint16_t>(x)[i] = roundBfloat16(value(3.0F));
+  const auto tokens = sharedBuffer(backend, kRows * 4);
+  const uint32_t behind[kRows] = {300, 8, 7};
+  std::memcpy(tokens.contents(), behind, sizeof(behind));
+  splash::ops::HybridText text(backend, 8, 64);
+  CommandGraph graph;
+  text.adaptDrafts(graph, adapter, x, tokens, out, kRows);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  double moved = 0;
+  for (uint32_t r = 0; r < kRows; ++r) {
+    const uint16_t *in = data<uint16_t>(x) + uint64_t{r} * kIn, *to = data<uint16_t>(out) + uint64_t{r} * kIn;
+    if (behind[r] == 8) {
+      require(!std::memcmp(in, to, kIn * 2), "a draft behind another token was changed");
+      continue;
+    }
+    double square = 0;
+    for (uint32_t c = 0; c < kIn; ++c) square += double(widenBfloat16(in[c])) * widenBfloat16(in[c]);
+    const double size = std::sqrt(square / kIn) + 1e-6;
+    std::vector<double> want(kIn);
+    for (uint32_t c = 0; c < kIn; ++c) want[c] = widenBfloat16(in[c]);
+    for (uint32_t k = 0; k < kRank; ++k) {
+      double sum = 0;
+      for (uint32_t c = 0; c < kIn; ++c) sum += double(widenBfloat16(in[c])) / size * file.down[k * kIn + c];
+      for (uint32_t c = 0; c < kIn; ++c) want[c] += size * std::tanh(sum) * file.up[k * kIn + c];
+    }
+    for (uint32_t c = 0; c < kIn; ++c) {
+      require(std::fabs(widenBfloat16(to[c]) - want[c]) <= std::fabs(want[c]) / 128 + 1e-4,
+              "an adapted draft state differs from the CPU's");
+      moved = std::max(moved, std::fabs(want[c] - double(widenBfloat16(in[c]))));
+    }
+  }
+  require(moved > 0.1, "the adapter of the test moves nothing");
+  std::puts("draft adapter   equals the CPU's, other rows untouched");
+}
+
 // Fewer experts a token (--experts-per-token): the first of the model's ten,
 // their weights over their own sum, and each kernel over routes at that count.
 // The digest is of the ten's outputs, to compare two builds by.
@@ -1144,6 +1220,7 @@ int main(int argc, char **argv) {
     MetalBackend backend(argv[1]);
     servedRoutes(backend);
     routerLogits(backend);
+    draftAdapter(backend);
     for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f)
       if (splash::model::latentGridFormat(f) && testedFormat(f))
         @autoreleasepool {

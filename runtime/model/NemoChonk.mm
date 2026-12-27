@@ -2011,6 +2011,44 @@ std::vector<uint32_t> readNemoDraftList(const std::filesystem::path &path) {
   return ids;
 }
 
+NemoDraftAdapter readNemoDraftAdapter(const std::filesystem::path &path) {
+  const auto refuse = [&](const std::string &cause) {
+    throw WeightStoreError("the mtp-adapter " + path.string() + ": " + cause);
+  };
+  std::ifstream file(path, std::ios::binary);
+  if (!file) refuse("cannot be opened");
+  std::string header;
+  std::getline(file, header);
+  const std::string start = "# splash-mtp-adapter v1 vocab=" + std::to_string(NemoChonk::vocabulary) +
+                            " width=" + std::to_string(WIDE_WIDTH) + " rank=";
+  uint32_t rank = 0, behind = 0;
+  const char *const end = header.data() + header.size();
+  if (!header.starts_with(start)) refuse("the header does not start with \"" + start + "\"");
+  const auto ranked = std::from_chars(header.data() + start.size(), end, rank);
+  constexpr std::string_view mark = " behind=";
+  if (ranked.ec != std::errc{} || !std::string_view(ranked.ptr, end).starts_with(mark))
+    refuse("the header has no rank and count of tokens");
+  const auto counted = std::from_chars(ranked.ptr + mark.size(), end, behind);
+  if (counted.ec != std::errc{} || counted.ptr != end) refuse("the header has no count of tokens");
+  if (!rank || rank > TEXT_ADAPTER_MAX_RANK)
+    refuse("the rank is not from 1 to " + std::to_string(TEXT_ADAPTER_MAX_RANK));
+  if (!behind || behind > NemoChonk::vocabulary) refuse("the count of tokens is not one of the vocabulary");
+  NemoDraftAdapter result{rank, std::vector<uint32_t>(behind), std::vector<float>(uint64_t{rank} * WIDE_WIDTH),
+                          std::vector<float>(uint64_t{rank} * WIDE_WIDTH)};
+  const auto read = [&](auto &values) {
+    const auto bytes = static_cast<std::streamsize>(values.size() * sizeof(values[0]));
+    if (!file.read(reinterpret_cast<char *>(values.data()), bytes)) refuse("is shorter than its header says");
+  };
+  read(result.behind), read(result.down), read(result.up);
+  if (file.peek() != std::ifstream::traits_type::eof()) refuse("is longer than its header says");
+  if (std::ranges::any_of(result.behind, [](uint32_t id) { return id >= NemoChonk::vocabulary; }))
+    refuse("holds a token id off the vocabulary");
+  const auto finite = [](float v) { return std::isfinite(v); };
+  if (!std::ranges::all_of(result.down, finite) || !std::ranges::all_of(result.up, finite))
+    refuse("holds a value that is not finite");
+  return result;
+}
+
 std::vector<uint32_t> readNemoKeepList(const std::filesystem::path &path) {
   std::vector<uint32_t> ids =
       readTokenList(path, "keep-list", [](const std::vector<uint32_t> &before, uint32_t id) -> const char * {
@@ -2365,6 +2403,9 @@ struct NemoChonk::Impl final {
 
   // Built-in 2-bit proxy draft head + 512-token dynamic context ring.
   ops::ProxyDraftHead proxyHead;
+  // --mtp-adapter: the draft head reads the predictor's states through it, from adaptedDrafts.
+  ops::DraftAdapter draftAdapter;
+  MetalBuffer adaptedDrafts;
   MetalBuffer proxyPackPairs, proxySampleDist;
   std::vector<uint8_t> proxyInSub;
   std::array<uint32_t, TEXT_PROXY_CTX_ROWS> proxyCtxToks{};
@@ -2453,7 +2494,7 @@ struct NemoChonk::Impl final {
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
        std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks, std::vector<uint32_t> keep,
        std::vector<uint32_t> drafts, bool useAneDelta, uint32_t rowBits, bool useHeadScreen, bool int8Activations,
-       NemoKv kvAs)
+       NemoKv kvAs, const NemoDraftAdapter &adapter)
       : kvFormats(kvAs), keptTokens(std::move(keep)), draftList(std::move(drafts)), backend(device), storage(device, {}), context(window), capacity(rows),
         prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
@@ -2870,6 +2911,18 @@ struct NemoChonk::Impl final {
     }
     if (!draftList.empty() && !hasPredictor)
       throw WeightStoreError("--mtp-keep-list takes a pack that drafts with its predictor");
+    if (adapter.rank) {
+      if (!hasPredictor) throw WeightStoreError("--mtp-adapter takes a pack that drafts with its predictor");
+      draftAdapter = {shared(backend, vocabulary, "draft adapter tokens"),
+                      shared(backend, adapter.down.size() * 4, "draft adapter down"),
+                      shared(backend, adapter.up.size() * 4, "draft adapter up"), adapter.rank};
+      adaptedDrafts = shared(backend, uint64_t{numLanes} * rowBytes, "adapted draft states");
+      auto *behind = static_cast<uint8_t *>(draftAdapter.behind.contents());
+      std::memset(behind, 0, vocabulary);
+      for (const uint32_t token : adapter.behind) behind[token] = 1;
+      std::ranges::copy(adapter.down, static_cast<float *>(draftAdapter.down.contents()));
+      std::ranges::copy(adapter.up, static_cast<float *>(draftAdapter.up.contents()));
+    }
     if (hasPredictor) {
       constexpr uint64_t proxyCodeBytes = uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u;
       constexpr uint64_t proxyScaleBytes = uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u;
@@ -3470,6 +3523,7 @@ struct NemoChonk::Impl final {
       text.packMtpCacheRows(graph, targetIds, batchReadout, prevReadouts, packCacheMeta, mtpCacheTokens, mtpCacheHidden,
                             1u, 1u);
       text.packProxyRows(graph, weights.output, proxyHead, proxyPackPairs, 1u, false, 0u);
+      if (draftAdapter.rank) text.adaptDrafts(graph, draftAdapter, text.prediction, draftIds, adaptedDrafts, 1u);
       text.proposeProxy(graph, weights.output, proxyHead, text.prediction, draftRowParams, draftIds, proxySampleDist,
                         1u);
       const ops::AttentionLane predLane{0u, 1u, 0u, lanes[0].pages};
@@ -4186,7 +4240,9 @@ struct NemoChonk::Impl final {
                                    uint64_t{activeP} * sizeof(TextDraftRowParams));
         auto distView = backend.view(proxySampleDist, uint64_t{j} * numLanes * sizeof(TextProxySampleDist),
                                      uint64_t{activeP} * sizeof(TextProxySampleDist));
-        text.proposeProxy(graph, weights.output, proxyHead, text.prediction, rpView, outIds, distView, activeP);
+        if (draftAdapter.rank) text.adaptDrafts(graph, draftAdapter, text.prediction, inIds, adaptedDrafts, activeP);
+        text.proposeProxy(graph, weights.output, proxyHead, draftAdapter.rank ? adaptedDrafts : text.prediction, rpView,
+                          outIds, distView, activeP);
       }
       text.packVerifyIds(graph, anchorIds, draftIds, packVerifyMeta, targetIds, P);
     }
@@ -4516,13 +4572,15 @@ NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directo
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
                      std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks,
                      const std::filesystem::path &outputKeepList, const std::filesystem::path &mtpKeepList,
-                     bool aneDelta, uint32_t rowBits, bool headScreen, bool int8Activations, NemoKv kv)
+                     bool aneDelta, uint32_t rowBits, bool headScreen, bool int8Activations, NemoKv kv,
+                     const std::filesystem::path &mtpAdapter)
     : impl_(std::make_unique<Impl>(
           backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk, expertStreaming,
           std::move(draftDirectory), prefillChunks,
           outputKeepList.empty() ? std::vector<uint32_t>{} : readNemoKeepList(outputKeepList),
           mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList), aneDelta, rowBits,
-          headScreen, int8Activations, kv)) {}
+          headScreen, int8Activations, kv,
+          mtpAdapter.empty() ? NemoDraftAdapter{} : readNemoDraftAdapter(mtpAdapter))) {}
 
 void NemoChonk::dequantBlock(uint32_t type, const uint8_t *block, float *out) { dequantGgmlBlock(type, block, out); }
 

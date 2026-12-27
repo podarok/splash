@@ -138,7 +138,7 @@ void printUsage(std::string_view executable) {
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--experts-per-token N] [--output-keep-list FILE]"
-      " [--mtp-keep-list FILE] [--ane-delta on|off] [--row-bits 4] [--head-screen on|off]"
+      " [--mtp-keep-list FILE] [--mtp-adapter FILE] [--ane-delta on|off] [--row-bits 4] [--head-screen on|off]"
       " [--sparse-kv-format fp8|bf16|int8|int4[,PREDICTOR]] [--sparse-kv-window TOKENS[,IMPORTANT]]"
       " [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
@@ -347,7 +347,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                                lanes, quantizeTrunk, expertStreaming, draftDir, admit,
                                                resources.outputKeepList, resources.mtpKeepList, resources.aneDelta,
                                                resources.rowBits, resources.headScreen, layout.int8Activations,
-                                               layout.kv);
+                                               layout.kv, resources.mtpAdapter);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +

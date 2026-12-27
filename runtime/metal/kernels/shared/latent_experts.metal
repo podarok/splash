@@ -3721,6 +3721,53 @@ kernel void text_proxy_pack_rows_bf16(device const bfloat *weight [[buffer(0)]],
   text_proxy_pack_store(dst_row, src_tok, lo, hi, qsc, tg_lo, tg_hi, tg_sc, proxy_codes, proxy_scales, dv2v, tid);
 }
 
+// --mtp-adapter: a predictor state x drafted behind a token of `behind` leaves
+// as x + |x| up^T tanh(down x / |x|), |x| its root mean square; any other as it is.
+kernel void text_draft_adapt(device const bfloat *in [[buffer(0)]], device const uint *tokens [[buffer(1)]],
+                             device const uchar *behind [[buffer(2)]], device const float *down [[buffer(3)]],
+                             device const float *up [[buffer(4)]], device bfloat *out [[buffer(5)]],
+                             constant TextDraftAdaptParams &p [[buffer(6)]],
+                             uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kSpan = WIDE_WIDTH / 256u;
+  threadgroup float partial[8];
+  threadgroup float parts[8u * TEXT_ADAPTER_MAX_RANK];
+  threadgroup float z[TEXT_ADAPTER_MAX_RANK];
+  const ulong at = ulong(g.y) * WIDE_WIDTH + tid * kSpan;
+  if (!behind[tokens[g.y]]) {
+    for (uint i = 0; i < kSpan; ++i) out[at + i] = in[at + i];
+    return;
+  }
+  float x[kSpan];
+  float square = 0;
+  for (uint i = 0; i < kSpan; ++i) {
+    x[i] = float(in[at + i]);
+    square += x[i] * x[i];
+  }
+  const float size = sqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH) + 1e-6f;
+  for (uint k = 0; k < p.rank; ++k) {
+    device const float *d = down + k * WIDE_WIDTH + tid * kSpan;
+    float sum = 0;
+    for (uint i = 0; i < kSpan; ++i) sum += x[i] * d[i];
+    sum = simd_sum(sum);
+    if (!lane) parts[sg * TEXT_ADAPTER_MAX_RANK + k] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < p.rank) {
+    float sum = 0;
+    for (uint s = 0; s < 8u; ++s) sum += parts[s * TEXT_ADAPTER_MAX_RANK + tid];
+    z[tid] = tanh(sum / size);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float move[kSpan] = {};
+  for (uint k = 0; k < p.rank; ++k) {
+    device const float *u = up + k * WIDE_WIDTH + tid * kSpan;
+    const float zk = z[k];
+    for (uint i = 0; i < kSpan; ++i) move[i] += zk * u[i];
+  }
+  for (uint i = 0; i < kSpan; ++i) out[at + i] = bfloat(x[i] + size * move[i]);
+}
+
 kernel void text_proxy_prep_x(device const bfloat *x [[buffer(0)]],
                               device half4 *x_half [[buffer(1)]],
                               device float *x_bias [[buffer(2)]],

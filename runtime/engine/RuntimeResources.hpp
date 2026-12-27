@@ -179,6 +179,9 @@ struct RuntimeResourcesConfig {
   // --mtp-keep-list: the draft head's base tokens (model::readNemoDraftList);
   // empty, the head's first rows.
   std::filesystem::path mtpKeepList;
+  // --mtp-adapter: a trained correction of the predictor's states
+  // (model::readNemoDraftAdapter); empty, none.
+  std::filesystem::path mtpAdapter;
   // --ane-delta: the resident target's delta input projections of a prompt on
   // the Neural Engine (ops/AneDelta.hpp).
   bool aneDelta = false;

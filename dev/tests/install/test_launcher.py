@@ -674,6 +674,7 @@ class LauncherTests(unittest.TestCase):
             "--experts-per-token",
             "--output-keep-list",
             "--mtp-keep-list",
+            "--mtp-adapter",
             "--ane-delta",
             "--row-bits",
             "--head-screen",

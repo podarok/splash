@@ -42,6 +42,18 @@ std::vector<uint32_t> readNemoKeepList(const std::filesystem::path &path);
 // one whose base lacks a special token.
 std::vector<uint32_t> readNemoDraftList(const std::filesystem::path &path);
 
+// The draft adapter of --mtp-adapter's file: the line "# splash-mtp-adapter v1
+// vocab=262144 width=3072 rank=R behind=N", then little-endian N token ids
+// (uint32), and R rows of WIDE_WIDTH floats each of `down` and of `up`
+// (ops::DraftAdapter). Refuses a file of another size, an id off the vocabulary
+// and a value that is not finite.
+struct NemoDraftAdapter final {
+  uint32_t rank = 0;
+  std::vector<uint32_t> behind;
+  std::vector<float> down, up;
+};
+NemoDraftAdapter readNemoDraftAdapter(const std::filesystem::path &path);
+
 // The (proxy row, head row) pairs packProxyRows takes for a draft list's
 // tokens, into `pairs`, and their count. `tokenRows` maps a token to its row of
 // a kept head (~0 without one, which leaves the token out); null for the whole
@@ -194,7 +206,7 @@ public:
             std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
             const std::filesystem::path &outputKeepList = {}, const std::filesystem::path &mtpKeepList = {},
             bool aneDelta = false, uint32_t rowBits = 0, bool headScreen = false, bool int8Activations = false,
-            NemoKv kv = {});
+            NemoKv kv = {}, const std::filesystem::path &mtpAdapter = {});
   ~NemoChonk();
   // --row-bits 4: Q5_K blocks of 176 bytes as Q4_K blocks of 144 with scales fitted
   // anew, and the values of one block of either format.

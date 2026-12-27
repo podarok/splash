@@ -61,6 +61,14 @@ struct ProxyDraftHead final {
   uint32_t activeRows = 0;
 };
 
+// --mtp-adapter: a trained low-rank correction of the predictor's states, for
+// drafts behind the tokens `behind` marks (a byte each of the vocabulary).
+// `down` and `up` are `rank` rows of WIDE_WIDTH floats.
+struct DraftAdapter final {
+  metal::MetalBuffer behind, down, up;
+  uint32_t rank = 0;
+};
+
 struct WideReader final {
   metal::MetalBuffer read, norm;
 };
@@ -251,6 +259,10 @@ public:
   void packProxyRows(metal::CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                      const metal::MetalBuffer &pairs, uint32_t count, bool sequential = false,
                      uint32_t baseRow = 0) const;
+  // `rows` states, each drafted behind its token of `tokens`, through `adapter` into `output`, not `input` itself: the
+  // predictor's next draft goes on from the state as it was.
+  void adaptDrafts(metal::CommandGraph &graph, const DraftAdapter &adapter, const metal::MetalBuffer &input,
+                   const metal::MetalBuffer &tokens, const metal::MetalBuffer &output, uint32_t rows) const;
   void proposeProxy(metal::CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                     const metal::MetalBuffer &input, const metal::MetalBuffer &rowParams,
                     const metal::MetalBuffer &idsOut, const metal::MetalBuffer &sampleDist, uint32_t rows) const;

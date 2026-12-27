@@ -180,6 +180,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       resources.outputKeepList = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--mtp-keep-list") {
       resources.mtpKeepList = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--mtp-adapter") {
+      resources.mtpAdapter = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--ane-delta") {
       resources.aneDelta = isFirst("on", "off");
     } else if (option == "--row-bits") {
@@ -297,6 +299,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--output-keep-list requires a NemoChonk target");
   } else if (!resources.mtpKeepList.empty()) {
     throw UsageError("--mtp-keep-list requires a NemoChonk target");
+  } else if (!resources.mtpAdapter.empty()) {
+    throw UsageError("--mtp-adapter requires a NemoChonk target");
   } else if (resources.aneDelta) {
     throw UsageError("--ane-delta requires a NemoChonk target");
   } else if (resources.rowBits) {

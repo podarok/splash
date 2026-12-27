@@ -1171,6 +1171,19 @@ void HybridText::packProxyRows(CommandGraph &graph, const TextMatrix &head, cons
   }
 }
 
+void HybridText::adaptDrafts(CommandGraph &graph, const DraftAdapter &adapter, const MetalBuffer &in,
+                             const MetalBuffer &tokens, const MetalBuffer &out, uint32_t rows) const {
+  if (!rows || !adapter.rank || adapter.rank > TEXT_ADAPTER_MAX_RANK)
+    throw std::invalid_argument("invalid draft adapter");
+  requireBytes(in, uint64_t{rows} * WIDE_WIDTH * 2u, "draft adapter input");
+  requireBytes(tokens, uint64_t{rows} * 4u, "draft adapter tokens");
+  requireBytes(out, uint64_t{rows} * WIDE_WIDTH * 2u, "draft adapter output");
+  requireBytes(adapter.down, uint64_t{adapter.rank} * WIDE_WIDTH * 4u, "draft adapter down");
+  requireBytes(adapter.up, uint64_t{adapter.rank} * WIDE_WIDTH * 4u, "draft adapter up");
+  graph.add("text_draft_adapt", {in, tokens, adapter.behind, adapter.down, adapter.up, out},
+            TextDraftAdaptParams{adapter.rank}, {1, rows, 1}, {256, 1, 1});
+}
+
 void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                               const MetalBuffer &in, const MetalBuffer &rowParams, const MetalBuffer &idsOut,
                               const MetalBuffer &sampleDist, uint32_t rows) const {

@@ -1077,6 +1077,7 @@ def main_args(**overrides):
             "experts_per_token": serve_options.MODEL_EXPERTS_PER_TOKEN,
             "output_keep_list": None,
             "mtp_keep_list": None,
+            "mtp_adapter": None,
             "ane_delta": False,
             "row_bits": None,
             "head_screen": False,

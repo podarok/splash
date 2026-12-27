@@ -189,6 +189,13 @@ struct TextDraftRowParams {
   uint32_t pad[3];
 };
 
+// The most directions a draft adapter (--mtp-adapter) may have.
+#define TEXT_ADAPTER_MAX_RANK 256u
+
+struct TextDraftAdaptParams {
+  uint32_t rank;
+};
+
 struct TextLogitsArgmaxParams {
   uint32_t outputs;
   uint32_t rows;
