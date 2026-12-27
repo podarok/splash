@@ -1078,6 +1078,7 @@ def main_args(**overrides):
             "output_keep_list": None,
             "mtp_keep_list": None,
             "mtp_adapter": None,
+            "mtp_second_draft_at": None,
             "ane_delta": False,
             "row_bits": None,
             "head_screen": False,

@@ -238,6 +238,11 @@ OPTIONS = {
         {"/tmp/adapter.bin": "/tmp/adapter.bin"},
         ("",),
     ),
+    "--mtp-second-draft-at": values(
+        "--mtp-second-draft-at",
+        {"1": 1, "60": 60, "77": 77},
+        ("", "0", "78", "-5", "sixty"),
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

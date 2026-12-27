@@ -182,6 +182,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       resources.mtpKeepList = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--mtp-adapter") {
       resources.mtpAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--mtp-second-draft-at") {
+      if (!parsePositive(value, resources.mtpSecondDraftAt) || resources.mtpSecondDraftAt > 77)
+        throw UsageError("--mtp-second-draft-at requires a percent in [1, 77]");
     } else if (option == "--ane-delta") {
       resources.aneDelta = isFirst("on", "off");
     } else if (option == "--row-bits") {
@@ -301,6 +304,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--mtp-keep-list requires a NemoChonk target");
   } else if (!resources.mtpAdapter.empty()) {
     throw UsageError("--mtp-adapter requires a NemoChonk target");
+  } else if (resources.mtpSecondDraftAt) {
+    throw UsageError("--mtp-second-draft-at requires a NemoChonk target");
   } else if (resources.aneDelta) {
     throw UsageError("--ane-delta requires a NemoChonk target");
   } else if (resources.rowBits) {

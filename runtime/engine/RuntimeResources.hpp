@@ -182,6 +182,9 @@ struct RuntimeResourcesConfig {
   // --mtp-adapter: a trained correction of the predictor's states
   // (model::readNemoDraftAdapter); empty, none.
   std::filesystem::path mtpAdapter;
+  // --mtp-second-draft-at: the percent of accepted drafts from which one lane
+  // drafts a second token; 0, the rule's own bound.
+  uint32_t mtpSecondDraftAt = 0;
   // --ane-delta: the resident target's delta input projections of a prompt on
   // the Neural Engine (ops/AneDelta.hpp).
   bool aneDelta = false;

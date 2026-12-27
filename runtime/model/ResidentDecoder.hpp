@@ -45,7 +45,7 @@ public:
                   const std::filesystem::path &outputKeepList = {},
                   const std::filesystem::path &mtpKeepList = {}, bool aneDelta = false,
                   uint32_t rowBits = 0, bool headScreen = false, bool int8Activations = false, NemoKv kv = {},
-                  const std::filesystem::path &mtpAdapter = {});
+                  const std::filesystem::path &mtpAdapter = {}, uint32_t secondDraftAt = 0);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
@@ -101,6 +101,8 @@ private:
   [[nodiscard]] uint32_t laneOf(uint64_t id) const;
   ModelTelemetry telemetry_;
   uint32_t lanes_;
+  // --mtp-second-draft-at in percent; 0, the rule's own bound.
+  uint32_t secondDraftAt_ = 0;
   uint32_t commandRows_;
   uint32_t pages_;
   uint32_t maxCachedStates_;

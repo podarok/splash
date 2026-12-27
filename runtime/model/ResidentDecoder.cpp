@@ -297,7 +297,9 @@ struct ResidentDecoder::Sequence final {
   // Past the sparse key limit, each target step also pays for selection.
   bool longContext() const { return prefill + generated > SPARSE_KEYS; }
 
-  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false, bool streamedExperts = false) {
+  // secondAt: the percent of accepted drafts from which one lane drafts a second token; 0, the costs' own bound.
+  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false, bool streamedExperts = false,
+                           uint32_t secondAt = 0) {
     if (limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
     if (externalDraft) {
@@ -357,9 +359,9 @@ struct ResidentDecoder::Sequence final {
       return 0;
     } else if (streamedExperts) {
       // One lane on the same Mac: 32.4, 42.4, 46.5 and 55.6 ms.
-      cap = mtpAcceptEma >= 0.78 ? 3u : (mtpAcceptEma >= 0.36 ? 2u : 1u);
+      cap = mtpAcceptEma >= 0.78 ? 3u : (mtpAcceptEma >= (secondAt ? secondAt / 100.0 : 0.36) ? 2u : 1u);
     } else {
-      cap = mtpAcceptEma >= 0.55 ? 3u : (mtpAcceptEma >= 0.34 ? 2u : 1u);
+      cap = mtpAcceptEma >= 0.55 ? 3u : (mtpAcceptEma >= (secondAt ? secondAt / 100.0 : 0.34) ? 2u : 1u);
     }
     return std::min(cap, remaining);
   }
@@ -663,8 +665,9 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
                                  metal::AllocationAdmission admit, const std::filesystem::path &outputKeepList,
                                  const std::filesystem::path &mtpKeepList, bool aneDelta, uint32_t rowBits,
                                  bool headScreen, bool int8Activations, NemoKv kv,
-                                 const std::filesystem::path &mtpAdapter)
+                                 const std::filesystem::path &mtpAdapter, uint32_t secondDraftAt)
     : lanes_(lanes),
+      secondDraftAt_(secondDraftAt),
       commandRows_(prefillCommandRows(context, NemoChonk::readsExperts(expertStreaming.memoryBytes))),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
@@ -1064,7 +1067,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const uint32_t room = pageCap > usedNow + 1 ? (pageCap - usedNow - 1) : 0u;
     uint32_t count =
         (externalDraft || model_.hasPredictor())
-            ? std::min(s.targetProposals(activeLanes, externalDraft, model_.streamsExperts()), room)
+            ? std::min(s.targetProposals(activeLanes, externalDraft, model_.streamsExperts(), secondDraftAt_), room)
             : 0u;
     uint32_t extCount = 0;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};

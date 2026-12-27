@@ -142,6 +142,16 @@ def parse_output_keep_list(value):
     return os.path.abspath(value)
 
 
+def parse_second_draft_at(value):
+    try:
+        percent = int(value)
+    except ValueError:
+        percent = 0
+    if not 1 <= percent <= 77:
+        raise argparse.ArgumentTypeError("must be a percent from 1 to 77")
+    return percent
+
+
 def parse_experts_per_token(value):
     try:
         experts = int(value)
@@ -762,6 +772,20 @@ SERVE_OPTIONS = (
             "every token (default: none)",
         ),
         engine=EngineArgument("--mtp-adapter"),
+    ),
+    ServeOption(
+        "--mtp-second-draft-at",
+        "requests",
+        dict(
+            type=parse_second_draft_at,
+            default=None,
+            metavar="PERCENT",
+            help="NemoChonk Nano with its predictor, one lane: the percent of "
+            "accepted drafts from which a second token is drafted, 1 to 77; "
+            "the target still chooses every token (default: the bound of the "
+            "measured costs, 36 with streamed experts)",
+        ),
+        engine=EngineArgument("--mtp-second-draft-at"),
     ),
     ServeOption(
         "--ane-delta",

@@ -675,6 +675,7 @@ class LauncherTests(unittest.TestCase):
             "--output-keep-list",
             "--mtp-keep-list",
             "--mtp-adapter",
+            "--mtp-second-draft-at",
             "--ane-delta",
             "--row-bits",
             "--head-screen",
