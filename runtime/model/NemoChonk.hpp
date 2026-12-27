@@ -2,6 +2,7 @@
 
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "model/DraftAdapterStats.hpp"
 #include "model/ElasticPool.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/GgufImage.hpp"
@@ -224,6 +225,8 @@ public:
   [[nodiscard]] bool kvHistoryReleased() const noexcept;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
+  // None without --mtp-adapter.
+  [[nodiscard]] std::optional<DraftAdapterStats> draftAdapterStats() const;
   [[nodiscard]] bool streamsExperts() const noexcept;
   [[nodiscard]] bool hasPredictor() const noexcept;
   [[nodiscard]] bool hasExternalDraft() const noexcept;
@@ -258,6 +261,8 @@ public:
   [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::optional<NemoFilteredLogits> verifiedFiltered(uint32_t index, uint32_t lane = 0) const;
+  // Counts the lane's judged drafts for draftAdapterStats(), before their commit(); the predictor's own, not a lookup's.
+  void noteDrafts(uint32_t acceptedProposals, uint32_t lane = 0) noexcept;
   void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;

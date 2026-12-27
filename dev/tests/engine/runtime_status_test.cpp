@@ -855,6 +855,27 @@ void testStreamedExpertsStatus() {
           "the streamed experts' reads are not the disk's weights_read_bytes");
 }
 
+// The drafts' correction (--mtp-adapter): no section without one; with one its
+// file, rank and tokens, and the judged drafts behind its tokens apart from
+// the others. A draft after a refused one counts nowhere. An added section:
+// the schema version stays.
+void testDraftAdapterStatus() {
+  const auto memoryPlan = plan();
+  require(statusOf(memoryPlan, {}).find("draft_adapter") == std::string::npos,
+          "a model without a draft adapter reports one");
+  model::DraftAdapterStats adapter{.file = "uk.adapter", .rank = 64, .tokens = 1, .sinceUnixMs = 1000};
+  const std::array<uint8_t, 4> behind{0, 0, 1, 0};
+  const std::array<uint32_t, 3> follows{2, 1, 2};
+  adapter.note(follows, 3, behind); // all accepted
+  adapter.note(follows, 1, behind); // the second refused, the third unjudged
+  adapter.note(follows, 0, behind); // the first refused
+  require(statusOf(memoryPlan, {.draftAdapter = adapter})
+                  .find(",\"draft_adapter\":{\"file\":\"uk.adapter\",\"rank\":64,\"tokens\":1,\"since_unix_ms\":1000,"
+                        "\"corrected\":{\"judged\":4,\"accepted\":3},\"plain\":{\"judged\":2,\"accepted\":1}},") !=
+              std::string::npos,
+          "the draft adapter's status differs");
+}
+
 // A target whose KV can spill reports what spilling does under kv_spill,
 // and each active request's kv_mode; one whose KV stays in memory reports
 // neither, as before (its plan's kv_spill is null). The pages that hold only their
@@ -1190,6 +1211,7 @@ int main(int argc, char **argv) {
     testAneFfnStatus();
     testStreamedTableStatus();
     testStreamedExpertsStatus();
+    testDraftAdapterStatus();
     testKvSpillStatus();
     testKvWindowStatus();
     testThermalStateStatus();

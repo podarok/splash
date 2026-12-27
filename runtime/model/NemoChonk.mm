@@ -33,6 +33,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -2405,6 +2406,7 @@ struct NemoChonk::Impl final {
   ops::ProxyDraftHead proxyHead;
   // --mtp-adapter: the draft head reads the predictor's states through it, from adaptedDrafts.
   ops::DraftAdapter draftAdapter;
+  DraftAdapterStats draftAdapterStats;
   MetalBuffer adaptedDrafts;
   MetalBuffer proxyPackPairs, proxySampleDist;
   std::vector<uint8_t> proxyInSub;
@@ -2920,6 +2922,11 @@ struct NemoChonk::Impl final {
       auto *behind = static_cast<uint8_t *>(draftAdapter.behind.contents());
       std::memset(behind, 0, vocabulary);
       for (const uint32_t token : adapter.behind) behind[token] = 1;
+      draftAdapterStats.rank = adapter.rank;
+      draftAdapterStats.tokens = static_cast<uint32_t>(adapter.behind.size());
+      draftAdapterStats.sinceUnixMs = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+              .count());
       std::ranges::copy(adapter.down, static_cast<float *>(draftAdapter.down.contents()));
       std::ranges::copy(adapter.up, static_cast<float *>(draftAdapter.up.contents()));
     }
@@ -4580,7 +4587,9 @@ NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directo
           outputKeepList.empty() ? std::vector<uint32_t>{} : readNemoKeepList(outputKeepList),
           mtpKeepList.empty() ? std::vector<uint32_t>{} : readNemoDraftList(mtpKeepList), aneDelta, rowBits,
           headScreen, int8Activations, kv,
-          mtpAdapter.empty() ? NemoDraftAdapter{} : readNemoDraftAdapter(mtpAdapter))) {}
+          mtpAdapter.empty() ? NemoDraftAdapter{} : readNemoDraftAdapter(mtpAdapter))) {
+  impl_->draftAdapterStats.file = mtpAdapter.filename().string();
+}
 
 void NemoChonk::dequantBlock(uint32_t type, const uint8_t *block, float *out) { dequantGgmlBlock(type, block, out); }
 
@@ -4612,6 +4621,10 @@ std::span<ElasticPool *const> NemoChonk::pools() noexcept { return impl_->elasti
 std::optional<ExpertStoreStats> NemoChonk::expertStoreStats() const {
   if (!impl_->expertStore) return std::nullopt;
   return impl_->expertStore->stats();
+}
+std::optional<DraftAdapterStats> NemoChonk::draftAdapterStats() const {
+  if (!impl_->draftAdapter.rank) return std::nullopt;
+  return impl_->draftAdapterStats;
 }
 bool NemoChonk::streamsExperts() const noexcept { return impl_->expertStore != nullptr; }
 bool NemoChonk::hasPredictor() const noexcept { return impl_->hasPredictor; }
@@ -4871,6 +4884,16 @@ std::optional<NemoFilteredLogits> NemoChonk::verifiedFiltered(uint32_t index, ui
       static_cast<const TextCandidate *>(impl_->filterCandidates.contents()) + uint64_t{row} * TEXT_MAX_CANDIDATES;
   return NemoFilteredLogits{s.max_val, s.nonfinite != 0, s.overflow != 0, sum,
                             {cands, std::min<uint32_t>(s.count, TEXT_MAX_CANDIDATES)}};
+}
+
+void NemoChonk::noteDrafts(uint32_t acceptedProposals, uint32_t laneIndex) noexcept {
+  if (!impl_->draftAdapter.rank) return;
+  const auto &L = impl_->laneAt(laneIndex);
+  // The step's row: the token before the drafts, then the drafts (proposal()).
+  const auto *row = static_cast<const uint32_t *>(impl_->targetIds.contents()) + L.batchRowOffset;
+  impl_->draftAdapterStats.note(
+      {row, L.pending}, acceptedProposals,
+      {static_cast<const uint8_t *>(impl_->draftAdapter.behind.contents()), vocabulary});
 }
 
 void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copyLogits) {

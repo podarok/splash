@@ -73,6 +73,7 @@ public:
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override { return model_.pools(); }
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const { return model_.expertStoreStats(); }
+  [[nodiscard]] std::optional<DraftAdapterStats> draftAdapterStats() const { return model_.draftAdapterStats(); }
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
                                          std::span<const uint32_t> forced) override;
   std::unique_ptr<ModelBatchTicket> submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,

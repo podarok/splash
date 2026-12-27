@@ -9,6 +9,7 @@
 #include "engine/ThermalState.hpp"
 #include "engine/WeightResidency.hpp"
 #include "metal/MetalBackend.hpp"
+#include "model/DraftAdapterStats.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/KvReadStats.hpp"
 #include "model/Model.hpp"
@@ -68,6 +69,7 @@ struct StatusSample final {
   double loopMaxTickMilliseconds = 0.0;
   std::optional<model::SparseRowStats> streamedTable;
   std::optional<model::ExpertStoreStats> streamedExperts;
+  std::optional<model::DraftAdapterStats> draftAdapter;
   // None for a target that keeps its KV in memory.
   std::optional<KvSpill> kvSpill;
   model::SlotFileDamage cacheDamage{};

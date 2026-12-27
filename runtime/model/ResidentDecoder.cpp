@@ -1237,8 +1237,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             ++r.acceptedDraftTokens;
           }
         }
-        if (!e.isLookup && r.failure.empty() && !r.finished)
+        if (!e.isLookup && r.failure.empty() && !r.finished) {
           s.noteMtpAcceptance(verifyLimit, r.acceptedDraftTokens, e.isDFlash);
+          model_.noteDrafts(r.acceptedDraftTokens, e.lane);
+        }
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);
       }
       // After every lane's rows are committed: a step that fell short of the position leaves no checkpoint.

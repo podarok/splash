@@ -761,6 +761,19 @@ std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *sta
     writeStreamedTable(w, sample.streamedTable);
     w.key("streamed_experts");
     writeStreamedExperts(w, sample.streamedExperts);
+    if (const auto &adapter = sample.draftAdapter) {
+      const auto drafts = [&](std::string_view name, const model::DraftAdapterStats::Drafts &counts) {
+        w.object(name, [&] { w.field("judged", counts.judged).field("accepted", counts.accepted); });
+      };
+      w.object("draft_adapter", [&] {
+        w.field("file", adapter->file)
+            .field("rank", adapter->rank)
+            .field("tokens", adapter->tokens)
+            .field("since_unix_ms", adapter->sinceUnixMs);
+        drafts("corrected", adapter->corrected);
+        drafts("plain", adapter->plain);
+      });
+    }
     if (plan && sample.kvSpill) {
       w.key("kv_spill");
       writeKvSpill(w, *sample.kvSpill, plan->kvIndexPageBytes, core, resourceWait);
