@@ -4273,7 +4273,7 @@ struct NemoChonk::Impl final {
       }
       pendingWriter = &m.writer;
     };
-    const bool probe = probing && !isPrefillStep && batch.size() == 1 && totalRows <= 3u && weights.layers.size() == 40u;
+    const bool probe = probing && std::string_view(std::getenv("EC_PROBE")) != "states" && !isPrefillStep && batch.size() == 1 && totalRows <= 3u && weights.layers.size() == 40u;
     probedRows = probe ? totalRows : 0u;
     for (size_t layerIdx = 0; layerIdx < weights.layers.size(); ++layerIdx) {
       const auto &layer = weights.layers[layerIdx];
@@ -4833,6 +4833,21 @@ std::span<const float> NemoChonk::probedLogits(uint32_t layer, uint32_t row) con
   if (layer > 40u || row >= (draft ? impl_->probedDrafts : impl_->probedRows)) throw std::out_of_range("probed row");
   const uint64_t at = draft ? 40u * 3u + row : layer * impl_->probedRows + row;
   return {static_cast<const float *>(impl_->probeLogits.contents()) + at * vocabulary, vocabulary};
+}
+
+std::span<const uint16_t> NemoChonk::probedState(uint32_t row) const {
+  if (row >= impl_->probedDrafts) throw std::out_of_range("probed state");
+  return {static_cast<const uint16_t *>(impl_->probeHidden.contents()) + uint64_t{40u * 3u + row} * WIDE_WIDTH, WIDE_WIDTH};
+}
+
+std::span<const float> NemoChonk::probeHead(std::span<const uint16_t> states, uint32_t rows) {
+  if (!impl_->probing || !rows || rows > 120u || states.size() != uint64_t{rows} * WIDE_WIDTH)
+    throw std::invalid_argument("probed head rows");
+  std::memcpy(impl_->probeHidden.contents(), states.data(), states.size_bytes());
+  CommandGraph graph;
+  impl_->text.project(graph, impl_->weights.output, impl_->probeRow(0, rows), impl_->probeLogits, rows, true);
+  static_cast<void>(impl_->backend.submitCommandAsync(graph.command()).wait());
+  return {static_cast<const float *>(impl_->probeLogits.contents()), uint64_t{rows} * vocabulary};
 }
 
 std::span<const float> NemoChonk::verifiedLogits(uint32_t index, uint32_t laneIndex) const {

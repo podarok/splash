@@ -244,6 +244,10 @@ public:
   // Experiment of I263 to I265 (EC_PROBE): the output head over the state after layer 0 to 39 of a decode step's row, or
   // over the predictor's own state for draft `row` with layer 40.
   [[nodiscard]] std::span<const float> probedLogits(uint32_t layer, uint32_t row) const;
+  // The predictor's state (BF16) that gave draft `row`; with EC_PROBE=states nothing else is probed.
+  [[nodiscard]] std::span<const uint16_t> probedState(uint32_t row) const;
+  // The output head over `rows` BF16 states, at most 120: with unit vectors, the head's columns.
+  [[nodiscard]] std::span<const float> probeHead(std::span<const uint16_t> states, uint32_t rows);
   [[nodiscard]] uint32_t dflashProposalCount(uint32_t lane = 0) const;
   [[nodiscard]] NemoProposalDist proposalDist(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
