@@ -1100,6 +1100,46 @@ using SparseBatchKernel = void(device const bfloat *, device const uchar *, devi
 template [[host_name("sparse_token_scores_batch")]] kernel SparseBatchKernel<uchar> sparse_token_scores_batch<uchar>;
 template [[host_name("sparse_token_scores_batch_i8")]] kernel SparseBatchKernel<half> sparse_token_scores_batch<half>;
 
+// Up to 4 rows a group from registers: each key is loaded once for all of them and nothing goes through threadgroup memory.
+kernel void sparse_token_scores_rows(device const bfloat *queries [[buffer(0)]],
+                                     device const uchar *keys [[buffer(1)]],
+                                     device const uchar *key_scales [[buffer(2)]],
+                                     device const bfloat4 *weights [[buffer(3)]],
+                                     device float *scores [[buffer(4)]],
+                                     device const uint *pages [[buffer(5)]],
+                                     constant SparseRows &p [[buffer(6)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint row0 = group.y * 4;
+  if (row0 >= p.rows) return;
+  const uint live = min(4u, p.rows - row0);
+  const uint end = p.first_position + row0 + live;
+  constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
+  device const bfloat4 *qr =
+      reinterpret_cast<device const bfloat4 *>(queries + ulong(row0) * SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH);
+  float4 q[16];
+#pragma unroll
+  for (uint i = 0; i < 16; ++i) q[i] = i < live * 4 ? float4(qr[i * 32 + lane]) : float4(0.0f);
+  float4 w[4];
+#pragma unroll
+  for (uint r = 0; r < 4; ++r) w[r] = r < live ? float4(weights[row0 + r]) * kInvSqrt : float4(0.0f);
+  for (uint j = 0; j < 8; ++j) {
+    const uint key = group.x * 32 + sg * 8 + j;
+    if (key >= end) break;
+    const uint slot = sparse_address(pages, key + p.slot_bias);
+    const uint packed = reinterpret_cast<device const uint *>(keys + ulong(slot) * SPARSE_INDEX_WIDTH)[lane];
+    const float4 kv = decode_fp8_e4m3_4(packed, as_type<float>(uint(key_scales[slot]) << 23));
+#pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+      if (r >= live) break;
+      const float4 d = simd_sum(float4(dot(q[r * 4], kv), dot(q[r * 4 + 1], kv), dot(q[r * 4 + 2], kv),
+                                       dot(q[r * 4 + 3], kv)));
+      if (!lane) scores[ulong(row0 + r) * p.score_stride + key] = dot(max(0.0f, d), w[r]);
+    }
+  }
+}
+
 // Multi-row decode / small-batch indexer scorer (rows >= 2): 4 query rows x 4
 // heads = 16 query vectors against 64 keys in one 16x64x128 MPP matmul.
 struct SparseScoreDecodeTile {
