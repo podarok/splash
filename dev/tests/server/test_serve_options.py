@@ -348,6 +348,12 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
+    "--reasoning-by-step": values(
+        "--reasoning-by-step", {"0": 0, "1024": 1024}, ("-1", "1.5", "on")
+    ),
+    "--reasoning-instruction": values(
+        "--reasoning-instruction", {"Reason so.": "Reason so."}, ("", " ")
+    ),
     # The flag alone is on, as 1 and true are.
     "--strict-thinking": (
         [

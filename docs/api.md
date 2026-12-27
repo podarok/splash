@@ -767,6 +767,7 @@ started.
 | `reasoning_switch` | Whether an effort of `none` turns the model's reasoning off ([reasoning effort](server.md#default-reasoning-effort)); `false` for Flint, Inkling 2, Mistral 5 and Muse Glimmer, and under `--reasoning-effort`. |
 | `reasoning_effort`, `reasoning_effort_aliases` | `--reasoning-effort`, or `null`; and the efforts served as another, such as `{"medium": "high"}`. |
 | `strict_thinking` | The [mode](server.md#strict-thinking), the `requests` it held and those the output limit ended while they thought (`thinking_open_at_length`). |
+| `reasoning_by_step` | The chat requests that answered a person (`asked`), a failed tool call (`failed`) or tool results alone (`continued`) since the server started; `null` without the [option](server.md#server-options). |
 | `chat_template.later_system` | Whether system messages after the first render in place: `native`, `patched` or `unsupported`. |
 | `chat_template.later_tools` | Where [their tools](#declaring-tools) are declared: `in_place` or `top_level`. |
 | `tool_calls.rejected`, `structured_output.keywords_not_enforced` | Calls that did not end as calls, and schema keywords that were not enforced. |

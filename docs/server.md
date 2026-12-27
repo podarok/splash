@@ -187,6 +187,8 @@ Completion suggests commands, installed and suggested models
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | The most tokens a request may think, where it sets no budget itself. See [thinking token budget](#thinking-token-budget). |
 | `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends the thinking when the budget runs out, with `</think>` last. See [thinking token budget](#thinking-token-budget). |
 | `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | Keep a model from ending its turn while it still thinks: `auto` in requests with tools, `on` in all. Try `auto` where an agent stops without an answer. See [strict thinking](#strict-thinking). |
+| `--reasoning-by-step` | Off | The most tokens a request thinks that answers tool results alone, none of them a failure. One that answers a person or a failed call thinks as it asks; a smaller budget of its own stays. The prompt keeps its effort, so the chat stays cached. Experimental. |
+| `--reasoning-instruction` | None | Text added at the end of every chat's first system message, such as the language to reason in. Experimental. |
 | `--chat-template-file` | The model's own | A Jinja chat template to use instead of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
 | `--max-image-pixels` | `4194304` | The most pixels an image is resized to, from 65,536 up to the default. Lower it to save memory: at the default an image takes up to about 600 MiB while it is read. See [vision](models.md#vision). |

@@ -828,6 +828,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
             return Collected("", content, [], result, cut=at_length)
         if reader.rejections:
             self._report_rejected_calls(job, reader.rejections)
+            for fault in reader.faults:
+                self._report(job, "Tool call arguments", fault)
         if at_length and reader.reasoning and not reader.in_call:
             self.app.backend.thinking_counts.add(("thinking_open_at_length",))
             self._report(job, "Thinking", "open at the output limit")
@@ -1507,6 +1509,8 @@ def main():
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
+            reasoning_by_step=args.reasoning_by_step,
+            reasoning_instruction=args.reasoning_instruction,
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.

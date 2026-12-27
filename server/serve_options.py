@@ -412,6 +412,12 @@ def parse_thinking_token_budget(value):
     return _whole(value, 0, math.inf, "must be a nonnegative integer")
 
 
+def parse_reasoning_instruction(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 # Key and title of each help group, in the order the help lists them.
 GROUPS = (
     ("model", "model"),
@@ -857,6 +863,27 @@ SERVE_OPTIONS = (
         ),
         environment="SPLASH_DEFAULT_REASONING_EFFORT",
         needs="reasoning_switch",
+    ),
+    ServeOption(
+        "--reasoning-by-step",
+        "api",
+        dict(
+            type=parse_thinking_token_budget,
+            metavar="TOKENS",
+            help="a request that answers tool results alone, none of them a "
+            "failure, thinks for at most TOKENS; one that answers a person or "
+            "a failed call thinks as it asks; experimental (default: off)",
+        ),
+    ),
+    ServeOption(
+        "--reasoning-instruction",
+        "api",
+        dict(
+            type=parse_reasoning_instruction,
+            metavar="TEXT",
+            help="text added at the end of every chat's first system message, "
+            "such as the language to reason in; experimental (default: none)",
+        ),
     ),
     ServeOption(
         "--thinking-token-budget",

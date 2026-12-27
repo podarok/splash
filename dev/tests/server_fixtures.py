@@ -1042,6 +1042,8 @@ def main_args(**overrides):
             "thinking_token_budget": None,
             "thinking_end_text": None,
             "strict_thinking": "off",
+            "reasoning_by_step": None,
+            "reasoning_instruction": None,
             "chat_template_file": None,
             "max_context": None,
             "max_memory": None,

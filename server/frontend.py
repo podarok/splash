@@ -6,7 +6,7 @@ import secrets
 import threading
 from array import array
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from itertools import count
 from pathlib import Path
@@ -46,6 +46,7 @@ from .errors import (
 from .latency import LatencyMetrics
 from .metrics import is_finite_number
 from .output import MAX_STOP_CHARACTERS, REJECTED_CALL_REASONS, Counts
+from .reasoning_steps import ASKED, CONTINUED, FAILED, instructed, step_of
 from .replies import OpenTurn
 from .serve_options import STRICT_THINKING_MODES
 from .tokenization import PromptTokenizer, tokenizable, unquoted
@@ -110,6 +111,8 @@ class Prompt:
     # The effort set in chat_template_kwargs, which outranks the others; None if unset or the template reads none.
     template_effort: str | None
     response_format: dict | None
+    # What the request answers (reasoning_steps); None without --reasoning-by-step.
+    step: str | None = None
 
     @property
     def constrained(self):
@@ -212,6 +215,8 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
+        reasoning_by_step=None,
+        reasoning_instruction=None,
     ):
         # What the engine reported when it became ready. A relaunch may lower the context: read max_context for that.
         served = backend.runtime.capabilities
@@ -268,6 +273,15 @@ class Frontend:
         if strict_thinking not in STRICT_THINKING_MODES:
             raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
+        # The most tokens a request that only continues a run thinks; None without --reasoning-by-step.
+        self.continued_thinking = reasoning_by_step
+        self.reasoning_instruction = reasoning_instruction
+        # What each request answered, under --reasoning-by-step; None without it.
+        self.reasoning_steps = (
+            None
+            if reasoning_by_step is None
+            else Counts((ASKED, FAILED, CONTINUED))
+        )
         self.sampling_defaults = dict(sampling_defaults or {})
         for name, value in self.sampling_defaults.items():
             if request_fields.sampling_refusal(name, value) is not None:
@@ -363,6 +377,9 @@ class Frontend:
             "mode": self.strict_thinking,
             **self.backend.thinking_counts.stats(),
         }
+        status["reasoning_by_step"] = (
+            None if self.reasoning_steps is None else self.reasoning_steps.stats()
+        )
         status["image_cache"] = self.images.stats()
         status["tokenizer_cache"] = self.prompt_tokenizer.stats()
         status["latency"] = self.latencies.snapshot()
@@ -783,6 +800,9 @@ class Frontend:
                 video=self.videos is not None,
             )
         )
+        step = None if self.reasoning_steps is None else step_of(messages)
+        if self.reasoning_instruction is not None:
+            messages = instructed(messages, self.reasoning_instruction)
         # All declarations share one name space; a later tool replaces an earlier one of the same name.
         lists, tool_policy = normalize_tools(
             body.get("tools"),
@@ -845,6 +865,7 @@ class Frontend:
             response_format=body.get("response_format")
             if response_schema is not None
             else None,
+            step=step,
         )
 
     def _tokenize(self, text, *, add_special_tokens=False):
@@ -1061,6 +1082,15 @@ class Frontend:
         prompt = self._prepare_prompt(
             body, responses_tools, deadline=deadline, without_slot=without_slot
         )
+        if prompt.step is not None:
+            self.reasoning_steps.add([prompt.step])
+        if prompt.step == CONTINUED:
+            # The prompt keeps the effort asked for, so the chat behind it stays cached.
+            budget = options.thinking_token_budget
+            if budget is None or budget > self.continued_thinking:
+                options = replace(
+                    options, thinking_token_budget=self.continued_thinking
+                )
         tools, tool_policy = prompt.tools, prompt.tool_policy
         response_schema, response_validator = (
             prompt.response_schema,

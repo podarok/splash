@@ -13,6 +13,7 @@ from server import protocol as wire
 from server.chat_format import NEMOCHONK
 from server.dialects import scoring
 from server.errors import APIError
+from server.reasoning_steps import step_of
 
 CITY = {
     "type": "object",
@@ -26,6 +27,17 @@ SETTINGS = '[MODEL_SETTINGS]{"reasoning_effort": "%s"}[/MODEL_SETTINGS]'
 
 def family():
     return next(each for each in served() if each.name == "nemochonk")
+
+
+def served_app(**options):
+    """The family's app under the server's `options`."""
+    return fixtures.make_frontend(
+        family().tokenizer,
+        max_context=8192,
+        request_timeout=fixtures.FOREVER,
+        chat_format=family().chat_format,
+        **options,
+    )
 
 
 def user(text):
@@ -313,6 +325,28 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(len(kept), 11)
 
 
+class FaultTests(unittest.TestCase):
+    def test_a_refused_call_s_fault_is_told_without_its_text(self):
+        def faults(body):
+            policy = tool_policy({"bash": {"type": "object", "required": ["command"]}})
+            reader = Reader(policy, "0123", chat_format=NEMOCHONK)
+            put(reader, "[TOOL_CALLS]bash[ARGS]" + body, None)
+            reader.finish(False)
+            self.assertEqual(len(reader.rejections), len(reader.faults))
+            return reader.faults
+
+        for body, said in (
+            ('{"command": "echo "k" z"}', "Expecting ',' delimiter, 19 of 25"),
+            ('{"command": "a \\$x"}', "Invalid \\escape, 15 of 20"),
+        ):
+            with self.subTest(body=body):
+                (fault,) = faults(body)
+                self.assertTrue(fault.startswith(said), fault)
+                for word in ("command", "echo"):
+                    self.assertNotIn(word, fault)
+        self.assertEqual(faults('{"command": "ls"}'), [])
+
+
 class GrammarTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -409,6 +443,86 @@ class ServingTests(fixtures.HarnessTestCase):
             status, _, payload = harness.request("POST", "/v1/chat/completions", body)
             self.assertEqual(status, 200, payload)
             self.assertEqual(runtime.requests[-1].frame.thinking_budget.tokens, limit)
+
+    def test_a_step_that_continues_thinks_within_a_cap_behind_the_same_prompt(self):
+        app = served_app(reasoning_by_step=64)
+        said = called(("a", "weather", "{}"), reasoning_content="why")
+
+        def job(answer=None, **fields):
+            messages = [user("ask")]
+            if answer is not None:
+                messages += [said, result("a", answer)]
+            body = {"model": "test-model", "messages": messages}
+            return app.prepare(body | fields, deadline=fixtures.FOREVER)
+
+        person, continued, failed = job(), job("ok"), job("Error: x")
+        self.assertIsNone(person.thinking_token_budget)
+        self.assertIsNone(failed.thinking_token_budget)
+        self.assertEqual(continued.thinking_token_budget, 64)
+        asked = list(person.prompt_tokens)
+        self.assertEqual(list(continued.prompt_tokens)[: len(asked)], asked)
+        # The smaller of the cap and the request's own.
+        for own, used in ((16, 16), (4096, 64), (-1, 64)):
+            with self.subTest(own=own):
+                capped = job("ok", thinking_token_budget=own)
+                self.assertEqual(capped.thinking_token_budget, used)
+        self.assertEqual(job(thinking_token_budget=4096).thinking_token_budget, 4096)
+        self.assertEqual(
+            app.reasoning_steps.stats(), {"asked": 2, "failed": 1, "continued": 4}
+        )
+
+    def test_a_reasoning_instruction_ends_the_first_system_message(self):
+        told, plain = served_app(reasoning_instruction="Reason so."), served_app()
+
+        def ids(app, *messages):
+            body = {"model": "test-model", "messages": list(messages)}
+            return list(app.prepare(body, deadline=fixtures.FOREVER).prompt_tokens)
+
+        def system(content):
+            return {"role": "system", "content": content}
+
+        ask, both = user("ask"), system("Rules.\n\nReason so.")
+        for messages, same in (
+            ([ask], [system("Reason so."), ask]),
+            ([system("Rules."), ask], [both, ask]),
+            ([system([{"type": "text", "text": "Rules."}]), ask], [both, ask]),
+        ):
+            with self.subTest(messages=messages):
+                self.assertEqual(ids(told, *messages), ids(plain, *same))
+
+
+class StepTests(unittest.TestCase):
+    def test_a_step_is_a_person_s_a_failure_s_or_a_continuation(self):
+        ask, said = user("ask"), {"role": "assistant", "content": ""}
+
+        def results(*contents):
+            return [ask, said, *(result("a", text) for text in contents)]
+
+        for expected, messages in (
+            ("asked", [ask]),
+            ("asked", [ask, said]),
+            # A person's message beside results is still a person's.
+            ("asked", [*results("Error: x"), ask]),
+            ("continued", results("ok", "")),
+            ("continued", results(None)),
+            ("continued", results("12 matches for error in log.txt")),
+            ("continued", results('{"output": "x", "exit_code": 0, "error": null}')),
+            ("continued", results('{"error')),
+            ("continued", results('[{"error": "x"}]')),
+            ("continued", results("x\nExit code: 0")),
+            ("continued", results("x\nExit code: 1\ny")),
+            ("continued", results("the exit code: 1")),
+            ("failed", results("ok", "Error: x")),
+            ("failed", results("  Traceback (most recent call last):\n x")),
+            ("failed", results([{"type": "text", "text": "Exit code 1\nx"}])),
+            ("failed", results("x\nExit code: 127\n")),
+            ("failed", results('{"output": "x", "exit_code": 1, "error": null}')),
+            ("failed", results('{"error": "no such file"}')),
+            ("failed", results('{"success": false}')),
+            ("failed", results('{"status": "error"}')),
+        ):
+            with self.subTest(messages=messages):
+                self.assertEqual(step_of(messages), expected)
 
 
 if __name__ == "__main__":
