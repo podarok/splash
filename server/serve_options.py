@@ -495,6 +495,12 @@ def parse_thinking_token_budget(value):
     return _whole(value, 0, math.inf, "must be a nonnegative integer")
 
 
+def parse_reasoning_instruction(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 # Key and title of each help group, in the order the help lists them.
 GROUPS = (
     ("model", "model"),
@@ -1118,12 +1124,24 @@ SERVE_OPTIONS = (
         "--reasoning-by-step",
         "api",
         dict(
-            action="store_true",
-            default=False,
+            type=parse_thinking_token_budget,
+            metavar="TOKENS",
             help="NemoChonk Nano: a request that answers tool results alone, "
-            "none of them a failure, goes without reasoning; one that answers "
-            "a person or a failed call reasons at the effort it asks for; "
-            "experimental (default: off)",
+            "none of them a failure, thinks for at most TOKENS, 0 for not at "
+            "all; one that answers a person or a failed call reasons as it "
+            "asks; experimental (default: off)",
+        ),
+        needs="steady_history",
+    ),
+    ServeOption(
+        "--reasoning-instruction",
+        "api",
+        dict(
+            type=parse_reasoning_instruction,
+            metavar="TEXT",
+            help="NemoChonk Nano: text added at the end of every chat's first "
+            "system message, such as the language to reason in; experimental "
+            "(default: none)",
         ),
         needs="steady_history",
     ),

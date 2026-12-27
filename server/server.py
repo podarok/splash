@@ -1401,8 +1401,10 @@ def main():
                 f"{family.name} model decides each turn whether to reason, "
                 "whatever effort its prompt names"
             )
-        if args.reasoning_by_step and not native_mistral:
+        if args.reasoning_by_step is not None and not native_mistral:
             raise OptionError("--reasoning-by-step serves NemoChonk Nano alone")
+        if args.reasoning_instruction is not None and not native_mistral:
+            raise OptionError("--reasoning-instruction serves NemoChonk Nano alone")
         # Read before the tokenizer loads, so that an unreadable file fails early.
         custom = None
         if args.chat_template_file is not None:
@@ -1516,6 +1518,7 @@ def main():
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
             reasoning_by_step=args.reasoning_by_step,
+            reasoning_instruction=args.reasoning_instruction,
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.

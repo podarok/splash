@@ -6,7 +6,7 @@ import secrets
 import threading
 from array import array
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import cached_property, partial
 from itertools import count
@@ -42,7 +42,7 @@ from .errors import (
 from .latency import LatencyMetrics
 from .metrics import is_finite_number
 from .output import MAX_STOP_CHARACTERS, REJECTED_CALL_REASONS, Counts
-from .reasoning_steps import ASKED, CONTINUED, FAILED, step_of
+from .reasoning_steps import ASKED, CONTINUED, FAILED, instructed, step_of
 from .replies import OpenTurn
 from .serve_options import STRICT_THINKING_MODES
 from .tokenization import PromptTokenizer, tokenizable, unquoted
@@ -227,7 +227,8 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
-        reasoning_by_step=False,
+        reasoning_by_step=None,
+        reasoning_instruction=None,
     ):
         # What the engine reported when it became ready. A relaunch may lower the context: read max_context for that.
         served = backend.runtime.capabilities
@@ -296,9 +297,15 @@ class Frontend:
         if strict_thinking not in STRICT_THINKING_MODES:
             raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
+        # The most tokens a request that only continues a run thinks; None without
+        # --reasoning-by-step.
+        self.continued_thinking = reasoning_by_step
+        self.reasoning_instruction = reasoning_instruction
         # What each request answered, under --reasoning-by-step; None without it.
         self.reasoning_steps = (
-            Counts((ASKED, FAILED, CONTINUED)) if reasoning_by_step else None
+            None
+            if reasoning_by_step is None
+            else Counts((ASKED, FAILED, CONTINUED))
         )
         self.sampling_defaults = dict(sampling_defaults or {})
         for name, value in self.sampling_defaults.items():
@@ -831,8 +838,10 @@ class Frontend:
             )
         )
         step = None if self.reasoning_steps is None else step_of(messages)
-        if step == CONTINUED:
+        if step == CONTINUED and self.continued_thinking == 0:
             enable_thinking = False
+        if self.reasoning_instruction is not None:
+            messages = instructed(messages, self.reasoning_instruction)
         # All declarations share one name space; a later tool replaces an earlier one of the same name.
         lists, tool_policy = normalize_tools(
             body.get("tools"),
@@ -1179,6 +1188,12 @@ class Frontend:
         )
         if prompt.step is not None:
             self.reasoning_steps.add([prompt.step])
+        if prompt.step == CONTINUED:
+            budget = options.thinking_token_budget
+            if budget is None or budget > self.continued_thinking:
+                options = replace(
+                    options, thinking_token_budget=self.continued_thinking
+                )
         tools, tool_policy = prompt.tools, prompt.tool_policy
         response_schema, response_validator = (
             prompt.response_schema,

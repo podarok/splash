@@ -419,7 +419,12 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
-    "--reasoning-by-step": ([(["--reasoning-by-step"], True)], []),
+    "--reasoning-by-step": values(
+        "--reasoning-by-step", {"0": 0, "1024": 1024}, ("-1", "1.5", "many")
+    ),
+    "--reasoning-instruction": values(
+        "--reasoning-instruction", {"Reason so.": "Reason so."}, (" ",)
+    ),
     # The flag alone is on; 1, true, 0 and false spell on and off, as
     # SPLASH_STRICT_THINKING may.
     "--strict-thinking": (

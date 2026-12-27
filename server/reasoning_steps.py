@@ -1,4 +1,4 @@
-"""--reasoning-by-step: which requests of an agent's run reason."""
+"""--reasoning-by-step and --reasoning-instruction: how much a request reasons, and what it is told of it."""
 
 import json
 
@@ -69,3 +69,16 @@ def step_of(messages):
     if any(result_failed(message.get("content")) for message in results):
         return FAILED
     return CONTINUED
+
+
+def instructed(messages, text):
+    """The messages with the text at the end of the first, a system message, put there if there is none."""
+    first = messages[0] if messages else None
+    if first is None or first["role"] != "system":
+        return [{"role": "system", "content": text}, *messages]
+    content = first["content"]
+    if isinstance(content, list):
+        content = [*content, {"type": "text", "text": "\n\n" + text}]
+    else:
+        content = f"{content}\n\n{text}" if content else text
+    return [{**first, "content": content}, *messages[1:]]

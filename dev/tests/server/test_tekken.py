@@ -410,7 +410,7 @@ class TekkenTest(unittest.TestCase):
         )
 
     def test_reasoning_by_step_goes_on_and_off_behind_the_same_prompt(self):
-        plain, stepped = self.app, self.frontend(8192, reasoning_by_step=True)
+        plain, stepped = self.app, self.frontend(8192, reasoning_by_step=0)
         ask = dict(role="user", content="ask")
 
         def turn(call, reasoned, result="ok"):
@@ -448,6 +448,57 @@ class TekkenTest(unittest.TestCase):
             stepped.reasoning_steps.stats(), dict(asked=3, failed=2, continued=2)
         )
         self.assertIsNone(plain.reasoning_steps)
+
+    def test_a_step_that_continues_thinks_within_a_cap_behind_the_same_prompt(self):
+        stepped = self.frontend(8192, reasoning_by_step=64)
+        ask = dict(role="user", content="ask")
+
+        def job(result=None, **fields):
+            messages = [ask]
+            if result is not None:
+                said = dict(self.called(call_id="call1"), reasoning_content="why")
+                answer = dict(role="tool", tool_call_id="call1", content=result)
+                messages += [said, answer]
+            body = dict(
+                model="test-model", messages=messages, reasoning_effort="medium"
+            )
+            return stepped.prepare(body | fields, deadline=fixtures.FOREVER)
+
+        person, continued, failed = job(), job("ok"), job("Error: x")
+        self.assertIsNone(person.thinking_token_budget)
+        self.assertIsNone(failed.thinking_token_budget)
+        self.assertEqual(continued.thinking_token_budget, 64)
+        # The cap is no part of the prompt, which keeps the level asked for.
+        asked = list(person.prompt_tokens)
+        self.assertEqual(list(continued.prompt_tokens)[: len(asked)], asked)
+        self.assertNotEqual(list(continued.prompt_tokens)[-2:], [34, 35])
+        # The smaller of the cap and the request's own.
+        for own, used in ((16, 16), (4096, 64), (-1, 64)):
+            with self.subTest(own=own):
+                capped = job("ok", thinking_token_budget=own)
+                self.assertEqual(capped.thinking_token_budget, used)
+        self.assertEqual(job(thinking_token_budget=4096).thinking_token_budget, 4096)
+
+    def test_a_reasoning_instruction_ends_the_first_system_message(self):
+        told = self.frontend(8192, reasoning_instruction="Reason so.")
+        ask = dict(role="user", content="ask")
+
+        def ids(app, *messages):
+            body = dict(model="test-model", messages=list(messages))
+            return list(app.prepare(body, deadline=fixtures.FOREVER).prompt_tokens)
+
+        given = dict(role="system", content="Rules.")
+        parts = dict(role="system", content=[dict(type="text", text="Rules.")])
+        both = dict(role="system", content="Rules.\n\nReason so.")
+        alone = dict(role="system", content="Reason so.")
+        for messages, same in (
+            ([ask], [alone, ask]),
+            ([given, ask], [both, ask]),
+            ([parts, ask], [both, ask]),
+        ):
+            with self.subTest(messages=messages):
+                self.assertEqual(ids(told, *messages), ids(self.app, *same))
+        self.assertEqual(given["content"], "Rules.")
 
     def test_a_step_is_a_person_s_a_failure_s_or_a_continuation(self):
         ask, said = dict(role="user", content="ask"), dict(role="assistant", content="")
