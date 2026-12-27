@@ -233,6 +233,7 @@ def option_report(engine_facts):
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
             "loops": family.loops,
             "served_experts": family.chat_format == TEKKEN,
+            "steady_history": family.chat_format == TEKKEN,
         }
         unusable = {flag for flag, fact in needs.items() if not facts[fact]}
         if family.chat_format == TEKKEN:

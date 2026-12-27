@@ -97,7 +97,7 @@ UNUSABLE = {
 # NemoChonk alone is served with fewer experts a token than its own.
 for _name, _flags in UNUSABLE.items():
     if _name != "NemoChonk-Nano-95B-A7B":
-        _flags.add("--experts-per-token")
+        _flags |= {"--experts-per-token", "--reasoning-by-step"}
 # The native window, and the most past it, with YaRN. Inkling 2's own window is served
 # up to what it was validated at.
 CONTEXT = {

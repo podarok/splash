@@ -264,6 +264,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | Thinking tokens of a request that sets no budget. See [thinking token budget](#thinking-token-budget). |
 | `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token, which stands for Inkling 2's `<|end_message|>` and Muse Glimmer's `<|eom|>`; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
 | `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | While a request's thinking is open, never end its output on a stop token: `auto`, only a request that offers tools, as an agent's turn does; `on` (the flag alone), every one; `off`, none. See [strict thinking](#strict-thinking). |
+| `--reasoning-by-step` | Off | NemoChonk Nano: a request that answers tool results alone, none of them a failure, goes without reasoning; any other reasons at the effort it asks for. Experimental. See [reasoning by step](#reasoning-by-step). |
 | `--chat-template-file` | The model's own | A Jinja chat template to render every request with, in place of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
 | `--max-image-pixels` | `4194304` | Maximum resized pixels per image. An image's vision scratch grows with its patches (pixels / 256), to about 600 MiB at the default for Qwen's tower and about 500 MiB for Inkling 2's. For Inkling 2, which pads an image rather than resize it, pixels / 256 is the most 20-pixel patches an image keeps its size within: 16,384 at the default, which is 4,096 tokens or about 6.5 megapixels; for Muse Glimmer, pixels / 1,024 is the most 28-pixel tokens it resizes an image into, 4,096 at the default, and pixels / 4,096, at most 256, is the most 56-pixel tokens it resizes a video's frame into ([Vision](models.md#vision)). |
@@ -2109,6 +2110,31 @@ such as Inkling 2 can return to thinking after emitting text. The Done line
 marks the first with `strict thinking`, and a line of its own, `Thinking ·
 request N · open at the output limit`, the second. The server does not count
 suppressed stop tokens.
+
+## Reasoning by step
+
+`--reasoning-by-step` (NemoChonk Nano, experimental, off by default) turns the
+reasoning off for the requests of an agent's run that only continue it. Splash
+looks at the messages after the last assistant message:
+
+- tool results alone, none of them a failure: no reasoning;
+- a tool result that says its call failed: the effort the request asks for;
+- a user or system message among them, or no tool result: the same.
+
+A result failed if it is a JSON object with an `error`, a true `is_error` or
+`isError`, `success` false, `status` `error` or `failed` or an `exit_code` other
+than 0, or if its text opens as an error does (`Error`, `Traceback`, `Failed`,
+`Exit code 1`). An error named further on in the text is not seen. A request that
+turns its reasoning off stays without.
+
+With the option, the effort at the prompt's start and the empty block of a past
+turn that did not reason are written alike whether the present request reasons or
+not, so that going on and off reads no part of the chat again. A client has to
+send past reasoning back (`reasoning_content`); a turn whose reasoning it drops
+is written as one that did not reason.
+
+`/status` `reasoning_by_step` counts the chat requests since the server started:
+`asked` and `failed`, which kept their effort, and `continued`, which went without.
 
 ## Agent launchers
 

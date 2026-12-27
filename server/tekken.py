@@ -256,7 +256,11 @@ class Tekken:
             if prompt.enable_thinking is None
             else prompt.enable_thinking
         )
-        level = self.effort_names.get(effort, "low") if thinking else "low"
+        # The level stands at the prompt's start and a past turn's empty block in
+        # its history: under --reasoning-by-step both stay as they are while the
+        # reasoning goes on and off, or each switch would read the chat again.
+        by_step = prompt.step is not None
+        level = self.effort_names.get(effort, "low") if thinking or by_step else "low"
         remaining_request_time(deadline)
         try:
             messages = []
@@ -273,7 +277,7 @@ class Tekken:
                 if item.get("reasoning_content"):
                     message["reasoning_content"] = item["reasoning_content"]
                 elif (
-                    not thinking
+                    (by_step or not thinking)
                     and item["role"] == "assistant"
                     and (not messages or messages[-1]["role"] != "assistant")
                 ):

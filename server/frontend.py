@@ -42,6 +42,7 @@ from .errors import (
 from .latency import LatencyMetrics
 from .metrics import is_finite_number
 from .output import MAX_STOP_CHARACTERS, REJECTED_CALL_REASONS, Counts
+from .reasoning_steps import ASKED, CONTINUED, FAILED, step_of
 from .replies import OpenTurn
 from .serve_options import STRICT_THINKING_MODES
 from .tokenization import PromptTokenizer, tokenizable, unquoted
@@ -105,6 +106,8 @@ class Prompt:
     # The effort set in chat_template_kwargs, which outranks the others; None if unset or the template reads none.
     template_effort: str | None
     response_format: dict | None
+    # What the request answers (reasoning_steps); None without --reasoning-by-step.
+    step: str | None = None
 
     @property
     def constrained(self):
@@ -224,6 +227,7 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
+        reasoning_by_step=False,
     ):
         # What the engine reported when it became ready. A relaunch may lower the context: read max_context for that.
         served = backend.runtime.capabilities
@@ -292,6 +296,10 @@ class Frontend:
         if strict_thinking not in STRICT_THINKING_MODES:
             raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
+        # What each request answered, under --reasoning-by-step; None without it.
+        self.reasoning_steps = (
+            Counts((ASKED, FAILED, CONTINUED)) if reasoning_by_step else None
+        )
         self.sampling_defaults = dict(sampling_defaults or {})
         for name, value in self.sampling_defaults.items():
             if request_fields.sampling_refusal(name, value) is not None:
@@ -388,6 +396,9 @@ class Frontend:
             "mode": self.strict_thinking,
             **self.backend.thinking_counts.stats(),
         }
+        status["reasoning_by_step"] = (
+            None if self.reasoning_steps is None else self.reasoning_steps.stats()
+        )
         status["image_cache"] = self.images.stats()
         status["tokenizer_cache"] = self.prompt_tokenizer.stats()
         status["latency"] = self.latencies.snapshot()
@@ -819,6 +830,9 @@ class Frontend:
                 argument_text=self.chat_format == TEKKEN,
             )
         )
+        step = None if self.reasoning_steps is None else step_of(messages)
+        if step == CONTINUED:
+            enable_thinking = False
         # All declarations share one name space; a later tool replaces an earlier one of the same name.
         lists, tool_policy = normalize_tools(
             body.get("tools"),
@@ -884,6 +898,7 @@ class Frontend:
             response_format=body.get("response_format")
             if response_schema is not None
             else None,
+            step=step,
         )
 
     def _tokenize(self, text, *, add_special_tokens=False):
@@ -1162,6 +1177,8 @@ class Frontend:
         prompt = self._prepare_prompt(
             body, responses_tools, deadline=deadline, without_slot=without_slot
         )
+        if prompt.step is not None:
+            self.reasoning_steps.add([prompt.step])
         tools, tool_policy = prompt.tools, prompt.tool_policy
         response_schema, response_validator = (
             prompt.response_schema,

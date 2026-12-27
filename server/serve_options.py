@@ -1115,6 +1115,19 @@ SERVE_OPTIONS = (
         needs="reasoning_switch",
     ),
     ServeOption(
+        "--reasoning-by-step",
+        "api",
+        dict(
+            action="store_true",
+            default=False,
+            help="NemoChonk Nano: a request that answers tool results alone, "
+            "none of them a failure, goes without reasoning; one that answers "
+            "a person or a failed call reasons at the effort it asks for; "
+            "experimental (default: off)",
+        ),
+        needs="steady_history",
+    ),
+    ServeOption(
         "--thinking-token-budget",
         "api",
         dict(

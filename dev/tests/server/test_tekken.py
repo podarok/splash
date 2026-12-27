@@ -26,6 +26,7 @@ from server.chat_format import TEKKEN, TEKKEN_THINKING
 from server.dialects import scoring
 from server.errors import APIError
 from server.output import SPELLED_TAG_MARK
+from server.reasoning_steps import step_of
 from server.tekken import Tekken
 
 
@@ -82,7 +83,7 @@ class TekkenTest(unittest.TestCase):
         cls.app = cls.frontend(8192)
 
     @classmethod
-    def frontend(cls, max_context):
+    def frontend(cls, max_context, **options):
         return fixtures.make_frontend(
             cls.tokenizer,
             None,
@@ -94,6 +95,7 @@ class TekkenTest(unittest.TestCase):
             chat_format=TEKKEN,
             chat_templates=cls.tokenizer,
             image_format=images.PIXTRAL_IMAGES,
+            **options,
         )
 
     def prepare(self, messages, **options):
@@ -406,6 +408,79 @@ class TekkenTest(unittest.TestCase):
             self.rendered([ask, turn, more], **off),
             "ask[/INST][THINK]why[/THINK]said</s>[INST]more[/INST][THINK][/THINK]",
         )
+
+    def test_reasoning_by_step_goes_on_and_off_behind_the_same_prompt(self):
+        plain, stepped = self.app, self.frontend(8192, reasoning_by_step=True)
+        ask = dict(role="user", content="ask")
+
+        def turn(call, reasoned, result="ok"):
+            said = self.called(call_id=call)
+            if reasoned:
+                said["reasoning_content"] = "why"
+            return [said, dict(role="tool", tool_call_id=call, content=result)]
+
+        def ids(app, messages, effort):
+            body = dict(model="test-model", messages=messages, reasoning_effort=effort)
+            return list(app.prepare(body, deadline=fixtures.FOREVER).prompt_tokens)
+
+        close = [34, 35]
+        worked = [ask, *turn("call1", True), *turn("call2", False)]
+        failed = [*worked, *turn("call3", False, "Error: no such file")]
+        asked = [*failed, *turn("call4", True), ask]
+        for effort in ("low", "high"):
+            with self.subTest(effort=effort):
+                skipped = ids(stepped, worked, effort)
+                self.assertEqual(skipped[-2:], close)
+                # The next requests reason, and read what the last one held:
+                # the prompt less its closed block, then that block in place.
+                reasons = ids(stepped, failed, effort)
+                self.assertNotEqual(reasons[-2:], close)
+                self.assertEqual(reasons[: len(skipped)], skipped)
+                person = ids(stepped, asked, effort)
+                self.assertNotEqual(person[-2:], close)
+                self.assertEqual(person[: len(reasons)], reasons)
+                # Without the option the same history parts at the empty block.
+                off = ids(plain, worked, "none")
+                self.assertNotEqual(ids(plain, failed, effort)[: len(off)], off)
+        # A request that turns its reasoning off itself keeps it off.
+        self.assertEqual(ids(stepped, [ask], "none")[-2:], close)
+        self.assertEqual(
+            stepped.reasoning_steps.stats(), dict(asked=3, failed=2, continued=2)
+        )
+        self.assertIsNone(plain.reasoning_steps)
+
+    def test_a_step_is_a_person_s_a_failure_s_or_a_continuation(self):
+        ask, said = dict(role="user", content="ask"), dict(role="assistant", content="")
+
+        def results(*contents):
+            return [ask, said, *(dict(role="tool", content=text) for text in contents)]
+
+        for expected, messages in (
+            ("asked", [ask]),
+            ("asked", [ask, said]),
+            # A person's message beside results is still a person's.
+            ("asked", [*results("ok"), ask]),
+            ("asked", [*results("Error: x"), ask]),
+            ("continued", results("ok")),
+            ("continued", results("ok", "")),
+            ("continued", results(None)),
+            ("continued", results("12 matches for error in log.txt")),
+            ("continued", results('{"output": "x", "exit_code": 0, "error": null}')),
+            ("continued", results('{"success": true}')),
+            ("continued", results('{"error')),
+            ("continued", results('[{"error": "x"}]')),
+            ("continued", results("Exit code 0")),
+            ("failed", results("ok", "Error: x")),
+            ("failed", results("  Traceback (most recent call last):\n x")),
+            ("failed", results("Tool execution failed:\nx")),
+            ("failed", results([dict(type="text", text="Exit code 1\nx")])),
+            ("failed", results('{"output": "x", "exit_code": 1, "error": null}')),
+            ("failed", results('{"error": "no such file"}')),
+            ("failed", results('{"success": false}')),
+            ("failed", results('{"status": "error"}')),
+        ):
+            with self.subTest(messages=messages):
+                self.assertEqual(step_of(messages), expected)
 
     def test_newlines_after_the_reasoning_are_the_answer_s(self):
         # The template sets nothing between the two, so newlines there are
