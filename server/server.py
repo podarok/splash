@@ -802,6 +802,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
             return Collected("", content, [], result, cut=at_length)
         if reader.rejections:
             self._report_rejected_calls(job, reader.rejections)
+            for fault in reader.faults:
+                self._report(job, "Tool call arguments", fault)
         if at_length and reader.reasoning and not reader.in_call:
             self.app.backend.thinking_counts.add(("thinking_open_at_length",))
             self._report(job, "Thinking", "open at the output limit")

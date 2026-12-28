@@ -771,6 +771,32 @@ class TekkenTest(unittest.TestCase):
             ]
         )
 
+    def test_a_refused_call_s_fault_is_told_without_its_text(self):
+        needs = dict(type="object", required=["command"])
+        for body, said in (
+            ('{"command": "ls"}}', 'Extra data, 17 of 18, around <aaaa": "aa"}}>'),
+            ('{"command": "rm x', "Unterminated string starting at, 12 of 17"),
+            ('{"command": "a \\$x"}', "Invalid \\escape, 15 of 20"),
+            ('{"command": "echo "k" z"}', "Expecting ',' delimiter, 19 of 25"),
+            ('["ls"]', "not an object, 0 of 6, around <["),
+            ('{"command": "a[ARGS]b"}', "a name's close inside, 14 of 23"),
+        ):
+            with self.subTest(body=body):
+                projector = Reader(
+                    tool_policy({"bash": needs}), "0123", chat_format=TEKKEN
+                )
+                put(projector, "[TOOL_CALLS]bash[ARGS]" + body, None)
+                projector.finish(False)
+                self.assertEqual(projector.rejections, ["invalid_arguments"])
+                (fault,) = projector.faults
+                self.assertTrue(fault.startswith(said), fault)
+                for word in ("command", "echo", "ls"):
+                    self.assertNotIn(word, fault)
+        projector = Reader(tool_policy({"bash": needs}), "0123", chat_format=TEKKEN)
+        put(projector, '[TOOL_CALLS]bash[ARGS]{"command": "ls"}', None)
+        projector.finish(False)
+        self.assertEqual(projector.faults, [])
+
     def test_a_cut_call_is_not_returned(self):
         whole = '[TOOL_CALLS]bash[ARGS]{"command": "ls"}'
         cut = [

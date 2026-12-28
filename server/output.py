@@ -181,6 +181,38 @@ def _arguments_object(text):
     return isinstance(_json_value(text, depth=1), dict)
 
 
+def _arguments_fault(text, name_close=None):
+    """What keeps a call's arguments from being a JSON object, for the log: the
+    parser's words, the place, and the characters around it and at the end with
+    every letter and digit masked. Never the text itself."""
+
+    def shape(part):
+        return "".join(
+            "a"
+            if c.isalnum()
+            else " "
+            if c.isspace()
+            else c
+            if c.isascii() and c.isprintable()
+            else "?"
+            for c in part
+        )
+
+    at = text.find(name_close) if name_close else -1
+    fault = "a name's close inside"
+    if at < 0:
+        at, fault = 0, "a value out of bounds"
+        try:
+            if not isinstance(json.loads(text, strict=False), dict):
+                fault = "not an object"
+        except json.JSONDecodeError as error:
+            at, fault = error.pos, error.msg
+        except (ValueError, RecursionError):
+            pass
+    around = shape(text[max(0, at - 12) : at + 12])
+    return f"{fault}, {at} of {len(text)}, around <{around}>, end <{shape(text[-12:])}>"
+
+
 def convert_value(text, types):
     """A parameter's text as the JSON it spells, if that is of a declared type or no
     declared type is a string; otherwise the text. `types` must hold at least one."""
@@ -289,6 +321,8 @@ class OutputReader:
         self.call_text = []
         self.rejected = False
         self.rejections = []
+        # What was wrong with each call's arguments (_arguments_fault).
+        self.faults = []
         self.calls = []
         # The open call: function_name is the declared tool it names, else its name as written.
         self.call_id = None
@@ -541,6 +575,7 @@ class OutputReader:
         readable = _arguments_object(arguments)
         if not readable:
             self.rejections.append("invalid_arguments")
+            self.faults.append(_arguments_fault(arguments))
         self.rejected = not (self.call_streams or (readable and self.function_name))
         if not self.rejected:
             if not self.call_streams:
@@ -693,8 +728,10 @@ class OutputReader:
         declared = name and self.policy.declared_name(name)
         if not written and not declared:
             words = text.split(None, 1)
+            self.object_arguments = "".join(words[1:])
             return self.policy.declared_name(words[0]) if words else None, None
         arguments = body.strip() or "{}"
+        self.object_arguments = arguments
         if close in arguments:
             arguments = None
         elif not _arguments_object(arguments):
@@ -715,6 +752,9 @@ class OutputReader:
         name, arguments = self._object_call()
         if name is not None and arguments is None:
             self.rejections.append("invalid_arguments")
+            self.faults.append(
+                _arguments_fault(self.object_arguments, self.syntax.name_close)
+            )
             schema = self.policy.schemas.get(name)
             if isinstance(schema, dict) and schema.get("required"):
                 arguments = "{}"

@@ -747,7 +747,10 @@ A call cut before its arguments begin is left out of a stream too. Text before
 such a call, and calls closed before it, stay. Each such call is counted in
 `/status` `tool_calls.rejected` (`invalid_arguments`, `cut`) and
 `splash_tool_calls_rejected_total{reason}`, and its request logs one line,
-`Tool calls · request N · ...`. No model output answers with a 500.
+`Tool calls · request N · ...`. Arguments that are not a JSON object add a line
+`Tool call arguments · request N · ...`: what the parser found, where, and the
+characters around the place and at the end, every letter and digit masked. No
+model output answers with a 500.
 
 The output is read as the chat template lays calls out, in the family's
 syntax ([chat formats](models.md#chat-formats)). In Qwen's XML a call opens at
