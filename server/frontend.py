@@ -278,9 +278,7 @@ class Frontend:
         self.reasoning_instruction = reasoning_instruction
         # What each request answered, under --reasoning-by-step; None without it.
         self.reasoning_steps = (
-            None
-            if reasoning_by_step is None
-            else Counts((ASKED, FAILED, CONTINUED))
+            None if reasoning_by_step is None else Counts((ASKED, FAILED, CONTINUED))
         )
         self.sampling_defaults = dict(sampling_defaults or {})
         for name, value in self.sampling_defaults.items():
