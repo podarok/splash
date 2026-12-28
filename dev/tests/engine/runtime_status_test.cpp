@@ -1015,6 +1015,26 @@ void testStreamedTableStatus() {
           "the streamed table's status is missing or inaccurate");
 }
 
+// A predictor's adapter: no section without one; with one its file, and the judged drafts behind its tokens apart from
+// the others.
+void testDraftAdapterStatus() {
+  const auto memoryPlan = plan();
+  require(statusOf(memoryPlan, {}).find("draft_adapter") == std::string::npos,
+          "a model without a draft adapter reports one");
+  model::ModelTelemetry telemetry;
+  telemetry.draftAdapter = model::DraftAdapterStats{.file = "uk.adapter",
+                                                    .rank = 64,
+                                                    .tokens = 1,
+                                                    .sinceUnixMs = 1000,
+                                                    .corrected = {4, 3},
+                                                    .plain = {2, 1}};
+  require(statusOf(memoryPlan, {.telemetry = telemetry})
+                  .find(",\"draft_adapter\":{\"file\":\"uk.adapter\",\"rank\":64,\"tokens\":1,\"since_unix_ms\":1000,"
+                        "\"corrected\":{\"judged\":4,\"accepted\":3},\"plain\":{\"judged\":2,\"accepted\":1}},") !=
+              std::string::npos,
+          "the draft adapter's status differs");
+}
+
 // The prefill FFN's Neural Engine split: off with the start's reason and no
 // share, serving with the start's, stopped with why, and what it ran beside
 // the chunks the GPU ran again.
@@ -1167,6 +1187,7 @@ int main(int argc, char **argv) {
     testMemoryPressureTelemetry();
     testResourceWaitDiagnostics();
     testWeightsStatus();
+    testDraftAdapterStatus();
     testAneFfnStatus();
     testStreamedTableStatus();
     testStreamedExpertsStatus();

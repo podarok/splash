@@ -416,10 +416,10 @@ def parse_experts_per_token(value):
     return _whole(value, 1, 10, "must be a number of experts from 1 to 10")
 
 
-def parse_mtp_predictor(value):
+def parse_mtp_file(value):
     path = Path(os.path.expanduser(value)).absolute()
     if not path.is_file():
-        raise argparse.ArgumentTypeError("must name a GGUF file")
+        raise argparse.ArgumentTypeError("must name an existing file")
     return path
 
 
@@ -669,7 +669,7 @@ SERVE_OPTIONS = (
         "--mtp-predictor",
         "requests",
         dict(
-            type=parse_mtp_predictor,
+            type=parse_mtp_file,
             default=None,
             metavar="FILE",
             help="Mistral 5 Nano from a GGUF: the GGUF of its multi-token "
@@ -677,6 +677,20 @@ SERVE_OPTIONS = (
             "the draft is not loaded (default: none)",
         ),
         engine=EngineArgument("--mtp-predictor"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--mtp-adapter",
+        "requests",
+        dict(
+            type=parse_mtp_file,
+            default=None,
+            metavar="FILE",
+            help="a small trained correction of what --mtp-predictor drafts "
+            "behind the tokens the file names, such as those of one language; "
+            "the target still chooses every token (default: none)",
+        ),
+        engine=EngineArgument("--mtp-adapter"),
         needs="experts",
     ),
     ServeOption(
@@ -1239,6 +1253,8 @@ def check_serve_arguments(parser, args):
                 )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if args.mtp_adapter is not None and args.mtp_predictor is None:
+        parser.error("--mtp-adapter needs --mtp-predictor")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

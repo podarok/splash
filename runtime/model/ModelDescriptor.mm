@@ -1,6 +1,7 @@
 #include "ModelDescriptor.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
+#include "PredictorAdapter.hpp"
 #include "SafetensorsImage.hpp"
 #include "SafetensorsTarget.hpp"
 #include "VisionLoader.hpp"
@@ -1426,6 +1427,14 @@ ModelDescriptor withExpertsPerToken(ModelDescriptor model, uint32_t experts) {
   target->expertsPerToken = experts;
   // Its cached states and measured step costs are those of this count.
   model.sourceIdentity = weightDigest(model.sourceIdentity + "\nexperts per token " + std::to_string(experts));
+  return model;
+}
+
+ModelDescriptor withPredictorAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
+  const auto *target = std::get_if<NemoChonkLayout>(&model.target);
+  if (!target || !model.predictor) throw std::invalid_argument("an MTP adapter corrects a model's own predictor alone");
+  static_cast<void>(readPredictorAdapter(adapter, target->vocabularySize, target->hiddenSize));
+  model.predictorAdapter = adapter;
   return model;
 }
 

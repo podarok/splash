@@ -731,6 +731,7 @@ started.
 | `memory_audit.device_untracked_bytes` | Metal memory outside the engine's buffers. |
 | `kv.window` | For a model with sliding windows: `window_pages`, `pinned_blocks`, `window_units`, `upgrades`, `refused_states`. |
 | `streamed_experts` | The [streamed experts](server.md#streamed-experts), or `null`: `cap_bytes`, `floor_bytes`, `chunks` of `cap_chunks`, `shrinks`, `regrows`, `arena_bytes`, `staging_bytes`, `slots`, `slot_bytes`, `experts` in all and `resident` ones, `failure`; and for `prefill` and `decode` the `loads`, experts `routed`, `read`, `prefetched` and `read_ahead`, `hit_rate`, `read_bytes` and `host_steps`. |
+| `draft_adapter` | With `--mtp-adapter` alone: its `file` name, `rank`, the number of `tokens` it acts behind, `since_unix_ms` when the counts began, and the drafts `judged` and `accepted`, those behind its tokens (`corrected`) apart from the others (`plain`). A draft after a refused one is not judged. |
 | `streamed_table` | The [PLE table](server.md#ple-table-streaming), or Mistral 5's token table, while it streams, or `null`: `table`, `table_bytes`, `cache_bytes`, `cache_capacity_rows`, `cached_rows`, `evictions`; for `prefill` and `decode` the `stages`, `requested_rows`, `unique_rows`, `hit_rows`, `read_rows`, `hit_rate`, `read_stages`, `cached_stages`, `cached_read_rows` and `stage_ms`; `read_bytes`, `read_retries`, `read_errors`, `read_ms`; the `prefetch_…` rows; `file_cache`; `poisoned` and `failure`. |
 
 **Cache and SSD**

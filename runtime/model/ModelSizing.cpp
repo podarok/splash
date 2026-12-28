@@ -101,6 +101,9 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
   result.loadedBytes += result.draftBytes;
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
+  if (descriptor.predictorAdapter)
+    result.loadedBytes +=
+        predictorAdapterBytes(std::get<NemoChonkLayout>(descriptor.target), *descriptor.predictorAdapter);
   if (descriptor.lora)
     result.loadedBytes += loraAdapterBytes(
         root / "lora", *descriptor.lora,

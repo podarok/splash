@@ -136,7 +136,7 @@ void printUsage(std::string_view executable) {
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--experts-per-token N]"
-      " [--mtp-predictor FILE]"
+      " [--mtp-predictor FILE] [--mtp-adapter FILE]"
       " [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS] [--loop-adapter DIRECTORY]");

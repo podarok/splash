@@ -6,6 +6,7 @@
 #include "ops/Vision.hpp"
 #include "model/CommandCost.hpp"
 #include "model/ElasticPool.hpp"
+#include "model/PredictorAdapter.hpp"
 #include "model/StateTransfer.hpp"
 #include "model/WeightMemory.hpp"
 
@@ -766,6 +767,8 @@ struct ModelTelemetry final {
   double lastDecodeWallSeconds = 0.0;
   double totalPrefillWallSeconds = 0.0;
   double totalDecodeWallSeconds = 0.0;
+  // Of a predictor with an adapter alone.
+  std::optional<DraftAdapterStats> draftAdapter{};
 };
 
 // What the runtime's tests check of a warmup lane, which no public request can reproduce.

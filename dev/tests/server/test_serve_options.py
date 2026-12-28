@@ -37,6 +37,8 @@ def values(flag, accepted, refused, repeatable=False):
     )
 
 
+# Any file will do: the engine reads it.
+PREDICTOR = f"--mtp-predictor={__file__}"
 # Up to the runtime's KV ceiling, 1048576; K is 1024 tokens and M a million.
 ACCEPTED_CONTEXTS = {
     "auto": None,
@@ -207,6 +209,13 @@ OPTIONS = {
     ),
     "--mtp-predictor": values(
         "--mtp-predictor", {__file__: Path(__file__)}, ("", "/no/such.gguf")
+    ),
+    "--mtp-adapter": (
+        [([PREDICTOR, f"--mtp-adapter={__file__}"], Path(__file__))],
+        [
+            [PREDICTOR, "--mtp-adapter=/no/such.adapter"],
+            [f"--mtp-adapter={__file__}"],
+        ],
     ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",

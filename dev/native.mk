@@ -12,7 +12,8 @@ CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-
 	elastic-kv-pool protocol native-engine-loop native-fd-transport ane-ffn-calibration
 # The CPU tests, in the order they run: engine-sim, the slowest, last.
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
-	expert-chunk-layout expert-routing verify-budget lookup-proposals predictor-depth thinking legacy-weight-cache \
+	expert-chunk-layout expert-routing verify-budget lookup-proposals predictor-depth predictor-adapter thinking \
+	legacy-weight-cache \
 	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
@@ -196,6 +197,7 @@ $T/weight-source: dev/tests/engine/weight_source_test.cpp
 $T/verify-budget: dev/tests/engine/verify_budget_test.cpp
 $T/lookup-proposals: dev/tests/engine/lookup_proposals_test.cpp
 $T/predictor-depth: dev/tests/engine/predictor_depth_test.cpp
+$T/predictor-adapter: dev/tests/engine/predictor_adapter_test.cpp
 $T/thinking: dev/tests/engine/thinking_test.cpp
 $T/expert-chunk-layout: dev/tests/engine/expert_chunk_layout_test.cpp
 $T/expert-routing: dev/tests/engine/expert_routing_test.cpp

@@ -1,7 +1,9 @@
 #include "model/NemoChonk.hpp"
 
+#include "model/PredictorAdapter.hpp"
 #include "model/QwenTargetLoader.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string_view>
 
@@ -120,6 +122,38 @@ NemoChonkWeights loadTargetWeights(metal::MetalBackend &backend, NemoChonkLayout
         });
         return result;
       });
+}
+
+namespace {
+
+uint64_t adapterBytes(const NemoChonkLayout &layout, uint32_t rank) {
+  return layout.vocabularySize + uint64_t{2} * rank * layout.hiddenSize * sizeof(float);
+}
+
+} // namespace
+
+uint64_t predictorAdapterBytes(const NemoChonkLayout &layout, const std::filesystem::path &path) {
+  return adapterBytes(layout, readPredictorAdapter(path, layout.vocabularySize, layout.hiddenSize).rank);
+}
+
+void attachPredictorAdapter(metal::MetalBackend &backend, NemoChonkWeights &weights,
+                            const std::filesystem::path &path) {
+  const NemoChonkLayout &layout = weights.layout;
+  if (!weights.predictor) throw WeightStoreError("an MTP adapter corrects a model's own predictor alone");
+  const PredictorAdapter adapter = readPredictorAdapter(path, layout.vocabularySize, layout.hiddenSize);
+  const uint64_t baseline = backend.memoryStats().allocatedBytes, matrix = adapter.down.size() * sizeof(float);
+  // The matrices first, whose floats need their alignment.
+  const metal::MetalBuffer buffer =
+      backend.allocateBuffer(adapterBytes(layout, adapter.rank), metal::BufferStorage::Shared, "mtp adapter");
+  PredictorAdapterWeights &loaded = weights.predictor->adapter.emplace(
+      backend.view(buffer, 2 * matrix, layout.vocabularySize), backend.view(buffer, 0, matrix),
+      backend.view(buffer, matrix, matrix), adapter.rank);
+  std::ranges::copy(adapter.down, static_cast<float *>(loaded.down.contents()));
+  std::ranges::copy(adapter.up, static_cast<float *>(loaded.up.contents()));
+  auto *const behind = static_cast<uint8_t *>(loaded.behind.contents());
+  std::fill_n(behind, layout.vocabularySize, uint8_t{0});
+  for (const uint32_t token : adapter.behind) behind[token] = 1;
+  weights.actualAllocatedBytes += metal::allocationDelta(baseline, backend.memoryStats().allocatedBytes);
 }
 
 } // namespace splash::model

@@ -42,3 +42,74 @@ kernel void predictor_commit_readouts(device const bfloat *readouts [[buffer(0)]
   const uint row = lane_rows[lane].first + splash_path_row(path, (p.rows ? p.rows : retained) - 1);
   splash_lane_buffer<bfloat>(states, lane)[column] = readouts[ulong(row) * p.hidden + column];
 }
+
+// PredictorAdapter's correction of the rows that read a token of `behind` (a byte a token); it copies the others. A
+// group a row, of 256 threads.
+kernel void predictor_adapt(device const bfloat *input [[buffer(0)]],
+                            device const uint *tokens [[buffer(1)]],
+                            device const uchar *behind [[buffer(2)]],
+                            device const float *down [[buffer(3)]],
+                            device const float *up [[buffer(4)]],
+                            device bfloat *output [[buffer(5)]],
+                            constant PredictorAdaptParams &p [[buffer(6)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            uint thread_index [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint group [[simdgroup_index_in_threadgroup]],
+                            uint groups [[simdgroups_per_threadgroup]]) {
+  constexpr uint Threads = 256, MostSpan = 4096 / Threads, MostGroups = 16;
+  constexpr uint MostRank = SPLASH_PREDICTOR_ADAPTER_MOST_RANK;
+  // The last part of each simdgroup is its sum of squares.
+  threadgroup float parts[MostGroups][MostRank + 1];
+  threadgroup float shares[MostRank];
+  threadgroup float size;
+  const uint span = p.hidden / Threads, first = thread_index * span;
+  device const bfloat *in = input + ulong(row) * p.hidden + first;
+  device bfloat *out = output + ulong(row) * p.hidden + first;
+  if (!behind[tokens[row]]) {
+    for (uint i = 0; i < span; ++i)
+      out[i] = in[i];
+    return;
+  }
+  float x[MostSpan], square = 0.0f;
+  for (uint i = 0; i < span; ++i) {
+    x[i] = float(in[i]);
+    square += x[i] * x[i];
+  }
+  square = simd_sum(square);
+  if (lane == 0)
+    parts[group][MostRank] = square;
+  for (uint k = 0; k < p.rank; ++k) {
+    device const float *weights = down + ulong(k) * p.hidden + first;
+    float sum = 0.0f;
+    for (uint i = 0; i < span; ++i)
+      sum += x[i] * weights[i];
+    sum = simd_sum(sum);
+    if (lane == 0)
+      parts[group][k] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (thread_index == 0) {
+    float sum = 0.0f;
+    for (uint g = 0; g < groups; ++g)
+      sum += parts[g][MostRank];
+    size = sqrt(sum / float(p.hidden)) + 1e-6f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (thread_index < p.rank) {
+    float sum = 0.0f;
+    for (uint g = 0; g < groups; ++g)
+      sum += parts[g][thread_index];
+    shares[thread_index] = tanh(sum / size);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float move[MostSpan] = {};
+  for (uint k = 0; k < p.rank; ++k) {
+    device const float *weights = up + ulong(k) * p.hidden + first;
+    const float share = shares[k];
+    for (uint i = 0; i < span; ++i)
+      move[i] += share * weights[i];
+  }
+  for (uint i = 0; i < span; ++i)
+    out[i] = bfloat(x[i] + size * move[i]);
+}

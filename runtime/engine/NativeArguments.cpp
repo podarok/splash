@@ -97,14 +97,20 @@ std::filesystem::path requireModelRoot(std::string_view argument, bool predictor
   return root;
 }
 
-model::ModelDescriptor inspectModel(const std::filesystem::path &root,
-                                    const std::optional<std::filesystem::path> &loopAdapter,
-                                    uint32_t expertsPerToken,
-                                    const std::optional<std::filesystem::path> &predictor) {
+// What the command line changes in a model.
+struct ModelChanges final {
+  std::optional<std::filesystem::path> loopAdapter;
+  // Zero for the model's own count.
+  uint32_t expertsPerToken = 0;
+  std::optional<std::filesystem::path> predictor, predictorAdapter;
+};
+
+model::ModelDescriptor inspectModel(const std::filesystem::path &root, const ModelChanges &changes) {
   try {
-    model::ModelDescriptor model = model::inspectModelRoot(root, predictor);
-    if (expertsPerToken) model = model::withExpertsPerToken(std::move(model), expertsPerToken);
-    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
+    model::ModelDescriptor model = model::inspectModelRoot(root, changes.predictor);
+    if (changes.expertsPerToken) model = model::withExpertsPerToken(std::move(model), changes.expertsPerToken);
+    if (changes.predictorAdapter) model = model::withPredictorAdapter(std::move(model), *changes.predictorAdapter);
+    return changes.loopAdapter ? model::withLoopAdapter(std::move(model), *changes.loopAdapter) : model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }
@@ -119,10 +125,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   RuntimeResourcesConfig &resources = result.resources;
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
-  std::optional<std::filesystem::path> loopAdapter;
-  // Zero for the model's own count.
-  uint32_t expertsPerToken = 0;
-  std::optional<std::filesystem::path> predictor;
+  ModelChanges changes;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -190,11 +193,14 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--expert-file-cache") {
       resources.expertFileCache = isFirst("on", "off");
     } else if (option == "--experts-per-token") {
-      if (!parsePositive(value, expertsPerToken))
+      if (!parsePositive(value, changes.expertsPerToken))
         throw UsageError("--experts-per-token requires a positive integer");
     } else if (option == "--mtp-predictor") {
       if (value.empty()) throw UsageError("--mtp-predictor requires a GGUF file");
-      predictor = std::filesystem::absolute(std::filesystem::path(value));
+      changes.predictor = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--mtp-adapter") {
+      if (value.empty()) throw UsageError("--mtp-adapter requires a file");
+      changes.predictorAdapter = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))
@@ -228,7 +234,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
-      loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+      changes.loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
@@ -242,8 +248,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!resources.cacheRoot.empty() && resources.persistentCacheKey.empty())
     throw UsageError("--cache-dir requires --persistent-cache");
-  resources.modelRoot = requireModelRoot(argv[2], predictor.has_value());
-  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter, expertsPerToken, predictor);
+  if (changes.predictorAdapter && !changes.predictor)
+    throw UsageError("--mtp-adapter requires --mtp-predictor");
+  resources.modelRoot = requireModelRoot(argv[2], changes.predictor.has_value());
+  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, changes);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
   try {
     resources.model = model::servedFor(std::move(inspected), result.maxContext);

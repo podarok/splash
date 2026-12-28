@@ -93,6 +93,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         throw std::invalid_argument("unknown target source");
       },
       descriptor.target);
+  if (descriptor.predictorAdapter)
+    attachPredictorAdapter(backend, std::get<NemoChonkWeights>(target), *descriptor.predictorAdapter);
   if (descriptor.lora)
     std::visit([&](auto &weights) { attachLoraAdapter(backend, weights, root / "lora", *descriptor.lora); }, target);
   return target;

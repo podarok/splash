@@ -390,6 +390,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--experts-per-token", count}, "--experts-per-token requires a positive integer");
   refuses({"auto", "auto", "--experts-per-token", "6"}, "only Mistral 5 Nano runs with fewer experts a token");
   refuses({"auto", "auto", "--mtp-predictor", ""}, "--mtp-predictor requires a GGUF file");
+  refuses({"auto", "auto", "--mtp-adapter", ""}, "--mtp-adapter requires a file");
+  refuses({"auto", "auto", "--mtp-adapter", "uk.adapter"}, "--mtp-adapter requires --mtp-predictor");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

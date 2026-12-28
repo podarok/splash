@@ -81,6 +81,8 @@ struct ModelDescriptor final {
   std::optional<std::filesystem::path> loopAdapter;
   // The GGUF of the target's own predictor, which drafts in place of a DFlash2 draft: `draft` then has no layers.
   std::optional<std::filesystem::path> predictor;
+  // A correction of what that predictor drafts (PredictorAdapter). It changes no state and no token of the target's.
+  std::optional<std::filesystem::path> predictorAdapter;
   std::optional<LoraAdapterLayout> lora;
 
   [[nodiscard]] bool hasVision() const noexcept {
@@ -123,6 +125,9 @@ struct ModelDescriptor final {
 // `model` with the best `experts` of the routed experts a token takes. Throws for a target other than Mistral 5 Nano,
 // or for more than its own.
 [[nodiscard]] ModelDescriptor withExpertsPerToken(ModelDescriptor model, uint32_t experts);
+// `model`, which drafts with its own predictor, with the PredictorAdapter in `adapter`. Throws for any other model, or
+// for a file that is not one of its adapters.
+[[nodiscard]] ModelDescriptor withPredictorAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 // `model` with the loop in `adapter`. Throws for a target other than a Qwen4 or a loop Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 

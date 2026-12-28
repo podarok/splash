@@ -14,6 +14,12 @@
 
 namespace splash::model {
 
+// Writes the predictor's outputs, bf16 [rows][hidden], as the head reads them (PredictorAdapter); `tokens` are those
+// their rows read.
+void addPredictorAdapter(metal::CommandGraph &graph, const PredictorAdapterWeights &adapter,
+                         const metal::MetalBuffer &input, const metal::MetalBuffer &tokens,
+                         const metal::MetalBuffer &output, uint32_t hidden, uint32_t rows);
+
 class NemoChonkTarget final : public QwenTarget {
 public:
   NemoChonkTarget(const NemoChonkWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
@@ -48,8 +54,9 @@ private:
     uint32_t indexLayerBytes = 0;
     // The mixer's input rows, from the block's mix to its projection.
     ops::PreparedInput normalized{};
-    // A pass of the predictor's block alone.
+    // A pass of the predictor's block alone, and the tokens its rows read.
     bool predicts = false;
+    metal::MetalBuffer readTokens{};
   };
   // A block's constants. One without an FFN keeps all that its mixer left.
   struct Factors final {

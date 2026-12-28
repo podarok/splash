@@ -628,6 +628,15 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
+    if (const PredictorAdapterWeights *adapter = predictorAdapter()) {
+      const auto *behind = contents<uint8_t>(adapter->behind, "adapter tokens");
+      const auto now = std::chrono::system_clock::now().time_since_epoch();
+      counters.draftAdapter = DraftAdapterStats{
+          .file = model.descriptor.predictorAdapter.value_or("").filename().string(),
+          .rank = adapter->rank,
+          .tokens = static_cast<uint32_t>(std::count(behind, behind + adapter->behind.sizeBytes(), 1)),
+          .sinceUnixMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count())};
+    }
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     std::vector<MetalBuffer> scratchBuffers = targetModel->scratchBuffers();
@@ -2903,18 +2912,31 @@ struct Runtime::Impl {
     return geometry.target.hasIndexer() && position > geometry.target.indexerTokens();
   }
 
-  // What the target made of the tokens its predictor drafted in turn.
-  void learnPredictions(std::span<const DecodeLaneResult> lanes, std::span<const ModelBatchItem> items) const {
+  [[nodiscard]] const PredictorAdapterWeights *predictorAdapter() const {
+    const auto *weights = std::get_if<NemoChonkWeights>(&model.target);
+    return weights && weights->predictor && weights->predictor->adapter ? &*weights->predictor->adapter : nullptr;
+  }
+
+  // What the target made of the tokens its predictor drafted in turn: counted, and where a cycle `teaches`, how deep
+  // the lanes draft next.
+  void notePredictions(std::span<const DecodeLaneResult> lanes, std::span<const ModelBatchItem> items, bool teaches) {
     const auto *tokens = contents<uint32_t>(decodeArena->all(DecodeTensor::DraftInputTokens), "drafted tokens");
     for (size_t lane = 0; lane < lanes.size(); ++lane) {
       const DecodeLaneResult &result = lanes[lane];
       if (!result.drafted || result.forcedChain) continue;
-      std::array<uint32_t, PredictorDepth::kMost> drafted{};
-      for (uint32_t depth = 0; depth < passes; ++depth) drafted[depth] = tokens[(depth + 1) * lanes.size() + lane];
-      result.request->predictorDepth.learn(
-          std::span(drafted).first(passes),
-          {retainedTokens(result), std::min(result.retained, result.ownSelections)},
-          longContext(items[lane].logicalPosition));
+      // The anchor and the drafted tokens after it.
+      std::array<uint32_t, PredictorDepth::kMost + 1> read{};
+      for (uint32_t depth = 0; depth <= passes; ++depth) read[depth] = tokens[depth * lanes.size() + lane];
+      const std::span<const uint32_t> selected(retainedTokens(result),
+                                               std::min(result.retained, result.ownSelections));
+      if (counters.draftAdapter) {
+        const metal::MetalBuffer &behind = predictorAdapter()->behind;
+        counters.draftAdapter->note(std::span(read).first(passes + 1), selected,
+                                    {contents<uint8_t>(behind, "adapter tokens"), behind.sizeBytes()});
+      }
+      if (teaches)
+        result.request->predictorDepth.learn(std::span(read).subspan(1, passes), selected,
+                                             longContext(items[lane].logicalPosition));
     }
   }
 
@@ -2984,10 +3006,9 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       commits = commits && lanes[lane].failure.empty() && lanes[lane].request->unreadableBlocks.empty();
     const auto learning = AwakeClock::now();
-    if (verifyBudget && commits && !forcedStep) {
-      learnAcceptance(lanes.first(items.size()));
-      if (predicts()) learnPredictions(lanes.first(items.size()), items);
-    }
+    const bool teaches = verifyBudget && commits && !forcedStep;
+    if (teaches) learnAcceptance(lanes.first(items.size()));
+    if (predicts() && commits) notePredictions(lanes.first(items.size()), items, teaches);
     const AwakeClock::duration learned = AwakeClock::now() - learning;
 
     std::vector<ModelStepResult> results;

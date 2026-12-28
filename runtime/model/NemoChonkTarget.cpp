@@ -141,6 +141,7 @@ void NemoChonkTarget::addPrediction(metal::CommandGraph &graph, const QwenTarget
   std::vector<PrefillStep> steps = makeSteps(graph, std::span(&pass, 1), kv, spilled, {target, geometry_.layers}, nullptr);
   PrefillStep &step = steps.front();
   step.predicts = true;
+  step.readTokens = tokens;
   const metal::MetalBuffer &embeddings = step.buffers.hidden[0];
   const ops::EmbeddingWeights table = tokenTable(graph, tokens, lanes, ops::StepKind::Decode, !depth);
   ops::Embedding::add(graph, std::move(tokens), table, embeddings, lanes);
@@ -375,16 +376,34 @@ metal::MetalBuffer NemoChonkTarget::addPrefillEnd(PrefillStep &step) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const QwenTargetDecodeBuffers *d = step.decode;
   const metal::MetalBuffer output = d ? d->finalHidden : b.hidden[1];
+  // An adapter's correction reaches the head alone: the next pass reads the output as it was.
+  const PredictorAdapterWeights *adapter =
+      step.predicts && weights_.predictor->adapter ? &*weights_.predictor->adapter : nullptr;
   ops::StreamPass pass = mixBefore(step, step.predicts ? geometry_.layers : geometry_.targetLayers());
   pass.reads.push_back({step.predicts ? ops::StreamFactors{1.0F} : readout_,
                         {step.predicts ? weights_.predictor->outputNorm : weights_.finalNorm, output, b.linearScratch,
-                         d ? linear(step).plan(vocabularyProjection(), step.rows).input() : ops::LinearInput::Plain}});
-  const ops::PreparedInput prepared =
+                         d && !adapter ? linear(step).plan(vocabularyProjection(), step.rows).input()
+                                       : ops::LinearInput::Plain}});
+  ops::PreparedInput prepared =
       ops::StreamMix::add(step.graph, step.scratch.streams, pass, streamShape(step), step.outputRows())[0];
   addReadRows(step, output, output);
   addDraftCapture(step, geometry_.layers, output);
-  if (d) addHead(step.graph, linear(step), output, d->logits, step.rows, b.linearScratch, prepared, d->ranks);
+  metal::MetalBuffer read = output;
+  if (adapter) {
+    read = step.scratch.ffnOutput;
+    prepared = {};
+    addPredictorAdapter(step.graph, *adapter, output, step.readTokens, read, geometry_.hiddenSize, step.rows);
+  }
+  if (d) addHead(step.graph, linear(step), read, d->logits, step.rows, b.linearScratch, prepared, d->ranks);
   return output;
+}
+
+void addPredictorAdapter(metal::CommandGraph &graph, const PredictorAdapterWeights &adapter,
+                         const metal::MetalBuffer &input, const metal::MetalBuffer &tokens,
+                         const metal::MetalBuffer &output, uint32_t hidden, uint32_t rows) {
+  if (hidden % 256 || hidden > 4096) throw std::invalid_argument("no adapter kernel for a predictor's width");
+  graph.add("predictor_adapt", {input, tokens, adapter.behind, adapter.down, adapter.up, output},
+            PredictorAdaptParams{hidden, adapter.rank}, {rows, 1, 1}, {256, 1, 1});
 }
 
 void NemoChonkTarget::addMixerInput(PrefillStep &step, const ops::Projection &projection,

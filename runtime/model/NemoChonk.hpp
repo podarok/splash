@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -241,6 +242,11 @@ struct NemoChonkLayerWeights final {
   std::optional<NemoChonkFfnWeights> ffn;
   std::optional<NemoChonkMixtureWeights> mixture;
 };
+// PredictorAdapter's: a byte a token, set for those it acts behind, and two float32 [rank][hidden].
+struct PredictorAdapterWeights final {
+  metal::MetalBuffer behind, down, up;
+  uint32_t rank = 0;
+};
 // What the predictor's block has beside a layer's: its rows are input([norm(embedding), norm(readout before)]), and its
 // output passes a norm of its own before the target's head.
 struct NemoChonkPredictorWeights final {
@@ -248,6 +254,7 @@ struct NemoChonkPredictorWeights final {
   ops::NormWeights readoutNorm;
   ops::Projection input;
   ops::NormWeights outputNorm;
+  std::optional<PredictorAdapterWeights> adapter;
 };
 struct NemoChonkWeights final : QwenTargetWeightsBase {
   NemoChonkLayout layout;
@@ -261,6 +268,9 @@ struct NemoChonkWeights final : QwenTargetWeightsBase {
 void requireQwenLayout(const NemoChonkLayout &layout);
 [[nodiscard]] NemoChonkWeights loadTargetWeights(metal::MetalBackend &backend, NemoChonkLayout layout,
                                                  const QwenTargetFiles &files);
+// Reads a PredictorAdapter for the weights' predictor. Beside the images, so an idle release keeps it.
+void attachPredictorAdapter(metal::MetalBackend &backend, NemoChonkWeights &weights, const std::filesystem::path &path);
+[[nodiscard]] uint64_t predictorAdapterBytes(const NemoChonkLayout &layout, const std::filesystem::path &path);
 [[nodiscard]] GgufTargetPlan ggufTargetPlan(const NemoChonkLayout &layout);
 [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const NemoChonkLayout &layout);
 

@@ -3,12 +3,14 @@
 
 #include "Bfloat16.hpp"
 #include "NemoChonkFixtures.hpp"
+#include "PredictorAdapterFile.hpp"
 #include "TargetHarness.hpp"
 #include "TestBuffers.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/NemoChonk.hpp"
+#include "model/NemoChonkTarget.hpp"
 #include "model/RuntimeArenas.hpp"
 
 #import <Foundation/Foundation.h>
@@ -414,13 +416,21 @@ struct Loaded final {
   }
   // With its token table and its routed experts in the smallest stores.
   model::LoadedModel streamed() { return streamed(descriptor()); }
-  // With its predictor, all in memory or streamed so.
-  model::LoadedModel predicting(bool streams) {
-    const std::filesystem::path path = root.path() / "mtp.gguf";
+  // With its predictor, all in memory or streamed so, and an adapter behind half of the tokens.
+  model::LoadedModel predicting(bool streams, bool adapts) {
+    const std::filesystem::path path = root.path() / "mtp.gguf", adapter = root.path() / "uk.adapter";
     test::writeNemoChonkPredictor(path);
+    std::vector<uint32_t> behind(kTokens / 2);
+    std::iota(behind.begin(), behind.end(), 0u);
+    test::writeFile(adapter, test::adapterFile(test::randomAdapter(behind, 8, kHidden), 8, kTokens, kHidden));
+    const auto described = [&](const model::NemoChonkLayout &layout) {
+      model::ModelDescriptor descriptor = drafting(path, layout);
+      if (adapts) descriptor.predictorAdapter = adapter;
+      return descriptor;
+    };
     model::LoadedModel result =
-        streams ? streamed(drafting(path)) : model::loadModel(backend, root.path(), drafting(path));
-    result.descriptor = drafting(path, kServed);
+        streams ? streamed(described(kLayout)) : model::loadModel(backend, root.path(), described(kLayout));
+    result.descriptor = described(kServed);
     std::get<model::NemoChonkWeights>(result.target).layout = kServed.withPredictor();
     return result;
   }
@@ -609,21 +619,77 @@ void runBitwise(Loaded &loaded) {
   }
 }
 
+// The rows behind an adapter's tokens against its sums in fp64, the others bit for bit.
+void checkAdapter(metal::MetalBackend &backend) {
+  constexpr uint32_t kRank = 224;
+  constexpr std::array<uint32_t, 3> read{300, 8, 7};
+  for (const uint32_t hidden : {kHidden, model::NemoChonkLayout{}.hiddenSize}) {
+    const model::PredictorAdapter adapter = test::randomAdapter({7, 300}, kRank, hidden);
+    const model::PredictorAdapterWeights weights{test::sharedBuffer(backend, 512),
+                                                 test::sharedBuffer(backend, adapter.down.size() * 4),
+                                                 test::sharedBuffer(backend, adapter.up.size() * 4), kRank};
+    std::memset(contents<uint8_t>(weights.behind), 0, 512);
+    for (const uint32_t token : adapter.behind) contents<uint8_t>(weights.behind)[token] = 1;
+    std::ranges::copy(adapter.down, contents<float>(weights.down));
+    std::ranges::copy(adapter.up, contents<float>(weights.up));
+    const uint64_t bytes = uint64_t{read.size()} * hidden * 2;
+    const metal::MetalBuffer input = test::sharedBuffer(backend, bytes), output = test::sharedBuffer(backend, bytes),
+                             tokens = test::sharedBuffer(backend, sizeof(read));
+    std::ranges::copy(read, contents<uint32_t>(tokens));
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> values(-3.0F, 3.0F);
+    for (uint64_t at = 0; at < bytes / 2; ++at) contents<uint16_t>(input)[at] = roundBfloat16(values(rng));
+    metal::CommandGraph graph;
+    model::addPredictorAdapter(graph, weights, input, tokens, output, hidden, read.size());
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    bool same = true;
+    double worst = 0.0, moved = 0.0;
+    for (uint32_t row = 0; row < read.size(); ++row) {
+      const uint16_t *in = contents<uint16_t>(input) + uint64_t{row} * hidden,
+                     *out = contents<uint16_t>(output) + uint64_t{row} * hidden;
+      if (read[row] == 8) {
+        same = std::equal(in, in + hidden, out);
+        continue;
+      }
+      std::vector<double> x(hidden), want;
+      std::transform(in, in + hidden, x.begin(), widenBfloat16);
+      want = x;
+      const double size = std::sqrt(std::inner_product(x.begin(), x.end(), x.begin(), 0.0) / hidden) + 1e-6;
+      for (uint32_t k = 0; k < kRank; ++k) {
+        const float *down = adapter.down.data() + uint64_t{k} * hidden, *up = adapter.up.data() + uint64_t{k} * hidden;
+        const double share = std::tanh(std::inner_product(x.begin(), x.end(), down, 0.0) / size);
+        for (uint32_t c = 0; c < hidden; ++c) want[c] += size * share * up[c];
+      }
+      for (uint32_t c = 0; c < hidden; ++c) {
+        worst = std::max(worst, std::abs(widenBfloat16(out[c]) - want[c]) / (std::abs(want[c]) + size));
+        moved = std::max(moved, std::abs(want[c] - x[c]));
+      }
+    }
+    const std::string width = std::to_string(hidden);
+    check(same, "an adapter leaves a row behind another token as it is, of " + width);
+    check(moved > 0.1, "an adapter moves the rows behind its tokens, of " + width);
+    // Half a unit of bf16's last place, and the sums' own error.
+    within(worst, 0.005, "an adapter's rows against its sums, of " + width);
+  }
+}
+
 // What the target's own predictor drafts changes no token the target selects, of one lane or of two, over resident
-// weights or streamed ones.
+// weights or streamed ones, with an adapter or without.
 void runPredictor(Loaded &loaded) {
+  checkAdapter(loaded.backend);
   constexpr uint32_t kCount = 48;
   const std::vector<uint32_t> ids = tokens(kPromptRows, kPromptSeed);
   const std::vector<std::vector<uint32_t>> both{{ids.begin(), ids.begin() + 40}, {ids.begin() + 40, ids.end()}};
   const auto generated = [&](model::LoadedModel &model, const std::vector<std::vector<uint32_t>> &prompts) {
     return Harness(loaded.backend, model, prompts.size(), kPromptRows + kCount).generate(prompts, kCount);
   };
-  for (const bool streams : {false, true}) {
-    model::LoadedModel predicting = loaded.predicting(streams);
+  for (const auto &[streams, adapts] : {std::pair{false, false}, {true, false}, {false, true}}) {
+    model::LoadedModel predicting = loaded.predicting(streams, adapts);
     for (const size_t lanes : {1, 2}) {
       const std::vector<std::vector<uint32_t>> prompts(both.begin(), both.begin() + lanes);
       const Harness::Generated want = generated(loaded.model, prompts), got = generated(predicting, prompts);
-      const std::string label = std::to_string(prompts.size()) + (streams ? " lanes over streamed weights" : " lanes");
+      const std::string label = std::to_string(prompts.size()) + " lanes" + (streams ? " over streamed weights" : "") +
+                                (adapts ? " with an adapter" : "");
       check(got.drafted > 0, "the predictor drafts for " + label);
       check(got.tokens == want.tokens, "it leaves the target's own tokens to " + label);
     }

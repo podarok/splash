@@ -12,6 +12,7 @@
 #include "GgufFixtures.hpp"
 #include "MuseGlimmerCheckpoints.hpp"
 #include "MuseGlimmerFixtures.hpp"
+#include "PredictorAdapterFile.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
@@ -2272,6 +2273,14 @@ void testNemoChonk(const std::filesystem::path &fixtures) {
                 described.targetKvLayout.attentionLayers == 9 && described.sourceIdentity != whole.sourceIdentity &&
                 model::withExpertsPerToken(described, 6).valid(),
             "a model with its own predictor made another descriptor");
+    const std::filesystem::path adapter = root.path() / "uk.adapter";
+    test::writeFile(adapter, test::adapterFile(test::randomAdapter({7}, 2, target.hiddenSize), 2,
+                                               target.vocabularySize, target.hiddenSize));
+    const model::ModelDescriptor adapted = model::withPredictorAdapter(described, adapter);
+    require(adapted.valid() && adapted.predictorAdapter == adapter && adapted.sourceIdentity == described.sourceIdentity,
+            "an adapter of the drafts changed the model");
+    rejects([&] { static_cast<void>(model::withPredictorAdapter(whole, adapter)); },
+            "corrects a model's own predictor alone", "an adapter was accepted without a predictor");
     rejects([&] { static_cast<void>(drafting(nested)); }, "only a GGUF of Mistral 5 Nano drafts with its own predictor",
             "a predictor was accepted beside an MLX checkpoint");
   }
