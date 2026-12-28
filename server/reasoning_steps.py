@@ -1,6 +1,7 @@
 """--reasoning-by-step and --reasoning-instruction: how much a request reasons, and what it is told of it."""
 
 import json
+import re
 
 # What each request was, as /status counts them.
 ASKED, FAILED, CONTINUED = "asked", "failed", "continued"
@@ -14,8 +15,13 @@ _FAILED_OPENINGS = (
     "failed",
     "fatal:",
     "exception",
-    "exit code",
     "<tool_use_error>",
+)
+
+# A shell's exit code other than 0 on the first or the last line, where clients write it.
+_EXIT_CODE = re.compile(
+    r"\Aexit code:? *-?0*[1-9]|^exit code:? *-?0*[1-9]\d*\s*\Z",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -32,7 +38,7 @@ def _text(content):
 
 def result_failed(content):
     """Whether a tool's result says that the call failed: by its fields where it is a JSON object, else by how its
-    text opens. A result that only mentions an error further on did not fail."""
+    text opens or by the exit code it ends with. A result that only mentions an error further on did not fail."""
     text = _text(content).lstrip()
     if text.startswith("{"):
         try:
@@ -48,9 +54,8 @@ def result_failed(content):
                 or result.get("status") in ("error", "failed")
                 or (isinstance(code, int) and code != 0)
             )
-    opening = text[:64].lower()
-    return opening.startswith(_FAILED_OPENINGS) and not opening.startswith(
-        "exit code 0"
+    return text[:64].lower().startswith(_FAILED_OPENINGS) or bool(
+        _EXIT_CODE.search(text)
     )
 
 

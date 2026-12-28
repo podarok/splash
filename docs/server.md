@@ -2126,7 +2126,8 @@ looks at the messages after the last assistant message:
 A result failed if it is a JSON object with an `error`, a true `is_error` or
 `isError`, `success` false, `status` `error` or `failed` or an `exit_code` other
 than 0, or if its text opens as an error does (`Error`, `Traceback`, `Failed`,
-`Exit code 1`). An error named further on in the text is not seen. A request that
+`Exit code 1`) or its last line is an exit code other than 0 (`Exit code: 1`). An
+error named elsewhere in the text is not seen. A request that
 turns its reasoning off stays without.
 
 With the option, the effort at the prompt's start and the empty block of a past
