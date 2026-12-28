@@ -34,13 +34,19 @@ def _placeholder(_chunk):
 
 def _written_arguments(text):
     """A history call's arguments as the model wrote them: the text a client
-    sent, but JSON without a space after "," and ":", as a client that parses
-    the arguments writes them again, with the spaces the model writes. Text
-    that is not JSON stays as it is, as the model's own template leaves it."""
+    sent, but JSON as a client or a proxy that parses the arguments writes them
+    again, without a space after "," and ":" or with every letter beyond ASCII
+    escaped, with the spaces and the letters the model writes: shown escapes,
+    it writes escapes. Text that is not JSON stays as it is, as the model's own
+    template leaves it."""
     try:
         value = json.loads(text)
-        compact = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        return json.dumps(value, ensure_ascii=False) if text == compact else text
+        written_again = (
+            json.dumps(value, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(value, separators=(",", ":")),
+            json.dumps(value),
+        )
+        return json.dumps(value, ensure_ascii=False) if text in written_again else text
     except (ValueError, RecursionError):
         return text
 

@@ -368,8 +368,12 @@ class TekkenTest(unittest.TestCase):
             # A client that parses the arguments writes them without spaces.
             ('{"a":"x","b":[1,2]}', '{"a": "x", "b": [1, 2]}'),
             ({"a": "x", "b": [1, 2]}, '{"a": "x", "b": [1, 2]}'),
+            # One that writes them with every letter beyond ASCII escaped.
+            ('{"a": "\\u0456", "b": 1}', '{"a": "і", "b": 1}'),
+            ('{"a":"\\u0456","b":1}', '{"a": "і", "b": 1}'),
             # The model's own layout, escapes and numbers.
             ('{\n  "a": "x"\n}', None),
+            ('{"a": "\\u0456 і"}', None),
             ('{"a": "\\u0456 \\/ x"}', None),
             ('{"a": 1.50, "a": 1e3}', None),
             # Broken ones, which a client may send back with their error.
