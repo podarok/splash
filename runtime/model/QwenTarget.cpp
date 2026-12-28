@@ -108,6 +108,11 @@ const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
   return weightsBase_.logitsProjection;
 }
 
+void QwenTarget::addPrediction(metal::CommandGraph &, const QwenTargetPrefillChunk &, const kv::PageStorage &,
+                               SpilledKvReads &, metal::MetalBuffer, uint32_t) {
+  throw std::logic_error("a target without a predictor predicts nothing");
+}
+
 void QwenTarget::addInsideCapture(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer) const {}
 
 void QwenTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,

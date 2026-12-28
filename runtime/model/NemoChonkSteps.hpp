@@ -25,6 +25,9 @@ struct NemoChonkScratch final {
   metal::MetalBuffer queries;
   metal::MetalBuffer projected;
   metal::MetalBuffer scores;
+  // Of a predictor's passes alone, one row a lane: SplashLaneRows and SplashTreeRow [lanes], written by the host.
+  metal::MetalBuffer passLanes;
+  metal::MetalBuffer passTree;
 };
 
 class NemoChonkSteps final {

@@ -144,6 +144,10 @@ struct QwenTargetDimensions {
   bool streamsTokenTable = false;
   // LoRA modules are the Qwen layers' projections; a family of other layers takes no adapter.
   bool loraAdapters = true;
+  // The last of `layers` that are the target's own multi-token predictor, which drafts for it: its head reads the layer
+  // before them.
+  uint32_t predictorLayers = 0;
+  [[nodiscard]] constexpr uint32_t targetLayers() const noexcept { return layers - predictorLayers; }
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {

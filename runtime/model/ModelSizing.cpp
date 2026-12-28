@@ -82,7 +82,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
       [&](const auto &layout) {
         const std::filesystem::path directory = root / "target";
         if (descriptor.targetSource == TargetSource::Gguf) {
-          const OpenGguf target(findTargetGgufs(directory));
+          const OpenGguf target(findTargetGgufs(directory), SourceContents::Files, descriptor.predictor);
           const GgufTargetPlan plan = ggufTargetPlan(layout);
           return targetWeights(
               layout,
@@ -97,7 +97,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
             streams, plan.layerImages);
       },
       descriptor.target);
-  result.draftBytes = draftImageBytes(root / "draft", descriptor.draft);
+  result.draftBytes = descriptor.predictor ? 0 : draftImageBytes(root / "draft", descriptor.draft);
   result.loadedBytes += result.draftBytes;
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));

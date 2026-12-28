@@ -94,6 +94,39 @@ void checkSplit(const std::filesystem::path &directory) {
                         "accepted a split.tensors.count the parts do not hold");
 }
 
+// A predictor's file adds its blocks alone: the metadata and the tables stay the target's.
+void checkPredictor(const std::filesystem::path &directory) {
+  const std::vector<std::filesystem::path> target{directory / "target.gguf"};
+  const std::filesystem::path predictor = directory / "predictor.gguf";
+  const auto write = [&](const std::string &architecture, const std::string &block) {
+    splash::test::writeFile(predictor, gguf::file({gguf::stringKey("general.architecture", architecture),
+                                                   gguf::uint32Key("fixture.block_count", 2)},
+                                                  {filled("output.weight", 8, 0xc3), filled(block, 24, 0xd4)}));
+  };
+  splash::test::writeFile(target[0], gguf::file({gguf::stringKey("general.architecture", "fixture"),
+                                                 gguf::uint32Key("fixture.block_count", 1)},
+                                                {filled("output.weight", 8, 0xa1), filled("blk.0.a", 16, 0xb2)}));
+  const auto open = [&] {
+    return splash::model::OpenGguf(target, splash::model::SourceContents::Files, predictor).file().tensors().size();
+  };
+  write("fixture", "blk.1.a");
+  {
+    const splash::model::OpenGguf both(target, splash::model::SourceContents::Files, predictor);
+    const splash::model::GgufTensor &block = both.file().require("blk.1.a");
+    gguf::Bytes read(block.bytes);
+    both.file().source(block.file).readData(block.offset, read);
+    require(open() == 3 && block.file == 1 && read == gguf::Bytes(24 * sizeof(float), 0xd4) &&
+                both.file().require("output.weight").file == 0 &&
+                both.file().metadata().unsignedValue("fixture.block_count") == 1,
+            "a predictor's file changed its target's or was not read");
+  }
+  write("fixture", "blk.0.a");
+  splash::test::rejects(open, "duplicate GGUF tensor: blk.0.a", "accepted a predictor of one of the target's blocks");
+  write("other", "blk.1.a");
+  splash::test::rejects(open, "the predictor is of architecture other, its target of fixture",
+                        "accepted a predictor of another architecture");
+}
+
 // The first part holds the metadata alone and ends at its header, unpadded.
 void checkMetadataPart(const std::filesystem::path &directory) {
   const std::vector<gguf::Tensor> tensors{filled("a", 8, 0xa1), filled("b", 16, 0xb2)};
@@ -179,6 +212,7 @@ int main() {
     }
     rejects("excessive nesting", array(nested), "nesting is too deep");
     checkSplit(directory.path());
+    checkPredictor(directory.path());
     checkMetadataPart(directory.path());
     std::cout << "GGUF parser bounds tests passed\n";
     return 0;

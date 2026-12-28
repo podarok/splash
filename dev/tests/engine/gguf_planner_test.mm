@@ -2023,6 +2023,29 @@ void checkNemoChonk(const std::filesystem::path &directory) {
               model::gguf::streamedExperts(std::span(plan.images).first(g.layers)).size() == 3,
           std::string("planner plans NemoChonk in ") + release.name + (plan.error ? ": " + *plan.error : ""));
   }
+  // The predictor's block from a file of its own, which also holds the tables of the target it was made from.
+  std::vector<Tensor> block = NemoChonkFixture::predictor();
+  for (Tensor &tensor : block) tensor.data.clear();
+  const model::NemoChonkLayout drafting = g.withPredictor();
+  const auto beside = [&](const std::vector<Tensor> &tensors) -> Plan {
+    const auto target = directory / "nemochonk.gguf", predictor = directory / "nemochonk-mtp.gguf";
+    splash::test::writeFile(target, test_gguf::file(NemoChonkFixture::keys(), converted));
+    splash::test::writeFile(predictor, test_gguf::file(NemoChonkFixture::keys(1), tensors));
+    try {
+      const model::OpenGguf gguf({target}, model::SourceContents::Headers, predictor);
+      return {model::ggufTargetPlan(drafting).images(gguf.file(), {.streamExperts = true}), std::nullopt};
+    } catch (const model::GgufError &error) {
+      return {{}, error.what()};
+    }
+  };
+  std::vector<Tensor> whole = block;
+  whole.push_back({"token_embd.weight", {g.hiddenSize, 1}, model::ggml::kF32, {}});
+  const Plan drafts = beside(whole);
+  check(!drafts.error && drafts.images.size() == planned(NemoChonkFixture::keys(), converted).images.size() + 1 &&
+            model::gguf::streamedExperts(std::span(drafts.images).first(drafting.layers)).size() == 4,
+        "planner plans NemoChonk with a predictor's file" + (drafts.error ? ": " + *drafts.error : ""));
+  std::erase_if(block, [](const Tensor &tensor) { return tensor.name == "blk.6.nextn.hnorm.weight"; });
+  check(names(beside(block), {"nextn.hnorm.weight (missing) in 1 layer"}), "planner refuses a predictor without its readout's norm");
   for (const test_gguf::Key &key :
        {test_gguf::stringKey("nemochonk.router_bias_space", "logit"),
         test_gguf::float32Key("nemochonk.ssm.decay_min", -20.0F),

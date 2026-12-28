@@ -39,7 +39,8 @@ public:
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                    const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
                    SparseRowStoreOptions table = {}, ExpertStoreOptions experts = {},
-                   gguf::Float16Weights weights = gguf::Float16Weights::Published);
+                   gguf::Float16Weights weights = gguf::Float16Weights::Published,
+                   const std::optional<std::filesystem::path> &predictor = std::nullopt);
 
   // None when the table loads.
   [[nodiscard]] std::optional<StreamedTable> streamTable() const;
@@ -48,7 +49,8 @@ public:
 
 private:
   struct Planned {
-    explicit Planned(const std::vector<std::filesystem::path> &paths) : source(paths) {}
+    Planned(const std::vector<std::filesystem::path> &paths, const std::optional<std::filesystem::path> &predictor)
+        : source(paths, SourceContents::Files, predictor) {}
     OpenGguf source;
     std::vector<gguf::Image> images;
   };

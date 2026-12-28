@@ -127,9 +127,11 @@ void skipValue(Reader &reader, uint32_t type, unsigned depth) {
 
 // The returned addresses stay valid as `sources` grows, because a deque never moves its elements.
 std::vector<WeightSource *> openSources(std::deque<WeightSource> &sources,
-                                        const std::vector<std::filesystem::path> &paths) {
+                                        const std::vector<std::filesystem::path> &paths,
+                                        const std::optional<std::filesystem::path> &predictor) {
   std::vector<WeightSource *> opened;
   for (const std::filesystem::path &path : paths) opened.push_back(&sources.emplace_back(path));
+  if (predictor) opened.push_back(&sources.emplace_back(*predictor));
   return opened;
 }
 
@@ -154,26 +156,29 @@ uint64_t GgufTensor::elements() const {
 
 GgufFile::GgufFile(WeightSource &source) : GgufFile(std::array<WeightSource *, 1>{&source}) {}
 
-GgufFile::GgufFile(std::span<WeightSource *const> sources, SourceContents contents)
+GgufFile::GgufFile(std::span<WeightSource *const> sources, SourceContents contents, bool predictor)
     : sources_(sources.begin(), sources.end()) {
-  if (sources_.empty()) throw GgufError("a GGUF needs at least one file");
-  for (uint32_t file = 0; file < sources_.size(); ++file) {
+  const size_t parts = sources_.size() - (predictor && !sources_.empty() ? 1 : 0);
+  if (!parts) throw GgufError("a GGUF needs at least one file");
+  const auto read = [&](uint32_t file) {
     try {
-      parse(*sources_[file], file, contents);
+      parse(*sources_[file], file, contents, file >= parts);
     } catch (const GgufError &error) {
       throw GgufError(std::string(error.what()) + ": " + sources_[file]->path().string());
     }
-  }
+  };
+  for (uint32_t file = 0; file < parts; ++file) read(file);
   // One part of a split GGUF read alone is refused here instead of failing later on missing tensors.
-  if (metadata_.unsignedValue("split.count").value_or(1) != sources_.size())
-    throw GgufError("the GGUF's split.count does not match its " + std::to_string(sources_.size()) +
-                    (sources_.size() == 1 ? " file" : " files"));
+  if (metadata_.unsignedValue("split.count").value_or(1) != parts)
+    throw GgufError("the GGUF's split.count does not match its " + std::to_string(parts) +
+                    (parts == 1 ? " file" : " files"));
   if (metadata_.unsignedValue("split.tensors.count").value_or(tensors_.size()) != tensors_.size())
     throw GgufError("the GGUF's split files hold another number of tensors than split.tensors.count");
+  if (predictor) read(static_cast<uint32_t>(parts));
   rotation_ = readRotation();
 }
 
-void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents contents) {
+void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents contents, bool predictor) {
   // Only the first file's metadata is kept: later split files repeat split.* alone.
   const bool first = file == 0;
   Reader reader(source);
@@ -191,7 +196,11 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
     if (!keys.insert(key).second) throw GgufError("duplicate GGUF metadata key: " + key);
     const uint32_t type = reader.scalar<uint32_t>();
     if (!first) {
-      if (key == "split.no") {
+      if (predictor && key == "general.architecture" && type == kString) {
+        if (const std::string architecture = reader.string(); architecture != metadata_.architecture())
+          throw GgufError("the predictor is of architecture " + architecture + ", its target of " +
+                          metadata_.architecture());
+      } else if (!predictor && key == "split.no") {
         if (type != kUint16 && type != kUint32) throw GgufError("invalid split.no");
         const uint64_t number = type == kUint16 ? reader.scalar<uint16_t>() : reader.scalar<uint32_t>();
         if (number != file) throw GgufError("GGUF split file is out of order");
@@ -270,6 +279,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
     tensor.bytes = checkedMultiply<GgufError>(
         checkedMultiply<GgufError>(tensor.rows(), tensor.columns() / traits->blockElements, "GGUF size"),
         traits->blockBytes, "GGUF size");
+    if (predictor && !tensor.name.starts_with("blk.")) continue;
     if (!index_.emplace(tensor.name, tensors_.size()).second)
       throw GgufError("duplicate GGUF tensor: " + tensor.name);
     tensors_.push_back(std::move(tensor));
@@ -391,8 +401,9 @@ const GgufTensor &GgufFile::require(std::string_view name) const {
   return *tensor;
 }
 
-OpenGguf::OpenGguf(const std::vector<std::filesystem::path> &paths, SourceContents contents)
-    : file_(openSources(sources_, paths), contents) {}
+OpenGguf::OpenGguf(const std::vector<std::filesystem::path> &paths, SourceContents contents,
+                   const std::optional<std::filesystem::path> &predictor)
+    : file_(openSources(sources_, paths, predictor), contents, predictor.has_value()) {}
 
 void OpenGguf::checkUnchanged() const {
   for (const WeightSource &source : sources_) source.checkUnchanged();

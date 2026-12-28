@@ -116,11 +116,22 @@ public:
   void add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftCodebooks &codebooks,
            const DraftLogits &logits, std::span<const DraftTreeLane> lanes, uint32_t shards,
            float softcap = 0.0F, uint32_t positions = SPLASH_DRAFT_PROPOSAL_TOKENS) const;
-  // After add. Drops rows past an anchor estimated below `floor`; numbers each lane's in preorder.
+  // For a draft whose every position reads the token before it: position `position` of `positions` from the logits of
+  // one row a lane. `tokens` is uint32 [positions + 1][lanes]: it reads row `position` and writes the next.
+  void addNext(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const metal::MetalBuffer &tokens,
+               std::span<const DraftTreeLane> lanes, uint32_t shards, uint32_t position, uint32_t positions) const;
+  // After every addNext: the trees that add would grow of its candidates.
+  void addTree(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, std::span<const DraftTreeLane> lanes,
+               uint32_t positions, float softcap = 0.0F) const;
+  // After add or addTree. Drops rows past an anchor estimated below `floor`; numbers each lane's in preorder.
   static void addVerifyRows(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const StepRows &step,
                             float floor = 0.0F);
 
 private:
+  void addTop(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftLogits &logits,
+              std::span<const DraftTreeLane> lanes, uint32_t shards, uint32_t positions,
+              SelectorBatchParams &params) const;
+
   uint32_t vocabulary_ = 0;
   StopTokens stopTokens_;
 };

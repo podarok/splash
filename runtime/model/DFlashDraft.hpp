@@ -29,15 +29,18 @@ struct DFlashDraftRingLayer final {
   metal::MetalBuffer values;
 };
 
-// One allocation of a lane's or a cached state, which `tracker` counts while it lives.
+// One allocation of a lane's or a cached state, which `tracker` counts while it lives; none of no bytes.
 class StateAllocation final {
 public:
   StateAllocation(metal::MetalBackend &backend, std::shared_ptr<StateAllocationTracker> tracker, uint64_t bytes,
                   std::string_view label)
-      : tracker_(std::move(tracker)), buffer_(backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label)) {
-    tracker_->bytes.fetch_add(buffer_.allocatedBytes(), std::memory_order_relaxed);
+      : tracker_(std::move(tracker)),
+        buffer_(bytes ? backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label) : metal::MetalBuffer{}) {
+    if (buffer_) tracker_->bytes.fetch_add(buffer_.allocatedBytes(), std::memory_order_relaxed);
   }
-  ~StateAllocation() { tracker_->bytes.fetch_sub(buffer_.allocatedBytes(), std::memory_order_relaxed); }
+  ~StateAllocation() {
+    if (buffer_) tracker_->bytes.fetch_sub(buffer_.allocatedBytes(), std::memory_order_relaxed);
+  }
   StateAllocation(const StateAllocation &) = delete;
   StateAllocation &operator=(const StateAllocation &) = delete;
 
@@ -93,6 +96,10 @@ struct DFlashDraftLayout final {
     return {targetLayers.data(), targetLayerCount};
   }
   [[nodiscard]] constexpr uint32_t targetHiddenSize() const noexcept { return hiddenSize * targetLayerCount; }
+  // The context projection's, which a draft without layers only sizes scratch by.
+  [[nodiscard]] constexpr uint32_t contextInputSize() const noexcept {
+    return targetLayerCount ? targetHiddenSize() : hiddenSize;
+  }
   [[nodiscard]] constexpr ops::DraftAttentionShape
   attentionShape(uint32_t block = SPLASH_DRAFT_QUERY_ROWS) const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,

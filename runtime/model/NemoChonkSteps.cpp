@@ -38,6 +38,10 @@ std::vector<NemoChonkSteps::Tensor> NemoChonkSteps::place(const QwenTargetGeomet
        !decode},
       {&S::scores, sizeof(TokenIndexScores), 0, false, !decode},
   };
+  if (decode && g.predictorLayers) {
+    tensors.push_back({&S::passLanes, 0, bytesFor<ops::LaneRows>(ExecutionLimits::maximumBatchWidth)});
+    tensors.push_back({&S::passTree, 0, bytesFor<ops::TreeRow>(ExecutionLimits::maximumBatchWidth)});
+  }
   uint64_t &own = decode ? bytes.decode : bytes.prefill;
   for (Tensor &tensor : tensors) {
     uint64_t &cursor = tensor.transient ? bytes.transient : own;

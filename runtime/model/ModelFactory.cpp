@@ -85,7 +85,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
-                                  experts, options.weights);
+                                  experts, options.weights, descriptor.predictor);
           if (splitHead) loader.splitHead();
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
@@ -131,13 +131,15 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   // Every source's metadata is checked before the first image is written: the target's by its loader, a LoRA
   // adapter's by the sizing before the load (streamableWeights).
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  std::optional<DraftCheckpointLoader> draft;
+  if (!result.descriptor.predictor) draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   result.target =
       loadTarget(backend, images, root, result.descriptor, options, vision ? vision->imagePlan().bytes : 0);
   const ExpertStore *experts = result.expertStore();
   if (experts)
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (draft) result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
+  else result.draft.layout = result.descriptor.draft;
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

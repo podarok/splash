@@ -96,8 +96,10 @@ class GgufFile final {
 public:
   explicit GgufFile(WeightSource &source);
   // `sources` are one file or every part of a split GGUF in split order. Of headers alone, the start of the tensor data
-  // is not set.
-  explicit GgufFile(std::span<WeightSource *const> sources, SourceContents contents = SourceContents::Files);
+  // is not set. With `predictor` the last source is another file of the model, of which only the blocks count: its
+  // metadata, its token table and its head are the target's own.
+  explicit GgufFile(std::span<WeightSource *const> sources, SourceContents contents = SourceContents::Files,
+                    bool predictor = false);
 
   [[nodiscard]] const WeightSource &source() const noexcept { return *sources_.front(); }
   [[nodiscard]] const WeightSource &source(uint32_t file) const { return *sources_.at(file); }
@@ -110,7 +112,7 @@ public:
   [[nodiscard]] const GgufTensor &require(std::string_view name) const;
 
 private:
-  void parse(WeightSource &source, uint32_t file, SourceContents contents);
+  void parse(WeightSource &source, uint32_t file, SourceContents contents, bool predictor);
   std::vector<WeightSource *> sources_;
   GgufMetadata metadata_;
   std::map<std::string, std::vector<double>, std::less<>> arrays_;
@@ -126,7 +128,9 @@ private:
 // The header reads the files in place, so this neither copies nor moves.
 class OpenGguf final {
 public:
-  explicit OpenGguf(const std::vector<std::filesystem::path> &paths, SourceContents contents = SourceContents::Files);
+  // `predictor`: the file of the target's multi-token prediction block, beside the target's own.
+  explicit OpenGguf(const std::vector<std::filesystem::path> &paths, SourceContents contents = SourceContents::Files,
+                    const std::optional<std::filesystem::path> &predictor = std::nullopt);
   OpenGguf(const OpenGguf &) = delete;
   OpenGguf &operator=(const OpenGguf &) = delete;
 

@@ -1081,6 +1081,7 @@ def main_args(**overrides):
             "expert_memory": None,
             "expert_file_cache": "off",
             "experts_per_token": None,
+            "mtp_predictor": None,
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",

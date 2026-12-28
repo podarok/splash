@@ -89,6 +89,21 @@ public:
     prefix_ = {"", "language_model."};
     matrix({"output", "lm_head"}, g_.vocabularySize, hidden);
   }
+  // The tensors of the target's predictor alone, a block after its own, as a GGUF names them.
+  [[nodiscard]] static std::vector<gguf::Tensor> predictor() {
+    NemoChonkFixture fixture{model::NemoChonkLayout(nemoChonkFixtureSizes()).withPredictor()};
+    const uint32_t block = fixture.g_.targetLayers();
+    const uint64_t hidden = fixture.g_.hiddenSize;
+    fixture.prefix_ = {"blk." + std::to_string(block) + ".", ""};
+    fixture.norm({"attn_norm.weight"}, hidden);
+    fixture.attention();
+    fixture.ffn(block);
+    fixture.norm({"nextn.enorm.weight"}, hidden);
+    fixture.norm({"nextn.hnorm.weight"}, hidden);
+    fixture.matrix({"nextn.eh_proj"}, hidden, 2 * hidden);
+    fixture.norm({"nextn.shared_head_norm.weight"}, hidden);
+    return fixture.gguf;
+  }
   // A GGUF's trunk in kNemoChonkTrunkFormats, of random values.
   void mixFormats() {
     for (gguf::Tensor &tensor : gguf)
@@ -155,6 +170,8 @@ private:
   using Values = std::vector<float>;
   using Names = std::array<std::string, 2>; // by NemoChonkFixtureNames
 
+  explicit NemoChonkFixture(const model::NemoChonkLayout &layout) : names_(NemoChonkFixtureNames::Gguf), g_(layout) {}
+
   [[nodiscard]] bool by(NemoChonkFixtureNames names) const noexcept { return names_ == names; }
 
   // Exact in bf16, in mean +- size.
@@ -215,11 +232,15 @@ private:
       for (float &value : values) value = float(offset + factor / (1.0 + std::exp(-double{value})));
     return values;
   }
+  // The predictor's one stream has none.
+  [[nodiscard]] bool predicts() const noexcept { return g_.predictorLayers != 0; }
   void factors(Names names, double offset, double factor) {
+    if (predicts()) return;
     names[0] += ".weight";
     add(names, {3}, logistic(offset, factor), {true, true});
   }
   void write(const std::string &gguf, const std::string &checkpoint) {
+    if (predicts()) return;
     const Values keep = logistic(0.9, 0.1);
     if (by(NemoChonkFixtureNames::Gguf))
       add({gguf + "_mix.weight"}, {3, 3}, {keep[0], 0, 0, 0, keep[1], 0, 0, 0, keep[2]}, {true, true});
@@ -356,6 +377,11 @@ inline void writeNemoChonkFixture(const std::filesystem::path &directory, NemoCh
     return writeSyntheticShard(directory / "model.safetensors", fixture.checkpoint);
   std::filesystem::create_directories(directory);
   writeFile(directory / "nemochonk-fixture.gguf", gguf::file(NemoChonkFixture::keys(), fixture.gguf));
+}
+
+// The GGUF of its predictor.
+inline void writeNemoChonkPredictor(const std::filesystem::path &path) {
+  writeFile(path, gguf::file(NemoChonkFixture::keys(1), NemoChonkFixture::predictor()));
 }
 
 } // namespace splash::test

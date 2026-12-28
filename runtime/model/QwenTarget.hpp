@@ -184,6 +184,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       });
     };
     const auto captured = [&] {
+      if (predictorLayers) return !captureLayerCount;
       if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
@@ -285,6 +286,8 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer laneRows;
   ops::MoeScratch moe;
   metal::MetalBuffer transient;
+  // A prompt chunk's tokens, which a predictor's rows embed again.
+  metal::MetalBuffer tokens;
 
   [[nodiscard]] ops::PrefillFfnBuffers ffn() const {
     return {normalized, denseGateScratch, denseIntermediate, linearScratch};
@@ -333,6 +336,8 @@ struct QwenTargetCommitBuffers final {
   // Each lane's accepted path as a row mask of its block, and its SplashLaneRows of the step.
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
+  // The step's final hidden rows, which a predictor reads next.
+  metal::MetalBuffer readouts;
   std::vector<metal::MetalBuffer> auxiliaryIn;
   std::vector<metal::MetalBuffer> auxiliaryOut;
   std::vector<metal::MetalBuffer> indexTables;
@@ -346,6 +351,7 @@ struct QwenTargetCommitBuffers final {
 struct QwenTargetFoldBuffers final {
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
+  metal::MetalBuffer readouts;
   metal::MetalBuffer state;
   metal::MetalBuffer gdnTape;
   metal::MetalBuffer auxiliaryIn;
@@ -435,6 +441,12 @@ public:
                                                                    const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                                    QwenPrefillLayers layers,
                                                                    ops::AneFfn *aneFfn = nullptr) = 0;
+  // Pass `depth` of a target that drafts with a predictor of its own (predictorLayers): a decode step of one row a
+  // lane, `tokens` after the lanes' last tokens and the passes before it, which leaves chunk.decode's final hidden rows
+  // and logits. The host has written the tokens of pass 0. A cycle's passes follow one another.
+  virtual void addPrediction(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk,
+                             const kv::PageStorage &kv, SpilledKvReads &spilled, metal::MetalBuffer tokens,
+                             uint32_t depth);
   // For warmup: adds what only a capture inside a sequence's rows runs, after the first row of a sequence.
   virtual void addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
                                 metal::MetalBuffer captured) const;

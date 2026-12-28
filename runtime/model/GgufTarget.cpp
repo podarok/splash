@@ -47,8 +47,10 @@ std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                    const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
                                    SparseRowStoreOptions table, ExpertStoreOptions experts,
-                                   gguf::Float16Weights weights)
-    : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), plan, std::move(table), experts, weights) {}
+                                   gguf::Float16Weights weights,
+                                   const std::optional<std::filesystem::path> &predictor)
+    : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths, predictor), plan, std::move(table), experts,
+                       weights) {}
 
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                    std::shared_ptr<Planned> planned, const GgufTargetPlan &plan,

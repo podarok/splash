@@ -83,6 +83,19 @@ model::ModelDescriptor descriptor(const model::NemoChonkLayout &layout = kLayout
                                     model::VisionSource::None);
 }
 
+// The same target with the predictor of `path`, and a draft of no layers.
+model::ModelDescriptor drafting(const std::filesystem::path &path, const model::NemoChonkLayout &layout = kLayout) {
+  constexpr std::array<uint32_t, 1> kAnyLayer{0};
+  model::DFlashDraftLayout draft =
+      model::draftLayout(kHidden, kTokens, 1, 64, 10'000.0F, kAnyLayer, {}, SPLASH_RMS_EPSILON);
+  draft.layers = draft.targetLayerCount = 0;
+  model::ModelDescriptor result = model::makeModelDescriptor(
+      "nemochonk-predictor-test", layout.withPredictor(), draft, ops::visionLayout(kLayout.visionTower, kHidden),
+      model::TargetSource::Gguf, model::VisionSource::None);
+  result.predictor = path;
+  return result;
+}
+
 // The GGUF in target/ and the draft's zero weights in draft/.
 void writeFixture(const std::filesystem::path &root) {
   test::writeNemoChonkFixture(root / "target", test::NemoChonkFixtureNames::Gguf, true);
@@ -291,6 +304,62 @@ public:
     model::RuntimeInstrumentation::captureTargetLogits(executor, true);
     return TargetHarness::runLanes(executor, prompts, RequestIgnoreEndOfSequence);
   }
+  // The greedy tokens of each lane, in steps that draft the most they may, and how many were drafted.
+  struct Generated final {
+    std::vector<std::vector<uint32_t>> tokens;
+    uint32_t drafted = 0;
+  };
+  Generated generate(const std::vector<std::vector<uint32_t>> &prompts, uint32_t count) {
+    const auto lanes = static_cast<uint32_t>(prompts.size());
+    model::Runtime executor(context());
+    static_cast<void>(executor.warmupPrefill(kv::kPageTokens, model::PrefillWarmup::Run));
+    static_cast<void>(executor.warmupDecodeBatch(lanes));
+    model::RuntimeInstrumentation::forceStepRows(executor, lanes * kTreeRows);
+    std::vector<std::vector<uint32_t>> tables;
+    for (uint32_t lane = 0; lane < lanes; ++lane) tables.push_back(laneTable(lane));
+    const uint64_t first = id_ + 1;
+    BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      engine::EngineRequest request;
+      request.id = ++id_;
+      request.prompt = prompts[lane];
+      request.maxNewTokens = count;
+      request.flags = RequestIgnoreEndOfSequence;
+      executor.beginColdRequest(request.modelView(), lane);
+      const auto rows = static_cast<uint32_t>(prompts[lane].size());
+      prefill.items.push_back({request.id, rows, 0});
+      items.push_back(windowed({request.id, 0, rows, tables[lane], 1}));
+      items.back().inputTokens = prompts[lane];
+    }
+    for (const ModelStepResult &result : executor.prefill(prefill, items))
+      require(result.failure.empty(), "a lane's prefill failed: " + result.failure);
+    Generated generated{std::vector<std::vector<uint32_t>>(lanes)};
+    for (;;) {
+      BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+      std::vector<ModelBatchItem> steps;
+      std::vector<uint32_t> open;
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        if (generated.tokens[lane].size() >= count) continue;
+        plan.items.push_back({first + lane, 0});
+        steps.push_back(
+            windowed({first + lane, prompts[lane].size() + generated.tokens[lane].size(), 0, tables[lane], 1}));
+        open.push_back(lane);
+      }
+      if (steps.empty()) break;
+      const std::vector<ModelStepResult> results = executor.decode(plan, steps);
+      require(results.size() == steps.size(), "a decode step returned another count of results");
+      for (size_t index = 0; index < results.size(); ++index) {
+        require(results[index].failure.empty() && !results[index].outputTokens.empty(),
+                "a lane's decode step failed: " + results[index].failure);
+        std::vector<uint32_t> &tokens = generated.tokens[open[index]];
+        tokens.insert(tokens.end(), results[index].outputTokens.begin(), results[index].outputTokens.end());
+        generated.drafted += results[index].draftedTokens;
+      }
+    }
+    for (uint32_t lane = 0; lane < lanes; ++lane) executor.end(first + lane);
+    return generated;
+  }
   // A long prompt's last logits, in commands of the most rows.
   std::vector<float> lastLogits(std::span<const uint32_t> ids, bool joinsExperts) {
     model::RuntimeContext context = this->context();
@@ -344,11 +413,22 @@ struct Loaded final {
     std::get<model::NemoChonkWeights>(model.target).layout = kServed;
   }
   // With its token table and its routed experts in the smallest stores.
-  model::LoadedModel streamed() {
-    const model::StreamableWeights weights =
-        model::streamableWeights(root.path(), descriptor(), {.streamExperts = true, .streamTable = true});
+  model::LoadedModel streamed() { return streamed(descriptor()); }
+  // With its predictor, all in memory or streamed so.
+  model::LoadedModel predicting(bool streams) {
+    const std::filesystem::path path = root.path() / "mtp.gguf";
+    test::writeNemoChonkPredictor(path);
     model::LoadedModel result =
-        model::loadModel(backend, root.path(), descriptor(),
+        streams ? streamed(drafting(path)) : model::loadModel(backend, root.path(), drafting(path));
+    result.descriptor = drafting(path, kServed);
+    std::get<model::NemoChonkWeights>(result.target).layout = kServed.withPredictor();
+    return result;
+  }
+  model::LoadedModel streamed(const model::ModelDescriptor &described) {
+    const model::StreamableWeights weights =
+        model::streamableWeights(root.path(), described, {.streamExperts = true, .streamTable = true});
+    model::LoadedModel result =
+        model::loadModel(backend, root.path(), described,
                          {.streamedTableBytes = weights.tableMinimumBytes,
                           .expertMemoryBytes = weights.expertMinimumBytes,
                           .readers = std::make_shared<model::SsdReaders>(model::kSsdReaders)});
@@ -529,6 +609,27 @@ void runBitwise(Loaded &loaded) {
   }
 }
 
+// What the target's own predictor drafts changes no token the target selects, of one lane or of two, over resident
+// weights or streamed ones.
+void runPredictor(Loaded &loaded) {
+  constexpr uint32_t kCount = 48;
+  const std::vector<uint32_t> ids = tokens(kPromptRows, kPromptSeed);
+  const std::vector<std::vector<uint32_t>> both{{ids.begin(), ids.begin() + 40}, {ids.begin() + 40, ids.end()}};
+  const auto generated = [&](model::LoadedModel &model, const std::vector<std::vector<uint32_t>> &prompts) {
+    return Harness(loaded.backend, model, prompts.size(), kPromptRows + kCount).generate(prompts, kCount);
+  };
+  for (const bool streams : {false, true}) {
+    model::LoadedModel predicting = loaded.predicting(streams);
+    for (const size_t lanes : {1, 2}) {
+      const std::vector<std::vector<uint32_t>> prompts(both.begin(), both.begin() + lanes);
+      const Harness::Generated want = generated(loaded.model, prompts), got = generated(predicting, prompts);
+      const std::string label = std::to_string(prompts.size()) + (streams ? " lanes over streamed weights" : " lanes");
+      check(got.drafted > 0, "the predictor drafts for " + label);
+      check(got.tokens == want.tokens, "it leaves the target's own tokens to " + label);
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -548,16 +649,19 @@ int main(int argc, char **argv) {
         }
         return 0;
       }
-      const bool bitwise = argc == 4 && std::string_view(argv[3]) == "bitwise";
-      if (argc != 3 && !bitwise) {
-        std::cerr << "usage: nemochonk-target METALLIB FIXTURE_DIR [bitwise] | METALLIB --write-fixture DIR\n";
+      const bool bitwise = argc == 4 && std::string_view(argv[3]) == "bitwise",
+                 predictor = argc == 4 && std::string_view(argv[3]) == "predictor";
+      if (argc != 3 && !bitwise && !predictor) {
+        std::cerr << "usage: nemochonk-target METALLIB FIXTURE_DIR [bitwise|predictor] | METALLIB --write-fixture DIR\n";
         return 2;
       }
       // Shader validation compiles the kernels apart, which can move a value by its last bit.
       if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
-      bitwise ? runBitwise(loaded) : runComparisons(loaded);
+      if (bitwise) runBitwise(loaded);
+      else if (predictor) runPredictor(loaded);
+      else runComparisons(loaded);
       std::printf(failures ? "nemochonk-target: %d failures\n" : "nemochonk-target: passed\n", failures);
       return failures ? 1 : 0;
     } catch (const std::exception &error) {

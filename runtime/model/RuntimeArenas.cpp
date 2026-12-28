@@ -144,7 +144,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
     linear.include(operators.linear().scratchSize(projection, rows));
   const auto &draft = geometry.draft;
   for (const ops::ProjectionShape projection :
-       {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
+       {ops::ProjectionShape{draft.hiddenSize, draft.contextInputSize()}, {draft.contextKvSize(), draft.hiddenSize}})
     linear.include(operators.draftLinear().scratchSize(projection, rows));
   put(PrefillTensor::LinearPartials, linear.partials);
   put(PrefillTensor::LinearCounters, linear.counters);
@@ -316,7 +316,7 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   uint32_t storage = operators.draftLinear().storageRows(rows, draftShape(d.dynamicSize, d.hiddenSize));
   for (const auto &[output, input] : {std::pair{d.qkvSize, d.hiddenSize},
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
-                                      {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.targetHiddenSize()},
+                                      {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.contextInputSize()},
                                       {d.contextKvSize(), d.hiddenSize}})
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input, d.fractionalQ4)));
   // The lanes' packed proposal rows go through the selector and the vocabulary head, whole or as a subset's view.
@@ -361,7 +361,7 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   for (const auto &p : geometry.target.decodeProjections)
     result.include(operators.decodeLinear().scratchSize(p, geometry.target.stepRows()));
   for (const ops::ProjectionShape shape :
-       {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
+       {ops::ProjectionShape{d.hiddenSize, d.contextInputSize()}, {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
   for (const ops::ProjectionShape shape : {ops::ProjectionShape{d.dynamicSize, d.hiddenSize},
        {d.qkvSize, d.hiddenSize}, {d.hiddenSize, d.attentionSize},
@@ -441,6 +441,7 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
   buffers.denseGateScratch = arena.get(PrefillTensor::GateIntermediate);
   buffers.ropeInverseFrequencies = arena.get(PrefillTensor::TargetInverseFrequencies);
   buffers.laneRows = arena.get(PrefillTensor::LaneLayout, chunk);
+  buffers.tokens = arena.get(PrefillTensor::InputTokens, chunk);
   return buffers;
 }
 

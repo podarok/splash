@@ -205,6 +205,9 @@ OPTIONS = {
     "--experts-per-token": values(
         "--experts-per-token", {"1": 1, "6": 6, "10": 10}, ("0", "11", "2.5", "all")
     ),
+    "--mtp-predictor": values(
+        "--mtp-predictor", {__file__: Path(__file__)}, ("", "/no/such.gguf")
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

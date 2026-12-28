@@ -1,12 +1,15 @@
 #include "model/NemoChonkTarget.hpp"
 
+#include "metal/abi/Predictor.h"
 #include "model/SparseRowStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/DeltaProduct.hpp"
+#include "ops/Embedding.hpp"
 #include "ops/HyperConnection.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
+#include "ops/RowCopy.hpp"
 #include "ops/TokenAttention.hpp"
 #include "ops/TokenIndexer.hpp"
 
@@ -49,7 +52,16 @@ NemoChonkTarget::NemoChonkTarget(const NemoChonkWeights &weights, const QwenTarg
   if (!ops::TokenAttention::compiles(weights_.layout.attention(), geometry_.kvLayout))
     throw std::invalid_argument("no token attention kernel for NemoChonk's heads and KV layout");
   requireDraftRows(DraftReads::MixerInputs, false);
-  for (const NemoChonkLayerWeights &layer : weights_.layers) factors_.push_back(factors(layer));
+  if (weights_.predictor.has_value() != (geometry_.predictorLayers == 1))
+    throw std::invalid_argument("NemoChonk's predictor is not the one its layout states");
+  for (uint32_t block = 0; block < weights_.layers.size(); ++block)
+    factors_.push_back(block < geometry_.targetLayers() ? factors(weights_.layers[block]) : predictorFactors());
+}
+
+NemoChonkTarget::Factors NemoChonkTarget::predictorFactors() {
+  constexpr ops::StreamFactors first{1.0F}, every{1.0F, 1.0F, 1.0F, 1.0F};
+  return {.mixerRead = first, .mixerKeep = every, .mixerGain = every, .ffnRead = first, .ffnKeep = every,
+          .ffnGain = every, .mixtureRead = first};
 }
 
 NemoChonkTarget::Factors NemoChonkTarget::factors(const NemoChonkLayerWeights &layer) {
@@ -92,6 +104,130 @@ std::vector<metal::MetalBuffer> NemoChonkTarget::addPrefill(metal::CommandGraph 
                                                             std::span<const QwenTargetPrefillChunk> chunks,
                                                             const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
+  std::vector<PrefillStep> steps = makeSteps(graph, chunks, kv, spilled, layers, aneFfn);
+  const uint32_t target = geometry_.targetLayers();
+  if (layers.end <= target) return addPrefillLayers(std::span(steps), *this, layers);
+  // The rows end with the target's own blocks; the predictor's only stores what its passes attend.
+  if (layers.first < target)
+    static_cast<void>(addPrefillLayers(std::span(steps), *this, {layers.first, target, layers.lead}));
+  std::vector<metal::MetalBuffer> outputs;
+  for (PrefillStep &step : steps) {
+    outputs.push_back(addPrefillEnd(step));
+    addPredictorContext(step, outputs.back());
+  }
+  return outputs;
+}
+
+void NemoChonkTarget::addPrediction(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk,
+                                    const kv::PageStorage &kv, SpilledKvReads &spilled, metal::MetalBuffer tokens,
+                                    uint32_t depth) {
+  const uint32_t target = geometry_.targetLayers(), lanes = chunk.rows, hidden = geometry_.hiddenSize;
+  if (!weights_.predictor || !chunk.decode || chunk.decode->step.laneCap != 1)
+    throw std::invalid_argument("a prediction is a decode step of one row a lane, by a predictor");
+  const NemoChonkScratch scratch = steps_.verifyScratch();
+  if (!depth) {
+    auto *const layout = static_cast<ops::LaneRows *>(scratch.passLanes.contents());
+    auto *const tree = static_cast<ops::TreeRow *>(scratch.passTree.contents());
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      layout[lane] = {lane, 1};
+      tree[lane] = {1, SPLASH_TREE_ROOT, 0};
+    }
+  }
+  QwenTargetDecodeBuffers decode = *chunk.decode;
+  decode.tree = scratch.passTree;
+  QwenTargetPrefillChunk pass = chunk;
+  pass.buffers.laneRows = scratch.passLanes;
+  pass.decode = &decode;
+  std::vector<PrefillStep> steps = makeSteps(graph, std::span(&pass, 1), kv, spilled, {target, geometry_.layers}, nullptr);
+  PrefillStep &step = steps.front();
+  step.predicts = true;
+  const metal::MetalBuffer &embeddings = step.buffers.hidden[0];
+  const ops::EmbeddingWeights table = tokenTable(graph, tokens, lanes, ops::StepKind::Decode, !depth);
+  ops::Embedding::add(graph, std::move(tokens), table, embeddings, lanes);
+  if (depth) {
+    ops::RowCopy::add(graph, decode.finalHidden, {0, hidden}, scratch.ffnOutput, {0, hidden}, lanes, hidden);
+  } else {
+    addParentReadouts(step, decode.finalHidden);
+  }
+  addPredictorInput(step, embeddings);
+  const auto [width, streams, element] = streamShape(step);
+  ops::HyperConnection::addInit(graph, scratch.mixerOutput, scratch.streams,
+                                {.hidden = width, .streams = streams, .streamElement = element}, lanes);
+  static_cast<void>(addPrefillLayers(std::span(steps), *this, {target, geometry_.layers}));
+}
+
+void NemoChonkTarget::addParentReadouts(PrefillStep &step, const metal::MetalBuffer &readouts) const {
+  const PredictorReadoutParams params{geometry_.hiddenSize, static_cast<uint32_t>(step.sequences.size())};
+  step.graph.add("predictor_parent_readouts",
+                 {readouts, step.decode->tree, step.buffers.laneRows, step.scratch.ffnOutput}, params,
+                 {(params.hidden + 255) / 256, step.rows, 1}, {256, 1, 1});
+  step.graph.addresses(step.auxiliary);
+}
+
+void NemoChonkTarget::addPredictorInput(PrefillStep &step, const metal::MetalBuffer &embeddings) const {
+  const NemoChonkPredictorWeights &predictor = *weights_.predictor;
+  const NemoChonkScratch &s = step.scratch;
+  const uint32_t hidden = geometry_.hiddenSize, pair = 2 * hidden;
+  // The streams hold nothing here, and more than a pair's values.
+  static_assert(kStreams >= 2);
+  const auto add = [&](const metal::MetalBuffer &rows, const ops::NormWeights &norm, uint32_t column) {
+    ops::Normalization::addRms(step.graph, rows, norm, s.routerInput, hidden, step.rows);
+    ops::RowCopy::add(step.graph, s.routerInput, {0, hidden}, s.streams, {0, pair, column}, step.rows, hidden);
+  };
+  add(embeddings, predictor.embeddingNorm, 0);
+  add(s.ffnOutput, predictor.readoutNorm, hidden);
+  linear(step).addProjection(step.graph, s.streams, predictor.input, s.mixerOutput, step.rows,
+                             step.buffers.linearScratch);
+}
+
+// Position i holds token i and the readout of i - 1. Position 0 takes a zero readout, a cold lane's auxiliary state.
+void NemoChonkTarget::addPredictorContext(PrefillStep &step, const metal::MetalBuffer &readouts) const {
+  const NemoChonkScratch &s = step.scratch;
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const uint32_t hidden = geometry_.hiddenSize, layer = geometry_.kvLayout.attentionLayers - 1;
+  const auto copy = [&](const metal::MetalBuffer &from, uint32_t row, const metal::MetalBuffer &to, uint32_t toRow,
+                        uint32_t rows) {
+    if (rows) ops::RowCopy::add(step.graph, from, {row, hidden}, to, {toRow, hidden}, rows, hidden);
+  };
+  metal::MetalBuffer embeddings = b.hidden[0];
+  if (step.decode) {
+    addParentReadouts(step, readouts);
+  } else {
+    // An image's rows are its placeholder token's here: the group's other rows lie over their embeddings by now.
+    embeddings = s.mixerOutput;
+    metal::MetalBuffer tokens = b.tokens;
+    const ops::EmbeddingWeights table = tokenTable(step.graph, tokens, step.rows, ops::StepKind::Prefill, false);
+    ops::Embedding::add(step.graph, std::move(tokens), table, embeddings, step.rows);
+    for (const QwenTargetPrefillSequence &sequence : step.sequences) {
+      const uint32_t first = sequence.rowBegin;
+      copy(sequence.auxiliaryIn, 0, s.ffnOutput, first, 1);
+      copy(readouts, first, s.ffnOutput, first + 1, sequence.rows - 1);
+      copy(readouts, first + sequence.rows - 1, sequence.auxiliaryOut, 0, 1);
+      for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
+        copy(readouts, first + capture.row - 1, capture.auxiliary, 0, 1);
+    }
+  }
+  addPredictorInput(step, embeddings);
+  const NemoChonkLayerWeights &block = weights_.layers[geometry_.targetLayers()];
+  const auto &mixer = std::get<NemoChonkAttentionWeights>(block.mixer);
+  const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
+  const ops::AttentionRows rows = step.attentionRows(false);
+  ops::Normalization::addRms(step.graph, s.mixerOutput, block.mixerNorm, s.routerInput, hidden, step.rows);
+  ops::TokenIndexer::addProject(step.graph, s.routerInput, mixer.indexer,
+                                {s.indexInput, s.queries, s.projected, s.scores},
+                                {step.indexTables, layer * step.indexLayerBytes}, sequences, rows,
+                                weights_.layout.indexer(), linear(step).floatPlan(step.rows, mixer.indexer.query));
+  linear(step).addProjection(step.graph, s.routerInput, mixer.inputProjection, b.fullPacked, step.rows,
+                             b.linearScratch);
+  ops::TokenAttention::addStore(step.graph, b.fullPacked, step.kvLayers[layer], step.pageTables.front(), sequences,
+                                rows, weights_.layout.attention(), geometry_.kvLayout);
+}
+
+std::vector<NemoChonkTarget::PrefillStep> NemoChonkTarget::makeSteps(metal::CommandGraph &graph,
+                                                                     std::span<const QwenTargetPrefillChunk> chunks,
+                                                                     const kv::PageStorage &kv,
+                                                                     SpilledKvReads &spilled, QwenPrefillLayers layers,
+                                                                     ops::AneFfn *aneFfn) const {
   std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
   if (pairsExperts_ && steps.front().decode) graph.overlap();
   for (uint32_t index = 0; index < steps.size(); ++index) {
@@ -110,7 +246,7 @@ std::vector<metal::MetalBuffer> NemoChonkTarget::addPrefill(metal::CommandGraph 
       step.ffn.laneRows = step.buffers.laneRows;
     }
   }
-  return addPrefillLayers(std::span(steps), *this, layers);
+  return steps;
 }
 
 ops::StreamShape NemoChonkTarget::streamShape(const PrefillStep &step) const {
@@ -125,7 +261,7 @@ void NemoChonkTarget::addPrefillBegin(PrefillStep &step) const {
 
 ops::StreamPass NemoChonkTarget::mixBefore(const PrefillStep &step, uint32_t block) const {
   ops::StreamPass pass;
-  if (!block) return pass;
+  if (!block || (step.predicts && block == geometry_.targetLayers())) return pass;
   const Factors &before = factors_[block - 1];
   ops::StreamFactors mixerGain{};
   for (uint32_t s = 0; s < kStreams; ++s) {
@@ -239,9 +375,9 @@ metal::MetalBuffer NemoChonkTarget::addPrefillEnd(PrefillStep &step) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const QwenTargetDecodeBuffers *d = step.decode;
   const metal::MetalBuffer output = d ? d->finalHidden : b.hidden[1];
-  ops::StreamPass pass = mixBefore(step, geometry_.layers);
-  pass.reads.push_back({readout_,
-                        {weights_.finalNorm, output, b.linearScratch,
+  ops::StreamPass pass = mixBefore(step, step.predicts ? geometry_.layers : geometry_.targetLayers());
+  pass.reads.push_back({step.predicts ? ops::StreamFactors{1.0F} : readout_,
+                        {step.predicts ? weights_.predictor->outputNorm : weights_.finalNorm, output, b.linearScratch,
                          d ? linear(step).plan(vocabularyProjection(), step.rows).input() : ops::LinearInput::Plain}});
   const ops::PreparedInput prepared =
       ops::StreamMix::add(step.graph, step.scratch.streams, pass, streamShape(step), step.outputRows())[0];
@@ -356,11 +492,26 @@ void NemoChonkTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommi
   QwenTarget::addStateCommit(graph, buffers, step);
   ops::TokenIndexer::addCommit(graph, ops::laneTable({buffers.indexTables}), buffers.indexLayerBytes,
                                geometry_.kvLayout.attentionLayers, buffers.positions, buffers.retainedRows);
+  if (weights_.predictor)
+    addReadoutCommit(graph, buffers.readouts, buffers.retainedRows, buffers.laneRows,
+                     ops::laneTable({buffers.auxiliaryOut}), 0);
+}
+
+void NemoChonkTarget::addReadoutCommit(metal::CommandGraph &graph, const metal::MetalBuffer &readouts,
+                                       const metal::MetalBuffer &paths, const metal::MetalBuffer &laneRows,
+                                       const ops::LaneTable &states, uint32_t rows) const {
+  const PredictorCommitParams params{geometry_.hiddenSize, rows};
+  graph.add("predictor_commit_readouts", {readouts, paths, laneRows}, params,
+            {(params.hidden + 255) / 256, states->size(), 1}, {256, 1, 1});
+  graph.addresses(states, true);
 }
 
 void NemoChonkTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
                                    const ops::StepRows &) const {
   const GdnStateLayout &state = geometry_.stateLayout;
+  if (weights_.predictor)
+    addReadoutCommit(graph, buffers.readouts, buffers.retainedRows, buffers.laneRows,
+                     ops::laneTable({std::span(&buffers.foldAuxiliary, 1)}), rows);
   ops::DeltaProduct::addFold(graph,
                              {std::move(buffers.state), std::move(buffers.gdnTape), std::move(buffers.retainedRows),
                               std::move(buffers.fold)},
@@ -392,6 +543,7 @@ QwenTargetGeometry qwenTargetGeometry(const NemoChonkWeights &weights, std::span
       experts.push_back(&layer.mixture->experts);
     }
   }
+  if (weights.predictor) geometry.include(weights.predictor->input);
   geometry.finish(experts, weights.logitsProjection);
   return geometry;
 }

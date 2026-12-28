@@ -55,24 +55,28 @@ NemoChonkAttentionWeights readAttention(WeightFile &file, const BlockTargetForma
 NemoChonkLayerWeights readLayer(WeightFile &file, const BlockTargetFormat &format, const NemoChonkLayout &layout,
                                 const MoeExperts &experts, uint32_t block) {
   const uint32_t hidden = layout.hiddenSize, latent = layout.sizes.latentSize;
+  const bool predicts = block >= layout.targetLayers();
+  const auto factors = [&](uint32_t count, std::string_view label) {
+    return predicts ? metal::MetalBuffer{} : readFactors(file, count, label);
+  };
   NemoChonkLayerWeights layer;
-  layer.mixerRead = readFactors(file, kStreams, "mixer-read");
+  layer.mixerRead = factors(kStreams, "mixer-read");
   layer.mixerNorm = format.norm(file, hidden, "mixer-norm");
   if (layout.isFullAttentionLayer(block)) layer.mixer = readAttention(file, format, layout);
   else layer.mixer = readDeltaProduct(file, format, layout);
-  layer.mixerWrite = readFactors(file, 2 * kStreams, "mixer-write");
+  layer.mixerWrite = factors(2 * kStreams, "mixer-write");
   const bool mixes = layout.mixes(block);
   if (!mixes && !layout.dense(block)) return layer;
-  layer.ffnRead = readFactors(file, kStreams, "ffn-read");
+  layer.ffnRead = factors(kStreams, "ffn-read");
   layer.ffnNorm = format.norm(file, hidden, "ffn-norm");
-  layer.ffnWrite = readFactors(file, 2 * kStreams, "ffn-write");
+  layer.ffnWrite = factors(2 * kStreams, "ffn-write");
   const uint32_t width = mixes ? layout.expertIntermediateSize : layout.intermediateSize;
   NemoChonkFfnWeights &ffn = layer.ffn.emplace();
   ffn.up = format.projection(file, width, hidden, "ffn-up");
   ffn.down = format.projection(file, hidden, width, "ffn-down");
   if (!mixes) return layer;
   NemoChonkMixtureWeights &mixture = layer.mixture.emplace();
-  mixture.read = readFactors(file, kStreams, "mixture-read");
+  mixture.read = factors(kStreams, "mixture-read");
   mixture.norm = format.norm(file, hidden, "mixture-norm");
   mixture.latentDown = format.projection(file, latent, hidden, "latent-down");
   mixture.latentUp = format.projection(file, hidden, latent, "latent-up");
@@ -80,6 +84,17 @@ NemoChonkLayerWeights readLayer(WeightFile &file, const BlockTargetFormat &forma
   mixture.routedNorm = format.norm(file, latent, "routed-norm");
   mixture.experts = readMoeBlock(file, layout, experts, layout.moeBlock(block));
   return layer;
+}
+
+// What the predictor's image holds after its layer.
+NemoChonkPredictorWeights readPredictor(WeightFile &file, const BlockTargetFormat &format, uint32_t hidden) {
+  NemoChonkPredictorWeights predictor;
+  predictor.embeddingNorm = format.norm(file, hidden, "predictor-embedding-norm");
+  predictor.readoutNorm = format.norm(file, hidden, "predictor-readout-norm");
+  predictor.input = format.projection(file, hidden, 2 * hidden, "predictor-input");
+  predictor.input.bf16Inputs = true;
+  predictor.outputNorm = format.norm(file, hidden, "predictor-output-norm");
+  return predictor;
 }
 
 } // namespace
@@ -97,6 +112,7 @@ NemoChonkWeights loadTargetWeights(metal::MetalBackend &backend, NemoChonkLayout
         for (uint32_t block = 0; block < layout.layers; ++block) {
           WeightFile file = loader.layer(block);
           result.layers.push_back(readLayer(file, format, layout, experts, block));
+          if (block >= layout.targetLayers()) result.predictor = readPredictor(file, format, layout.hiddenSize);
           result.files.push_back(file.finish());
         }
         readQwenTargetHead(result, layout, loader, format, [&](WeightFile &file) {

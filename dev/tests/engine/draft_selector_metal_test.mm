@@ -267,8 +267,9 @@ Lattice latticeOf(const Fixture &f, uint32_t lane, float softcap = 0.0F, const D
       double mass = 0.0;
       for (const double value : score)
         mass += std::exp(value - best);
+      // No logits follow a predecessor that a draft of a position at a time did not read.
       for (uint32_t i = 0; i < kCandidates; ++i)
-        l.q[position][predecessor][i] = std::exp(score[i] - best) / mass;
+        l.q[position][predecessor][i] = best > -INFINITY ? std::exp(score[i] - best) / mass : 0.0;
       auto &ranked = l.ranked[position][predecessor];
       std::iota(ranked.begin(), ranked.end(), 0U);
       std::stable_sort(ranked.begin(), ranked.end(), [&](uint32_t a, uint32_t b) { return score[a] > score[b]; });
@@ -652,6 +653,67 @@ void nonFiniteRowDrawsNothing(MetalBackend &backend) {
   for (uint32_t row = 0; row < f.rowCount(0); ++row)
     none = none && f.tree()[row].depth <= kNonFinite;
   require(none, "a sampled lane took a child of a proposal row that is not finite");
+}
+
+// A draft that reads its own last token drafts the best-scored candidate of each position, and only that one's children
+// are in the tree.
+void positionsThatReadTheirOwnTokens(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 1003;
+  const std::array patterns{Pattern::Peaked};
+  const DraftSelector selector(vocabulary);
+  uint32_t checked = 0, drawn = 0;
+  for (uint32_t trial = 0; trial < 24; ++trial) {
+    Random random(0x6e657874 + trial);
+    const uint32_t lanes = lanesOf(trial);
+    Fixture f = makeFixture(backend, vocabulary, lanes, random, patterns, 0.4F);
+    const MetalBuffer row = allocate(backend, uint64_t{lanes} * vocabulary * sizeof(float));
+    const MetalBuffer drafted = allocate(backend, uint64_t{kPositions + 1} * lanes * sizeof(uint32_t));
+    auto *tokens = static_cast<uint32_t *>(drafted.contents());
+    std::vector<DraftTreeLane> trees;
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      tokens[lane] = random.next() % vocabulary;
+      trees.push_back({tokens[lane], kBlock - 1, 0, childrenOf(trial + lane), DraftCalibration{},
+                       (trial + lane) % 2 ? 0.7F : 0.0F, uint64_t{random.next()} << 32 | random.next()});
+    }
+    DraftSelectorBuffers buffers = f.buffers;
+    buffers.logits = row;
+    for (uint32_t position = 0; position < kPositions; ++position) {
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        std::copy_n(f.logitRow(lane, position), vocabulary,
+                    static_cast<float *>(row.contents()) + uint64_t{lane} * vocabulary);
+      CommandGraph graph;
+      selector.addNext(graph, buffers, drafted, trees, kShards, position, kPositions);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    }
+    CommandGraph graph;
+    selector.addTree(graph, buffers, trees, kPositions);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const std::string label = "own tokens, trial " + std::to_string(trial) + " lane " + std::to_string(lane);
+      const Lattice l = latticeOf(f, lane, 0.0F, trees[lane]);
+      ++drawn;
+      bool clear = true;
+      for (uint32_t position = 0, read = 0; position < kPositions && clear; ++position) {
+        const std::vector<uint32_t> top = referenceTop16(f.logitRow(lane, position), vocabulary);
+        require(std::equal(top.begin(), top.end(), l.ids[position].begin()), label + ": other candidates");
+        const auto &ranked = l.ranked[position][read];
+        const auto &score = l.score[position][read];
+        clear = score[ranked[0]] == score[ranked[1]] || score[ranked[0]] - score[ranked[1]] >= 1e-4;
+        if (!clear) break;
+        require(tokens[(position + 1) * lanes + lane] == l.ids[position][ranked[0]],
+                label + ": position " + std::to_string(position) + " is not its best candidate");
+        for (uint32_t other = 0; position && other < kCandidates; ++other)
+          require((f.edges(lane, position, other)[0] == 0.0F) == (other == read),
+                  label + ": a token that was not read has children");
+        read = ranked[0];
+      }
+      const auto reference = referenceTree(l, trees[lane], {});
+      if (!clear || !reference) continue;
+      ++checked;
+      requireTree(f, lane, trees[lane].anchor, *reference, label);
+    }
+  }
+  require(checked * 2 >= drawn, "most trees were too ambiguous to check");
 }
 
 // At temperature 0.01 q^(1/T) underflows fp32 for every candidate below 0.4.
@@ -1374,6 +1436,7 @@ int main(int argc, char **argv) {
     treesMatchTheReference(backend, 30.0F);
     stopTokensEndTrees(backend);
     nonFiniteRowDrawsNothing(backend);
+    positionsThatReadTheirOwnTokens(backend);
     lowTemperatureDraws(backend);
     forcedChain(backend);
     chainRowsTheDraftJoins(backend);

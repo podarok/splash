@@ -79,6 +79,8 @@ struct ModelDescriptor final {
   std::string sourceIdentity;
   RopeScaling ropeScaling;
   std::optional<std::filesystem::path> loopAdapter;
+  // The GGUF of the target's own predictor, which drafts in place of a DFlash2 draft: `draft` then has no layers.
+  std::optional<std::filesystem::path> predictor;
   std::optional<LoraAdapterLayout> lora;
 
   [[nodiscard]] bool hasVision() const noexcept {
@@ -109,8 +111,10 @@ struct ModelDescriptor final {
                                                   ops::VisionLayout vision,
                                                   TargetSource targetSource,
                                                   VisionSource visionSource);
-[[nodiscard]] ModelDescriptor
-inspectModelRoot(const std::filesystem::path &root);
+// With `predictor`, the GGUF of a target's multi-token prediction block, the root needs no draft. Throws for a target
+// other than Mistral 5 Nano's GGUF.
+[[nodiscard]] ModelDescriptor inspectModelRoot(const std::filesystem::path &root,
+                                               const std::optional<std::filesystem::path> &predictor = std::nullopt);
 // Throws std::invalid_argument naming every adapter_config.json key Splash does not apply.
 [[nodiscard]] LoraAdapterLayout loraAdapterLayout(const std::filesystem::path &directory);
 // `model` for a context of `contextTokens` (zero for auto), with YaRN past its native window.

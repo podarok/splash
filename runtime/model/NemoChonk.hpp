@@ -152,7 +152,22 @@ struct NemoChonkLayout final : QwenHybridLayout {
             .recurrentGroups = deltaProduct.heads,
             .recurrentRows = DELTA_PRODUCT_VALUE,
             .recurrentColumns = DELTA_PRODUCT_KEY,
+            // The readout of a sequence's last row, which its next row's predictor input reads.
+            .auxiliaryBytes = predictorLayers ? hiddenSize * GdnStateLayout::bfloat16Bytes : 0,
             .tapeLayerBytes = ops::DeltaProduct::tapeLayerBytes(deltaProduct)};
+  }
+  // With the predictor as one more block after the target's, of attention and a mixture: a sequence's K/V, its index and
+  // the experts' store then hold it as they hold any other.
+  [[nodiscard]] constexpr NemoChonkLayout withPredictor() const noexcept {
+    NemoChonkLayout result = *this;
+    const uint64_t block = uint64_t{1} << layers;
+    ++result.sizes.blocks;
+    ++result.layers;
+    result.sizes.attention = result.attentionLayerMask |= block;
+    result.sizes.mixture = result.mixtureLayerMask |= block;
+    result.unrotatedLayers = (uint64_t{1} << result.attentionLayerCount()) - 1;
+    result.predictorLayers = 1;
+    return result;
   }
   bool operator==(const NemoChonkLayout &) const = default;
 
@@ -181,6 +196,12 @@ static_assert([] {
          nano.moeBlock(39) == 28 && nano.deltaProduct.packedWidth == 18'560 &&
          nano.gdnStateLayout().tapeLayerBytes == 989'184 && nano.draftLayers() == 72 && reads(5, 3) && reads(21, 12) &&
          reads(39, 22) && reads(57, 32) && reads(72, 40) && !nano.draftLayer(6);
+}());
+static_assert([] {
+  constexpr NemoChonkLayout nano = NemoChonkLayout().withPredictor();
+  return nano.sizes.valid() && nano.targetLayers() == 40 && nano.gdnLayerCount() == 32 &&
+         nano.attentionLayerCount() == 9 && nano.attentionLayersBefore(40) == 8 && nano.moeBlock(40) == 28 &&
+         nano.mixes(40) && nano.gdnStateLayout().auxiliaryBytes == 6144;
 }());
 
 struct NemoChonkDeltaWeights final {
@@ -220,11 +241,20 @@ struct NemoChonkLayerWeights final {
   std::optional<NemoChonkFfnWeights> ffn;
   std::optional<NemoChonkMixtureWeights> mixture;
 };
+// What the predictor's block has beside a layer's: its rows are input([norm(embedding), norm(readout before)]), and its
+// output passes a norm of its own before the target's head.
+struct NemoChonkPredictorWeights final {
+  ops::NormWeights embeddingNorm;
+  ops::NormWeights readoutNorm;
+  ops::Projection input;
+  ops::NormWeights outputNorm;
+};
 struct NemoChonkWeights final : QwenTargetWeightsBase {
   NemoChonkLayout layout;
   std::vector<NemoChonkLayerWeights> layers;
   metal::MetalBuffer headRead;
   ops::NormWeights finalNorm;
+  std::optional<NemoChonkPredictorWeights> predictor;
 };
 
 // Throws unless the layout's values agree with each other and with the kernels' constants.

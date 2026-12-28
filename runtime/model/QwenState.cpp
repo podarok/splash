@@ -43,7 +43,8 @@ std::vector<std::span<std::byte>> stateSpans(const MetalBuffer &cell, uint64_t c
   std::vector<std::span<std::byte>> spans;
   if (cellBytes)
     spans.emplace_back(static_cast<std::byte *>(writableContents(cell, "state IO")), cellBytes);
-  spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
+  if (window)
+    spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
   return spans;
 }
 
@@ -477,10 +478,10 @@ uint64_t QwenStateStorage::bytes(BufferCounts buffers) const noexcept {
 
 std::optional<uint32_t> QwenStateStorage::statesToActivate() const noexcept {
   const BufferCounts lacked = beyond(kLaneBuffers, idle());
-  // Cells of no bytes are never pooled.
-  if (lacked.rings || (lacked.cells && !emptyCell_))
+  // Cells of no bytes are never pooled, and rings and windows of none need no room.
+  if ((lacked.rings && layout_.draft.ringBytes()) || (lacked.cells && !emptyCell_))
     return std::nullopt;
-  return lacked.windows;
+  return layout_.draft.windowBytes() ? lacked.windows : 0;
 }
 
 uint64_t QwenStateStorage::idleBytes(uint32_t evictedStates, bool afterStart, bool keepLane) const noexcept {
@@ -547,7 +548,7 @@ QwenStateStorage::reserve(metal::AllocationFailure &refusal) {
 
 std::shared_ptr<const QwenCompositeState>
 QwenStateStorage::saveReply(const MetalBuffer &cell, const MetalBuffer &window, QwenLogicalLengths lengths) {
-  if (!idleWindows())
+  if (layout_.draft.windowBytes() && !idleWindows())
     return {};
   // The lane's cell pays for the reply's (MemoryGovernor::Scope).
   if (!idleCachedCells() && !emptyCell_ && idleCells())
@@ -646,6 +647,7 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
         code(true, current(index), cached);
         roundToCodes(current(index), cached);
         const MetalBuffer &from = window(index);
+        if (!from) return;
         std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
                     from.sizeBytes());
       },
@@ -673,6 +675,17 @@ QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &
   const bool pooledRings = !pool_->rings.empty();
   const bool pooledWindow = !pool_->windows.empty();
   Buffers fresh;
+  const auto allocateDraft = [&] {
+    if (rings && !pooledRings) {
+      fresh.draft = std::shared_ptr<DFlashDraftRing>(new DFlashDraftRing(
+          backend_, allocations_, layout_.draft,
+          std::string(label) + "-draft"));
+    }
+    if (!pooledWindow) {
+      fresh.window = std::make_shared<StateAllocation>(
+          backend_, allocations_, layout_.draft.windowBytes(), std::string(label) + "-window");
+    }
+  };
   if (const uint64_t missing = bytes(beyond(counts, idle())) + extraBytes) {
     const auto admission = admitAllocation_(missing, [&] {
       if (allocateExtra)
@@ -686,19 +699,14 @@ QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &
         fresh.cached = std::shared_ptr<QwenGdnCell>(
             new QwenGdnCell(backend_, allocations_, layout_.target, GdnCellKind::Cached, std::string(label) + "-gdn"));
       }
-      if (rings && !pooledRings) {
-        fresh.draft = std::shared_ptr<DFlashDraftRing>(new DFlashDraftRing(
-            backend_, allocations_, layout_.draft,
-            std::string(label) + "-draft"));
-      }
-      if (!pooledWindow) {
-        fresh.window = std::make_shared<StateAllocation>(
-            backend_, allocations_, layout_.draft.windowBytes(), std::string(label) + "-window");
-      }
+      allocateDraft();
     });
     // `fresh` releases what the driver did allocate before it refused.
     if (!admission)
       return admission;
+  } else {
+    // Without a draft's layers its rings and window are of no bytes, which no admission counts.
+    allocateDraft();
   }
   for (uint32_t cell = 0; cell < pooledCells; ++cell) {
     buffers.gdn[cell] = std::move(pool_->cells.back());

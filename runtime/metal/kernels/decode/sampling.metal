@@ -988,6 +988,53 @@ kernel void draft_select_edges(
   }
 }
 
+// The part of a sampled lane's noise its draft weighs in, as its scores stray from the target's.
+constant constexpr float kDraftNoise = 0.5f;
+
+// A step's score. The precise tanh, as the reference computes it; a candidate of no logit (-inf) stays none.
+inline float draft_score(float sum, float softcap, float temperature, ulong key, uint token) {
+  const float score = softcap > 0.0f && sum > -INFINITY ? softcap * precise::tanh(sum / softcap) : sum;
+  return temperature > 0.0f ? score / temperature - kDraftNoise * log(noise_exponential(key, token)) : score;
+}
+
+// A position of a draft that reads its own last token: merges the candidates of one row a lane and writes the token of
+// the best score, the likeliest child draft_select_tree makes. The logits follow that token alone, so the position's
+// edge table is 0 after the candidate that was read and -infinity after the others, which then have no children.
+kernel void draft_select_next(
+    device const uint *partial_ids [[buffer(0)]],
+    device float *partial_values [[buffer(1)]],
+    device uint *candidates [[buffer(2)]],
+    device float *unary [[buffer(3)]],
+    device uint *tokens [[buffer(4)]],
+    constant DraftNextParams &params [[buffer(5)]],
+    uint batch [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint K = SPLASH_DRAFT_CANDIDATES;
+  float value;
+  uint token;
+  top16_merge_shards(partial_ids, partial_values, batch, params.shards, lane, value, token);
+  const ulong row = ulong(batch) * params.positions + params.position;
+  const uint read = tokens[params.position * params.lanes + batch];
+  float score = -INFINITY;
+  if (lane < K) {
+    candidates[row * K + lane] = token;
+    unary[row * K + lane] = value;
+    score = draft_score(value, params.softcap, params.temperature[batch],
+                        noise_key(params.noise[batch], params.position), token);
+    // Position 0 follows the anchor alone, at the first place.
+    const bool followed = params.position ? candidates[(row - 1) * K + lane] == read : lane == 0;
+    device float *edges = partial_values +
+                          ulong(params.lanes) * params.positions * SPLASH_DRAFT_SAMPLING_MOST_SHARDS * K +
+                          (row * K + lane) * K;
+    for (uint i = 0; i < K; ++i)
+      edges[i] = followed ? 0.0f : -INFINITY;
+  }
+  const float best = simd_max(score);
+  const uint place = simd_min(lane < K && score == best ? lane : 32u);
+  if (lane == place)
+    tokens[(params.position + 1) * params.lanes + batch] = token;
+}
+
 // An entry is a step the tree may take, from its parent row to a token one deeper, in the order of its estimate.
 constant constexpr uint kTreeChildren = SPLASH_TREE_CHILDREN;
 constant constexpr uint kTreeRows = SPLASH_TARGET_VERIFY_ROWS;
@@ -997,8 +1044,6 @@ constant constexpr uint kTreeChain = 1u << 31;
 // A row pushes its draft children once and one chain entry.
 constant constexpr uint kTreeEntries = kTreeRows * (kTreeChildren + 1);
 constant constexpr uint kNoChainToken = 0xffffffffu;
-// The part of a sampled lane's noise its draft weighs in, as its scores stray from the target's.
-constant constexpr float kDraftNoise = 0.5f;
 
 // A lane's candidates at each position, their probabilities after each predecessor, a sampled lane's weighed by its
 // target's noise, and its most likely ones.
@@ -1151,28 +1196,26 @@ kernel void draft_select_tree(
           ulong(params.lanes) * positions * MostShards * Candidates +
           ((ulong(lane) * positions + position) * Candidates + predecessor) *
               Candidates;
-      // The precise tanh, as the reference computes it; a candidate of no logit (-inf) stays none.
-      const float softcap = params.softcap, temperature = params.temperature[lane];
       const ulong key = noise_key(params.noise[lane], position);
       float score[Candidates];
       for (uint i = 0; i < Candidates; ++i) {
         const ulong candidate = origin + position * Candidates + i;
-        const float sum = unary[candidate] + edges[i];
-        score[i] = softcap > 0.0f && sum > -INFINITY ? softcap * precise::tanh(sum / softcap) : sum;
-        if (temperature > 0.0f)
-          score[i] = score[i] / temperature - kDraftNoise * log(noise_exponential(key, candidates[candidate]));
+        score[i] = draft_score(unary[candidate] + edges[i], params.softcap, params.temperature[lane], key,
+                               candidates[candidate]);
       }
       float best = score[0];
       for (uint i = 1; i < Candidates; ++i)
         best = max(best, score[i]);
       float weight[Candidates];
       float mass = 0.0f;
+      // A predecessor no logits follow (draft_select_next) has no probabilities; the mass of any other is at least 1.
+      const bool followed = as_type<uint>(best) != as_type<uint>(-INFINITY);
       for (uint i = 0; i < Candidates; ++i) {
-        weight[i] = exp(score[i] - best);
+        weight[i] = followed ? exp(score[i] - best) : 0.0f;
         mass += weight[i];
       }
       for (uint i = 0; i < Candidates; ++i)
-        lattice.probability[position][predecessor][i] = weight[i] / mass;
+        lattice.probability[position][predecessor][i] = followed ? weight[i] / mass : 0.0f;
       uint taken = 0;
       for (uint child = 0; child < kTreeChildren; ++child) {
         uint selected = Candidates;

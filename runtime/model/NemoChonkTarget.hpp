@@ -25,6 +25,10 @@ public:
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
+  void addPrediction(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk, const kv::PageStorage &kv,
+                     SpilledKvReads &spilled, metal::MetalBuffer tokens, uint32_t depth) override;
+  // With a predictor the auxiliary state is a readout, which a fold copies.
+  [[nodiscard]] bool foldsState() const noexcept override { return true; }
   // Moves each lane's accepted index keys together, as addKvPathCommit does its K/V.
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
@@ -44,6 +48,8 @@ private:
     uint32_t indexLayerBytes = 0;
     // The mixer's input rows, from the block's mix to its projection.
     ops::PreparedInput normalized{};
+    // A pass of the predictor's block alone.
+    bool predicts = false;
   };
   // A block's constants. One without an FFN keeps all that its mixer left.
   struct Factors final {
@@ -52,6 +58,26 @@ private:
     ops::StreamFactors mixtureRead{};
   };
   [[nodiscard]] static Factors factors(const NemoChonkLayerWeights &layer);
+
+  // The predictor's block has no streams: one that its sublayers add to is all it reads.
+  [[nodiscard]] static Factors predictorFactors();
+
+  [[nodiscard]] std::vector<PrefillStep> makeSteps(metal::CommandGraph &graph,
+                                                   std::span<const QwenTargetPrefillChunk> chunks,
+                                                   const kv::PageStorage &kv, SpilledKvReads &spilled,
+                                                   QwenPrefillLayers layers, ops::AneFfn *aneFfn) const;
+  // The readout after the first `rows` retained rows of each path, or after all of them for 0, to each of `states`.
+  void addReadoutCommit(metal::CommandGraph &graph, const metal::MetalBuffer &readouts,
+                        const metal::MetalBuffer &paths, const metal::MetalBuffer &laneRows,
+                        const ops::LaneTable &states, uint32_t rows) const;
+  // The readout before each row of a decode step, to the scratch's ffnOutput.
+  void addParentReadouts(PrefillStep &step, const metal::MetalBuffer &readouts) const;
+  // The predictor's rows, from their `embeddings` and the readouts before them in the scratch's ffnOutput, to its
+  // mixerOutput.
+  void addPredictorInput(PrefillStep &step, const metal::MetalBuffer &embeddings) const;
+  // Stores the K/V and the index key of the predictor's block for every row of a step whose readouts are `readouts`,
+  // and a prompt's readouts that later rows read.
+  void addPredictorContext(PrefillStep &step, const metal::MetalBuffer &readouts) const;
 
   [[nodiscard]] ops::StreamShape streamShape(const PrefillStep &step) const;
   // Stages a streamed table's rows, in a host step but where the tokens are there already.

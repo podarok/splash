@@ -1383,8 +1383,11 @@ bool ModelDescriptor::valid() const noexcept {
                capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
                capabilities.imageRowBreaks == vision.rowBreaks &&
                layout.hiddenSize == draft.hiddenSize &&
-               draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
-               draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
+               predictor.has_value() == (layout.predictorLayers != 0) &&
+               (predictor ? !draft.layers && !draft.targetLayerCount
+                          : draft.layers && draft.targetLayerCount &&
+                                draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
+                                draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers()) &&
                (!layout.draftChoosesMaskToken() ||
                 (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)) &&
                layout.kvLayout() == targetKvLayout &&
@@ -1600,7 +1603,31 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
 
 } // namespace
 
-ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
+// The runtime's draft steps keep their dimensions, but no layer, ring or context window.
+static ModelDescriptor withPredictor(ModelDescriptor model, const std::filesystem::path &predictor) {
+  auto *target = std::get_if<NemoChonkLayout>(&model.target);
+  if (!target || model.targetSource != TargetSource::Gguf)
+    throw std::invalid_argument("only a GGUF of Mistral 5 Nano drafts with its own predictor");
+  std::error_code error;
+  const uint64_t bytes = std::filesystem::file_size(predictor, error);
+  if (error) throw std::invalid_argument("cannot read the predictor " + predictor.string() + ": " + error.message());
+  *target = target->withPredictor();
+  constexpr std::array<uint32_t, 1> kAnyLayer{0};
+  model.draft = draftLayout(target->hiddenSize, target->vocabularySize, 1, 64, 10'000.0F, kAnyLayer, {},
+                            target->rmsEpsilon);
+  model.draft.layers = model.draft.targetLayerCount = 0;
+  ModelDescriptor result = makeModelDescriptor(std::move(model.name), *target, model.draft, model.vision,
+                                               model.targetSource, model.visionSource);
+  // Its cached states hold the predictor's K/V and the readout it reads.
+  const auto written = static_cast<int64_t>(std::filesystem::last_write_time(predictor).time_since_epoch().count());
+  result.sourceIdentity = weightDigest(model.sourceIdentity + "\nmtp predictor " + predictor.string() + " " +
+                                       std::to_string(bytes) + " " + std::to_string(written));
+  result.predictor = predictor;
+  return result;
+}
+
+ModelDescriptor inspectModelRoot(const std::filesystem::path &root,
+                                 const std::optional<std::filesystem::path> &predictor) {
   @autoreleasepool {
     std::string sourceIdentity;
     NSDictionary *record = readObject(root / "model.json", "resolved model", &sourceIdentity);
@@ -1609,11 +1636,12 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     const std::string targetFormat = requireString(record, @"target_format", "target format");
     const std::string visionFormat = requireString(record, @"vision_format", "vision format");
     NSDictionary *config = readObject(root / "config.json", "upstream model config");
-    if (!std::filesystem::exists(root / "draft"))
+    if (!predictor && !std::filesystem::exists(root / "draft"))
       throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
-    NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
+    NSDictionary *draft = predictor ? nil : readObject(root / "draft" / "config.json", "draft config");
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
     result.sourceIdentity = std::move(sourceIdentity);
+    if (predictor) result = withPredictor(std::move(result), *predictor);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
       // An adapted shared expert needs the dense SwiGLU path, which cannot run trellis projections.

@@ -178,6 +178,21 @@ static_assert(sizeof(DraftTreeParams) ==
                   12 + 4 * SPLASH_STOP_TOKENS + (32 + 4 * SPLASH_DRAFT_PROPOSAL_TOKENS) * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft tree parameters are the same size on both sides");
 
+// A draft that proposes a position at a time takes `position` of `positions` from logits of one row a lane; its tokens
+// are uint32 [positions + 1][lanes], the anchors first. The rest is of DraftTreeParams.
+struct DraftNextParams {
+  uint32_t position;
+  uint32_t positions;
+  uint32_t lanes;
+  uint32_t shards;
+  float softcap;
+  float temperature[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t noise[SPLASH_MAXIMUM_BATCH_WIDTH][2];
+};
+
+static_assert(sizeof(DraftNextParams) == 20 + 12 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "Draft position parameters are the same size on both sides");
+
 // Rows go to the anchors, then to the largest estimates of all trees.
 struct VerifyRowsParams {
   uint32_t lanes;

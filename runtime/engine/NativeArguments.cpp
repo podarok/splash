@@ -81,13 +81,15 @@ StreamedSetting parseStreamedSetting(std::string_view option, std::string_view v
   return result;
 }
 
-std::filesystem::path requireModelRoot(std::string_view argument) {
+// With the target's own `predictor` the root needs no draft.
+std::filesystem::path requireModelRoot(std::string_view argument, bool predictor) {
   std::error_code error;
   const std::filesystem::path root =
       std::filesystem::canonical(std::filesystem::path(argument), error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
   for (const char *role : {"target", "draft"}) {
+    if (predictor && role == std::string_view("draft")) continue;
     if (!std::filesystem::is_directory(root / role, error))
       throw ModelRootError(
           "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
@@ -97,9 +99,10 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
 
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
                                     const std::optional<std::filesystem::path> &loopAdapter,
-                                    uint32_t expertsPerToken) {
+                                    uint32_t expertsPerToken,
+                                    const std::optional<std::filesystem::path> &predictor) {
   try {
-    model::ModelDescriptor model = model::inspectModelRoot(root);
+    model::ModelDescriptor model = model::inspectModelRoot(root, predictor);
     if (expertsPerToken) model = model::withExpertsPerToken(std::move(model), expertsPerToken);
     return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
   } catch (const std::exception &error) {
@@ -119,6 +122,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   std::optional<std::filesystem::path> loopAdapter;
   // Zero for the model's own count.
   uint32_t expertsPerToken = 0;
+  std::optional<std::filesystem::path> predictor;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -188,6 +192,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--experts-per-token") {
       if (!parsePositive(value, expertsPerToken))
         throw UsageError("--experts-per-token requires a positive integer");
+    } else if (option == "--mtp-predictor") {
+      if (value.empty()) throw UsageError("--mtp-predictor requires a GGUF file");
+      predictor = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))
@@ -235,8 +242,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!resources.cacheRoot.empty() && resources.persistentCacheKey.empty())
     throw UsageError("--cache-dir requires --persistent-cache");
-  resources.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter, expertsPerToken);
+  resources.modelRoot = requireModelRoot(argv[2], predictor.has_value());
+  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter, expertsPerToken, predictor);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
   try {
     resources.model = model::servedFor(std::move(inspected), result.maxContext);

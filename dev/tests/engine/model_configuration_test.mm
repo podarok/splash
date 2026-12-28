@@ -2254,6 +2254,27 @@ void testNemoChonk(const std::filesystem::path &fixtures) {
   for (const uint32_t experts : {0u, 11u})
     rejects([&] { static_cast<void>(model::withExpertsPerToken(whole, experts)); }, "takes 1 to 10 experts a token",
             std::to_string(experts) + " experts a token were accepted");
+  // With its own predictor the root holds no draft, and the predictor's K/V and last readout are a lane's.
+  {
+    const test::TemporaryDirectory root("splash-predictor");
+    const std::filesystem::path predictor = root.path() / "mtp.gguf";
+    test::writeFile(predictor, std::string_view("GGUF"));
+    test::writeFile(root.path() / "config.json", gguf.config);
+    const auto drafting = [&](const SourceModel &source) {
+      test::writeFile(root.path() / "model.json", source.record);
+      return model::inspectModelRoot(root.path(), predictor);
+    };
+    const model::ModelDescriptor described = drafting(gguf);
+    const auto &target = std::get<model::NemoChonkLayout>(described.target);
+    require(described.valid() && target == model::NemoChonkLayout{}.withPredictor() && !described.draft.layers &&
+                !described.stateLayout.draft.ringBytes() && !described.stateLayout.draft.windowBytes() &&
+                described.stateLayout.target.auxiliaryBytes == 2 * target.hiddenSize &&
+                described.targetKvLayout.attentionLayers == 9 && described.sourceIdentity != whole.sourceIdentity &&
+                model::withExpertsPerToken(described, 6).valid(),
+            "a model with its own predictor made another descriptor");
+    rejects([&] { static_cast<void>(drafting(nested)); }, "only a GGUF of Mistral 5 Nano drafts with its own predictor",
+            "a predictor was accepted beside an MLX checkpoint");
+  }
   struct Refused final {
     const SourceModel &source;
     std::string_view from, to, error;

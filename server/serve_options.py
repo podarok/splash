@@ -416,6 +416,13 @@ def parse_experts_per_token(value):
     return _whole(value, 1, 10, "must be a number of experts from 1 to 10")
 
 
+def parse_mtp_predictor(value):
+    path = Path(os.path.expanduser(value)).absolute()
+    if not path.is_file():
+        raise argparse.ArgumentTypeError("must name a GGUF file")
+    return path
+
+
 def parse_reasoning_instruction(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must not be empty")
@@ -656,6 +663,20 @@ SERVE_OPTIONS = (
             "(default: all)",
         ),
         engine=EngineArgument("--experts-per-token"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--mtp-predictor",
+        "requests",
+        dict(
+            type=parse_mtp_predictor,
+            default=None,
+            metavar="FILE",
+            help="Mistral 5 Nano from a GGUF: the GGUF of its multi-token "
+            "prediction block, which then drafts in place of the DFlash2 draft; "
+            "the draft is not loaded (default: none)",
+        ),
+        engine=EngineArgument("--mtp-predictor"),
         needs="experts",
     ),
     ServeOption(
