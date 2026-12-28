@@ -2244,6 +2244,16 @@ void testNemoChonk(const std::filesystem::path &fixtures) {
                 described.stateLayout.target.layers == 32,
             "a config of Mistral 5 Nano made another descriptor: " + source->config.substr(0, 60));
   }
+  // Fewer experts a token leave the checks of its files and change what caches are named by.
+  const model::ModelDescriptor whole = inspect(gguf), fewer = model::withExpertsPerToken(whole, 6);
+  const auto &routed = std::get<model::NemoChonkLayout>(fewer.target);
+  require(routed.expertsPerToken == 6 && routed.moeBlockShape().expertsPerToken == 6 &&
+              routed.sizes.expertsPerToken == 10 && fewer.valid() && fewer.sourceIdentity != whole.sourceIdentity &&
+              model::withExpertsPerToken(whole, 10).sourceIdentity == whole.sourceIdentity,
+          "six experts a token made another descriptor");
+  for (const uint32_t experts : {0u, 11u})
+    rejects([&] { static_cast<void>(model::withExpertsPerToken(whole, experts)); }, "takes 1 to 10 experts a token",
+            std::to_string(experts) + " experts a token were accepted");
   struct Refused final {
     const SourceModel &source;
     std::string_view from, to, error;

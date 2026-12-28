@@ -116,6 +116,9 @@ inspectModelRoot(const std::filesystem::path &root);
 // `model` for a context of `contextTokens` (zero for auto), with YaRN past its native window.
 // Throws std::invalid_argument past the family's largest, or for a model already scaled.
 [[nodiscard]] ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens);
+// `model` with the best `experts` of the routed experts a token takes. Throws for a target other than Mistral 5 Nano,
+// or for more than its own.
+[[nodiscard]] ModelDescriptor withExpertsPerToken(ModelDescriptor model, uint32_t experts);
 // `model` with the loop in `adapter`. Throws for a target other than a Qwen4 or a loop Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 

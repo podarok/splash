@@ -96,9 +96,11 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
 }
 
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
-                                    const std::optional<std::filesystem::path> &loopAdapter) {
+                                    const std::optional<std::filesystem::path> &loopAdapter,
+                                    uint32_t expertsPerToken) {
   try {
     model::ModelDescriptor model = model::inspectModelRoot(root);
+    if (expertsPerToken) model = model::withExpertsPerToken(std::move(model), expertsPerToken);
     return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
@@ -115,6 +117,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  // Zero for the model's own count.
+  uint32_t expertsPerToken = 0;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -181,6 +185,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       resources.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--expert-file-cache") {
       resources.expertFileCache = isFirst("on", "off");
+    } else if (option == "--experts-per-token") {
+      if (!parsePositive(value, expertsPerToken))
+        throw UsageError("--experts-per-token requires a positive integer");
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))
@@ -229,7 +236,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (!resources.cacheRoot.empty() && resources.persistentCacheKey.empty())
     throw UsageError("--cache-dir requires --persistent-cache");
   resources.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
+  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter, expertsPerToken);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
   try {
     resources.model = model::servedFor(std::move(inspected), result.maxContext);

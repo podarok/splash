@@ -1412,6 +1412,20 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
   return model;
 }
 
+ModelDescriptor withExpertsPerToken(ModelDescriptor model, uint32_t experts) {
+  auto *target = std::get_if<NemoChonkLayout>(&model.target);
+  if (!target) throw std::invalid_argument("only Mistral 5 Nano runs with fewer experts a token");
+  const uint32_t most = target->sizes.expertsPerToken;
+  if (!experts || experts > most)
+    throw std::invalid_argument(std::string(target->family) + " takes 1 to " + std::to_string(most) +
+                                " experts a token");
+  if (experts == most) return model;
+  target->expertsPerToken = experts;
+  // Its cached states and measured step costs are those of this count.
+  model.sourceIdentity = weightDigest(model.sourceIdentity + "\nexperts per token " + std::to_string(experts));
+  return model;
+}
+
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);

@@ -50,7 +50,7 @@ void requireMetadata(const GgufFile &file, const NemoChonkLayout &layout) {
   if (metadata.floatValue(arch + ".ssm.decay_min")) check.mismatch("ssm.decay_min (expected none)");
   check.expect("hyper_connection.count", NemoChonkLayout::kStreams);
   check.expect("expert_count", layout.experts);
-  check.expect("expert_used_count", layout.expertsPerToken);
+  check.expect("expert_used_count", sizes.expertsPerToken);
   check.expect("expert_shared_count", 1);
   expectBlocks("expert_feed_forward_length", sizes.mixture, layout.expertIntermediateSize);
   check.expect("moe_latent_size", sizes.latentSize);

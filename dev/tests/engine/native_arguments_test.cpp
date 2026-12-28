@@ -386,6 +386,9 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
   for (const char *value : {"auto", "ON", "true", ""})
     refuses({"auto", "auto", "--expert-file-cache", value}, "--expert-file-cache requires on or off");
+  for (const char *count : {"0", "-1", "all", ""})
+    refuses({"auto", "auto", "--experts-per-token", count}, "--experts-per-token requires a positive integer");
+  refuses({"auto", "auto", "--experts-per-token", "6"}, "only Mistral 5 Nano runs with fewer experts a token");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

@@ -412,6 +412,10 @@ def parse_thinking_token_budget(value):
     return _whole(value, 0, math.inf, "must be a nonnegative integer")
 
 
+def parse_experts_per_token(value):
+    return _whole(value, 1, 10, "must be a number of experts from 1 to 10")
+
+
 def parse_reasoning_instruction(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must not be empty")
@@ -638,6 +642,20 @@ SERVE_OPTIONS = (
             "no page can take longer; see streamed experts",
         ),
         engine=EngineArgument("--expert-file-cache"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--experts-per-token",
+        "requests",
+        dict(
+            type=parse_experts_per_token,
+            default=None,
+            metavar="N",
+            help="Mistral 5 Nano: how many of its 10 routed experts a token "
+            "takes, the best first; fewer run faster and change the answers "
+            "(default: all)",
+        ),
+        engine=EngineArgument("--experts-per-token"),
         needs="experts",
     ),
     ServeOption(
