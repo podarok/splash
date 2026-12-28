@@ -1084,6 +1084,7 @@ def main_args(**overrides):
             "mtp_predictor": None,
             "mtp_adapter": None,
             "mtp_second_draft_at": None,
+            "draft_adapter": None,
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",

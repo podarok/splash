@@ -2281,6 +2281,13 @@ void testNemoChonk(const std::filesystem::path &fixtures) {
             "an adapter of the drafts changed the model");
     rejects([&] { static_cast<void>(model::withPredictorAdapter(whole, adapter)); },
             "corrects a model's own predictor alone", "an adapter was accepted without a predictor");
+    test::writeFile(adapter, test::adapterFile(test::randomAdapter({7}, 2, target.hiddenSize), 2,
+                                               target.vocabularySize, target.hiddenSize, model::kDFlashAdapter));
+    const model::ModelDescriptor corrected = model::withDraftAdapter(whole, adapter);
+    require(corrected.valid() && corrected.draftAdapter == adapter && corrected.sourceIdentity == whole.sourceIdentity,
+            "an adapter of a DFlash2 draft changed the model");
+    rejects([&] { static_cast<void>(model::withDraftAdapter(described, adapter)); },
+            "corrects a DFlash2 draft alone", "a draft adapter was accepted without a draft");
     rejects([&] { static_cast<void>(drafting(nested)); }, "only a GGUF of Mistral 5 Nano drafts with its own predictor",
             "a predictor was accepted beside an MLX checkpoint");
   }

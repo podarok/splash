@@ -2243,6 +2243,7 @@ struct Runtime::Impl {
       buffers.hidden[hidden] = d(static_cast<DecodeTensor>(
           static_cast<uint32_t>(DecodeTensor::DraftHidden0) + hidden));
     }
+    buffers.tokens = d(DecodeTensor::DraftInputTokens);
     buffers.normalized = d(DecodeTensor::DraftNormalized);
     buffers.dynamic = d(DecodeTensor::DraftDynamic);
     buffers.convolved = d(DecodeTensor::DraftConvolved);

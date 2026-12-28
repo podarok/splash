@@ -398,14 +398,6 @@ metal::MetalBuffer NemoChonkTarget::addPrefillEnd(PrefillStep &step) const {
   return output;
 }
 
-void addPredictorAdapter(metal::CommandGraph &graph, const PredictorAdapterWeights &adapter,
-                         const metal::MetalBuffer &input, const metal::MetalBuffer &tokens,
-                         const metal::MetalBuffer &output, uint32_t hidden, uint32_t rows) {
-  if (hidden % 256 || hidden > 4096) throw std::invalid_argument("no adapter kernel for a predictor's width");
-  graph.add("predictor_adapt", {input, tokens, adapter.behind, adapter.down, adapter.up, output},
-            PredictorAdaptParams{hidden, adapter.rank}, {rows, 1, 1}, {256, 1, 1});
-}
-
 void NemoChonkTarget::addMixerInput(PrefillStep &step, const ops::Projection &projection,
                                     const metal::MetalBuffer &packed) const {
   const ops::Linear &linear = this->linear(step);

@@ -98,6 +98,10 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
       },
       descriptor.target);
   result.draftBytes = descriptor.predictor ? 0 : draftImageBytes(root / "draft", descriptor.draft);
+  if (descriptor.draftAdapter)
+    result.draftBytes += adapterBytes(readPredictorAdapter(*descriptor.draftAdapter, descriptor.draft.vocabularySize,
+                                                           descriptor.draft.hiddenSize, kDFlashAdapter),
+                                      descriptor.draft.vocabularySize);
   result.loadedBytes += result.draftBytes;
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));

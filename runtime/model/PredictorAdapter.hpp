@@ -1,29 +1,52 @@
 #pragma once
 
-// A small trained correction of what a target's own predictor drafts behind some tokens, such as those of one language.
+// A small trained correction of what a target's own predictor, or a DFlash2 draft, drafts behind some tokens, such as
+// those of one language.
+
+#include "metal/CommandGraph.hpp"
+#include "metal/MetalBackend.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace splash::model {
 
-// A predictor's output x behind a token of `behind` reaches the head as x + |x| up^T tanh(down x / |x|), |x| its root
-// mean square; `down` and `up` are [rank][hidden].
+// What an adapter was trained on, as its file names it.
+inline constexpr std::string_view kPredictorAdapter = "mtp", kDFlashAdapter = "dflash";
+
+// A drafter's output x behind a token of `behind` reaches the head as x + |x| up^T tanh(down x / |x|), |x| its root
+// mean square; `down` and `up` are [rank][hidden]. A DFlash2 draft's block is behind its anchor.
 struct PredictorAdapter final {
   uint32_t rank = 0;
   std::vector<uint32_t> behind;
   std::vector<float> down, up;
 };
 
-// The line "# splash-mtp-adapter v1 vocab=V width=H rank=R behind=N", then little-endian N token ids (uint32) and the
-// floats of `down` and of `up`. Throws WeightStoreError for a file of another model or size, a token off the vocabulary
-// and a value that is not finite.
+// The line "# splash-DRAFTER-adapter v1 vocab=V width=H rank=R behind=N", then little-endian N token ids (uint32) and the
+// floats of `down` and of `up`. Throws WeightStoreError for a file of another drafter, model or size, a token off the
+// vocabulary and a value that is not finite.
 [[nodiscard]] PredictorAdapter readPredictorAdapter(const std::filesystem::path &path, uint32_t vocabulary,
-                                                    uint32_t hidden);
+                                                    uint32_t hidden, std::string_view drafter = kPredictorAdapter);
+
+// PredictorAdapter's: a byte a token, set for those it acts behind, and two float32 [rank][hidden].
+struct PredictorAdapterWeights final {
+  metal::MetalBuffer behind, down, up;
+  uint32_t rank = 0;
+};
+[[nodiscard]] uint64_t adapterBytes(const PredictorAdapter &adapter, uint32_t vocabulary);
+[[nodiscard]] PredictorAdapterWeights loadAdapter(metal::MetalBackend &backend, const PredictorAdapter &adapter,
+                                                  uint32_t vocabulary);
+
+// Writes a drafter's outputs, bf16 [rows][hidden], as the head reads them; each of `tokens` is the one that
+// `rowsAToken` rows in turn are behind.
+void addPredictorAdapter(metal::CommandGraph &graph, const PredictorAdapterWeights &adapter,
+                         const metal::MetalBuffer &input, const metal::MetalBuffer &tokens,
+                         const metal::MetalBuffer &output, uint32_t hidden, uint32_t rows, uint32_t rowsAToken = 1);
 
 // What the target made of the drafts, those the adapter corrected apart from the others.
 struct DraftAdapterStats final {

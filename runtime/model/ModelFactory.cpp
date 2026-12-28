@@ -142,6 +142,15 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
   if (draft) result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
   else result.draft.layout = result.descriptor.draft;
+  if (result.descriptor.draftAdapter) {
+    const DFlashDraftLayout &layout = result.draft.layout;
+    const uint64_t baseline = backend.memoryStats().allocatedBytes;
+    result.draft.adapter = loadAdapter(backend,
+                                       readPredictorAdapter(*result.descriptor.draftAdapter, layout.vocabularySize,
+                                                            layout.hiddenSize, kDFlashAdapter),
+                                       layout.vocabularySize);
+    result.draft.actualAllocatedBytes += metal::allocationDelta(baseline, backend.memoryStats().allocatedBytes);
+  }
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

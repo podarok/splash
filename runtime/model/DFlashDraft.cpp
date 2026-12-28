@@ -326,25 +326,40 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   const ops::Linear &target = operators_.decodeLinear();
   ops::PreparedInput prepared = ops::Normalization::addRms(
       graph, buffers.normalized, weights_.finalNorm, buffers.finalHidden, layout.hiddenSize, rows, scratch,
-      target.plan(vocabularies_.front().head, rows).input());
+      weights_.adapter ? ops::LinearInput::Plain : target.plan(vocabularies_.front().head, rows).input());
+  // An adapter's correction reaches the head alone: the selector reads the rows as they were.
+  metal::MetalBuffer read = buffers.finalHidden;
+  if (weights_.adapter) {
+    read = buffers.normalized;
+    prepared = {};
+    const uint64_t rowBytes = uint64_t{layout.hiddenSize} * kBFloat16Bytes, blockBytes = proposals * rowBytes;
+    for (uint32_t place = 0; place < lanes; ++place)
+      addPredictorAdapter(
+          graph, *weights_.adapter, backend_.view(buffers.finalHidden, place * blockBytes, blockBytes),
+          backend_.view(buffers.tokens, uint64_t{step.order[place]} * queryRows * sizeof(uint32_t), sizeof(uint32_t)),
+          backend_.view(read, place * blockBytes, blockBytes), layout.hiddenSize, proposals, proposals);
+  }
   // The softcap waits for the selector's edges (addSelection).
   uint64_t first = 0;
   for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {
     const uint64_t floats = logitFloats(step, index);
     const ops::Projection &head = vocabularies_[index].head;
     prepared = target.add(graph,
-                          {.input = buffers.finalHidden,
+                          {.input = read,
                            .output = backend_.view(buffers.logits, first * sizeof(float), floats * sizeof(float)),
                            .scratch = scratch, .prepared = prepared},
                           head, target.plan(head, step.holding[index] * proposals));
     first += floats;
     // The first block holds every lane's rows, so a table it prepares holds every later block's.
-    if (!index)
+    if (!index && !weights_.adapter)
       prepared = linear.add(graph,
                             {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
                              .prepared = prepared},
                             weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
   }
+  if (weights_.adapter)
+    linear.add(graph, {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch},
+               weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
 }
 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {

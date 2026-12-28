@@ -23,9 +23,10 @@ static_assert(sizeof(PredictorCommitParams) == 8, "Predictor commit parameters a
 
 #define SPLASH_PREDICTOR_ADAPTER_MOST_RANK 256u
 
-// A multiple of 256 values a row, at most 4096.
+// A multiple of 256 values a row, at most 4096; `rowsAToken` rows in turn are behind one token.
 struct PredictorAdaptParams {
   uint32_t hidden;
   uint32_t rank;
+  uint32_t rowsAToken;
 };
-static_assert(sizeof(PredictorAdaptParams) == 8, "Predictor adapter parameters are 8 bytes on both sides");
+static_assert(sizeof(PredictorAdaptParams) == 12, "Predictor adapter parameters are 12 bytes on both sides");

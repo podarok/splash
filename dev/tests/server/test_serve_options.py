@@ -217,6 +217,13 @@ OPTIONS = {
             [f"--mtp-adapter={__file__}"],
         ],
     ),
+    "--draft-adapter": (
+        [([f"--draft-adapter={__file__}"], Path(__file__))],
+        [
+            ["--draft-adapter=/no/such.adapter"],
+            [PREDICTOR, f"--draft-adapter={__file__}"],
+        ],
+    ),
     "--mtp-second-draft-at": (
         [
             ([PREDICTOR, f"--mtp-second-draft-at={percent}"], percent)

@@ -39,6 +39,9 @@ void files() {
   rejects([&] { read(adapter, 257); }, "the rank is not", "an adapter past the largest rank was accepted");
   rejects([&] { static_cast<void>(splash::model::readPredictorAdapter(path, kVocabulary, 2 * kHidden)); },
           "does not start with", "an adapter of another width was accepted");
+  rejects([&] { static_cast<void>(splash::model::readPredictorAdapter(path, kVocabulary, kHidden,
+                                                                      splash::model::kDFlashAdapter)); },
+          "does not start with", "an adapter of another drafter was accepted");
   PredictorAdapter bad = adapter;
   bad.behind[1] = kVocabulary;
   rejects([&] { read(bad); }, "off the vocabulary", "an adapter's token off the vocabulary was accepted");

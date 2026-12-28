@@ -6,19 +6,21 @@
 #include <charconv>
 #include <cmath>
 #include <fstream>
-#include <string_view>
+#include <stdexcept>
 
 namespace splash::model {
 
-PredictorAdapter readPredictorAdapter(const std::filesystem::path &path, uint32_t vocabulary, uint32_t hidden) {
+PredictorAdapter readPredictorAdapter(const std::filesystem::path &path, uint32_t vocabulary, uint32_t hidden,
+                                      std::string_view drafter) {
+  const std::string kind = std::string(drafter) + "-adapter";
   const auto refuse = [&](const std::string &cause) {
-    throw WeightStoreError("the mtp-adapter " + path.string() + ": " + cause);
+    throw WeightStoreError("the " + kind + " " + path.string() + ": " + cause);
   };
   std::ifstream file(path, std::ios::binary);
   if (!file) refuse("cannot be opened");
   std::string header;
   std::getline(file, header);
-  const std::string start = "# splash-mtp-adapter v1 vocab=" + std::to_string(vocabulary) +
+  const std::string start = "# splash-" + kind + " v1 vocab=" + std::to_string(vocabulary) +
                             " width=" + std::to_string(hidden) + " rank=";
   if (!header.starts_with(start)) refuse("the header does not start with \"" + start + "\"");
   uint32_t rank = 0, behind = 0;
@@ -48,6 +50,35 @@ PredictorAdapter readPredictorAdapter(const std::filesystem::path &path, uint32_
   if (!std::ranges::all_of(result.down, finite) || !std::ranges::all_of(result.up, finite))
     refuse("holds a value that is not finite");
   return result;
+}
+
+uint64_t adapterBytes(const PredictorAdapter &adapter, uint32_t vocabulary) {
+  return vocabulary + (adapter.down.size() + adapter.up.size()) * sizeof(float);
+}
+
+PredictorAdapterWeights loadAdapter(metal::MetalBackend &backend, const PredictorAdapter &adapter,
+                                    uint32_t vocabulary) {
+  const uint64_t matrix = adapter.down.size() * sizeof(float);
+  // The matrices first, whose floats need their alignment.
+  const metal::MetalBuffer buffer =
+      backend.allocateBuffer(adapterBytes(adapter, vocabulary), metal::BufferStorage::Shared, "draft adapter");
+  PredictorAdapterWeights loaded{backend.view(buffer, 2 * matrix, vocabulary), backend.view(buffer, 0, matrix),
+                                 backend.view(buffer, matrix, matrix), adapter.rank};
+  std::ranges::copy(adapter.down, static_cast<float *>(loaded.down.contents()));
+  std::ranges::copy(adapter.up, static_cast<float *>(loaded.up.contents()));
+  auto *const behind = static_cast<uint8_t *>(loaded.behind.contents());
+  std::fill_n(behind, vocabulary, uint8_t{0});
+  for (const uint32_t token : adapter.behind) behind[token] = 1;
+  return loaded;
+}
+
+void addPredictorAdapter(metal::CommandGraph &graph, const PredictorAdapterWeights &adapter,
+                         const metal::MetalBuffer &input, const metal::MetalBuffer &tokens,
+                         const metal::MetalBuffer &output, uint32_t hidden, uint32_t rows, uint32_t rowsAToken) {
+  if (hidden % 256 || hidden > 4096 || !rowsAToken)
+    throw std::invalid_argument("no adapter kernel for a drafter's width");
+  graph.add("predictor_adapt", {input, tokens, adapter.behind, adapter.down, adapter.up, output},
+            PredictorAdaptParams{hidden, adapter.rank, rowsAToken}, {rows, 1, 1}, {256, 1, 1});
 }
 
 } // namespace splash::model

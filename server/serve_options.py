@@ -712,6 +712,19 @@ SERVE_OPTIONS = (
         needs="experts",
     ),
     ServeOption(
+        "--draft-adapter",
+        "requests",
+        dict(
+            type=parse_mtp_file,
+            default=None,
+            metavar="FILE",
+            help="a small trained correction of the block a DFlash2 draft "
+            "proposes behind the tokens the file names, such as those of one "
+            "language; the target still chooses every token (default: none)",
+        ),
+        engine=EngineArgument("--draft-adapter"),
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(
@@ -1278,6 +1291,8 @@ def check_serve_arguments(parser, args):
             and args.mtp_predictor is None
         ):
             parser.error(f"{option.flag} needs --mtp-predictor")
+    if args.draft_adapter is not None and args.mtp_predictor is not None:
+        parser.error("--draft-adapter corrects the draft --mtp-predictor replaces")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

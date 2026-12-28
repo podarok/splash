@@ -1,6 +1,7 @@
 // A draft's head and selection (DFlashDraft::addHead, addSelection): a lane's tree is that of a step of the lane alone,
 // whatever runs beside it: draft-head METALLIB.
 #include "MoeFixture.hpp"
+#include "PredictorAdapterFile.hpp"
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
 #include "metal/CommandGraph.hpp"
@@ -101,6 +102,9 @@ Proposals run(MetalBackend &backend, const ops::ExecutionPlans &plans, const Dra
   hidden.resize(uint64_t{rows} * kWidth);
   model::DFlashDecodeBuffers buffers;
   buffers.hidden[0] = bfloatBuffer(backend, hidden, "draft hidden");
+  buffers.tokens = zeros(backend, uint64_t{count} * kQueryRows * 4, "draft tokens");
+  for (uint32_t lane = 0; lane < count; ++lane)
+    static_cast<uint32_t *>(buffers.tokens.contents())[lane * kQueryRows] = lanes[lane].tokens.back();
   buffers.normalized = zeros(backend, uint64_t{rows} * kWidth * 2, "draft normalized");
   buffers.finalHidden = zeros(backend, uint64_t{rows} * kWidth * 2, "draft final hidden");
   buffers.logits = zeros(backend, uint64_t{rows} * kVocabulary * 4, "draft logits");
@@ -287,6 +291,25 @@ void lanesProposeFromTheirOwnVocabularies(MetalBackend &backend, const ops::Exec
   }
 }
 
+// An adapter moves the scores of the lanes whose anchors are its tokens, wherever they stand in the head, and no others.
+void anAdapterCorrectsItsLanesAlone(MetalBackend &backend, const ops::ExecutionPlans &plans, const Draft &draft) {
+  Draft adapted(backend);
+  adapted.weights.adapter =
+      model::loadAdapter(backend, test::randomAdapter({6, kWholeText + 2}, 8, kWidth), kVocabulary);
+  const std::vector<Lane> lanes{laneOf(0), laneOf(1), laneOf(2, kWholeText), laneOf(3, kWholeText)};
+  const Proposals plain = run(backend, plans, draft, lanes), step = run(backend, plans, adapted, lanes);
+  for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
+    const float *before = plain.of<float>(plain.buffers.unary, lane, kRanked),
+                *after = step.of<float>(step.buffers.unary, lane, kRanked);
+    float moved = 0.0F;
+    for (uint32_t cell = 0; cell < kRanked; ++cell)
+      moved = std::max(moved, std::abs(after[cell] - before[cell]) / std::abs(before[0]));
+    require((lane == 1 || lane == 2) ? moved > 0.01F : moved <= kTileRounding,
+            "an adapter moves the scores of lane " + std::to_string(lane) + " by " + std::to_string(moved));
+  }
+  requireAsAlone(backend, plans, adapted, lanes);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -297,6 +320,7 @@ int main(int argc, char **argv) {
     const Draft draft(backend);
     lanesProposeAsAlone(backend, plans, draft);
     lanesProposeFromTheirOwnVocabularies(backend, plans, draft);
+    anAdapterCorrectsItsLanesAlone(backend, plans, draft);
     std::cout << "draft head: PASS, a wide step's scores within " << largestRounding << " of a lane's alone\n";
     return 0;
   } catch (const std::exception &error) {

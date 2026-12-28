@@ -1438,6 +1438,13 @@ ModelDescriptor withPredictorAdapter(ModelDescriptor model, const std::filesyste
   return model;
 }
 
+ModelDescriptor withDraftAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
+  if (!model.draft.layers) throw std::invalid_argument("a draft adapter corrects a DFlash2 draft alone");
+  static_cast<void>(readPredictorAdapter(adapter, model.draft.vocabularySize, model.draft.hiddenSize, kDFlashAdapter));
+  model.draftAdapter = adapter;
+  return model;
+}
+
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);

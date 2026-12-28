@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Model.hpp"
+#include "PredictorAdapter.hpp"
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
 #include "metal/abi/DraftAttention.h"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <array>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -129,6 +131,8 @@ struct DraftAttentionHeads final {
 
 struct DFlashDecodeBuffers final {
   ops::LinearScratch linearScratch{};
+  // Each lane's block of tokens, its anchor first.
+  metal::MetalBuffer tokens;
   std::array<metal::MetalBuffer, 2> hidden;
   metal::MetalBuffer normalized;
   metal::MetalBuffer dynamic;
@@ -219,6 +223,7 @@ struct DFlashDraftWeights final {
   metal::MetalBuffer successorCodebook;
   // The mask token's BF16 embedding, or none.
   metal::MetalBuffer maskEmbedding;
+  std::optional<PredictorAdapterWeights> adapter;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
 };

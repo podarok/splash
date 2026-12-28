@@ -14,12 +14,6 @@
 
 namespace splash::model {
 
-// Writes the predictor's outputs, bf16 [rows][hidden], as the head reads them (PredictorAdapter); `tokens` are those
-// their rows read.
-void addPredictorAdapter(metal::CommandGraph &graph, const PredictorAdapterWeights &adapter,
-                         const metal::MetalBuffer &input, const metal::MetalBuffer &tokens,
-                         const metal::MetalBuffer &output, uint32_t hidden, uint32_t rows);
-
 class NemoChonkTarget final : public QwenTarget {
 public:
   NemoChonkTarget(const NemoChonkWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,

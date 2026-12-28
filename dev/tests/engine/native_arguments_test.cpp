@@ -392,6 +392,9 @@ void testRefusals() {
   refuses({"auto", "auto", "--mtp-predictor", ""}, "--mtp-predictor requires a GGUF file");
   refuses({"auto", "auto", "--mtp-adapter", ""}, "--mtp-adapter requires a file");
   refuses({"auto", "auto", "--mtp-adapter", "uk.adapter"}, "--mtp-adapter requires --mtp-predictor");
+  refuses({"auto", "auto", "--draft-adapter", ""}, "--draft-adapter requires a file");
+  refuses({"auto", "auto", "--draft-adapter", "uk.adapter", "--mtp-predictor", "mtp.gguf"},
+          "--draft-adapter corrects the draft that --mtp-predictor replaces");
   for (const char *percent : {"0", "78", "-5", "sixty", ""})
     refuses({"auto", "auto", "--mtp-second-draft-at", percent}, "--mtp-second-draft-at requires a percent from 1 to 77");
   refuses({"auto", "auto", "--mtp-second-draft-at", "77"}, "--mtp-second-draft-at requires --mtp-predictor");

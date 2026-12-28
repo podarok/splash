@@ -43,8 +43,8 @@ kernel void predictor_commit_readouts(device const bfloat *readouts [[buffer(0)]
   splash_lane_buffer<bfloat>(states, lane)[column] = readouts[ulong(row) * p.hidden + column];
 }
 
-// PredictorAdapter's correction of the rows that read a token of `behind` (a byte a token); it copies the others. A
-// group a row, of 256 threads.
+// PredictorAdapter's correction of the rows behind a token of `behind` (a byte a token); it copies the others. A group a
+// row, of 256 threads.
 kernel void predictor_adapt(device const bfloat *input [[buffer(0)]],
                             device const uint *tokens [[buffer(1)]],
                             device const uchar *behind [[buffer(2)]],
@@ -66,7 +66,7 @@ kernel void predictor_adapt(device const bfloat *input [[buffer(0)]],
   const uint span = p.hidden / Threads, first = thread_index * span;
   device const bfloat *in = input + ulong(row) * p.hidden + first;
   device bfloat *out = output + ulong(row) * p.hidden + first;
-  if (!behind[tokens[row]]) {
+  if (!behind[tokens[row / p.rowsAToken]]) {
     for (uint i = 0; i < span; ++i)
       out[i] = in[i];
     return;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <random>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -24,8 +25,8 @@ inline model::PredictorAdapter randomAdapter(std::vector<uint32_t> behind, uint3
 
 // `rank` is the header's.
 inline std::string adapterFile(const model::PredictorAdapter &adapter, uint32_t rank, uint32_t vocabulary,
-                               uint32_t hidden) {
-  std::string bytes = "# splash-mtp-adapter v1 vocab=" + std::to_string(vocabulary) +
+                               uint32_t hidden, std::string_view drafter = model::kPredictorAdapter) {
+  std::string bytes = "# splash-" + std::string(drafter) + "-adapter v1 vocab=" + std::to_string(vocabulary) +
                       " width=" + std::to_string(hidden) + " rank=" + std::to_string(rank) +
                       " behind=" + std::to_string(adapter.behind.size()) + "\n";
   const auto put = [&](const auto &values) {

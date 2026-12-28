@@ -103,7 +103,7 @@ struct ModelChanges final {
   std::optional<std::filesystem::path> loopAdapter;
   // Zero for the model's own count.
   uint32_t expertsPerToken = 0;
-  std::optional<std::filesystem::path> predictor, predictorAdapter;
+  std::optional<std::filesystem::path> predictor, predictorAdapter, draftAdapter;
   std::optional<double> secondDraftAt;
 };
 
@@ -113,6 +113,7 @@ model::ModelDescriptor inspectModel(const std::filesystem::path &root, const Mod
     if (changes.expertsPerToken) model = model::withExpertsPerToken(std::move(model), changes.expertsPerToken);
     model.secondDraftAt = changes.secondDraftAt;
     if (changes.predictorAdapter) model = model::withPredictorAdapter(std::move(model), *changes.predictorAdapter);
+    if (changes.draftAdapter) model = model::withDraftAdapter(std::move(model), *changes.draftAdapter);
     return changes.loopAdapter ? model::withLoopAdapter(std::move(model), *changes.loopAdapter) : model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
@@ -204,6 +205,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--mtp-adapter") {
       if (value.empty()) throw UsageError("--mtp-adapter requires a file");
       changes.predictorAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--draft-adapter") {
+      if (value.empty()) throw UsageError("--draft-adapter requires a file");
+      changes.draftAdapter = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--mtp-second-draft-at") {
       // From a third token's share on, no share would draft two.
       uint32_t percent = 0;
@@ -259,6 +263,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-dir requires --persistent-cache");
   if (changes.predictorAdapter && !changes.predictor)
     throw UsageError("--mtp-adapter requires --mtp-predictor");
+  if (changes.draftAdapter && changes.predictor)
+    throw UsageError("--draft-adapter corrects the draft that --mtp-predictor replaces");
   if (changes.secondDraftAt && !changes.predictor)
     throw UsageError("--mtp-second-draft-at requires --mtp-predictor");
   resources.modelRoot = requireModelRoot(argv[2], changes.predictor.has_value());

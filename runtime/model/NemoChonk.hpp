@@ -3,6 +3,7 @@
 // NemoChonk (Mistral 5 Nano): layout, weights and target factory. A layer is a block: a mixer, a gated delta
 // product or attention over selected tokens, then a mixture, a dense FFN or nothing. The residual is three streams.
 
+#include "PredictorAdapter.hpp"
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
@@ -241,11 +242,6 @@ struct NemoChonkLayerWeights final {
   metal::MetalBuffer ffnWrite;
   std::optional<NemoChonkFfnWeights> ffn;
   std::optional<NemoChonkMixtureWeights> mixture;
-};
-// PredictorAdapter's: a byte a token, set for those it acts behind, and two float32 [rank][hidden].
-struct PredictorAdapterWeights final {
-  metal::MetalBuffer behind, down, up;
-  uint32_t rank = 0;
 };
 // What the predictor's block has beside a layer's: its rows are input([norm(embedding), norm(readout before)]), and its
 // output passes a norm of its own before the target's head.
