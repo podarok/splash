@@ -32,6 +32,36 @@ void requireWorkspace(const DraftSelectorBuffers &buffers, uint32_t positions) {
   requireBytes(buffers.unary, workspace.unaryBytes, "draft candidate score");
 }
 
+void requireTrees(const DraftSelectorBuffers &buffers, std::span<const DraftTreeLane> lanes, uint32_t positions,
+                  float softcap) {
+  requireLanes(lanes, positions);
+  if (!(softcap >= 0.0F && std::isfinite(softcap)))
+    throw std::invalid_argument("invalid draft selector softcap");
+  for (const DraftTreeLane &l : lanes) {
+    if (l.depth >= SPLASH_TARGET_VERIFY_ROWS || l.chain > SPLASH_TREE_CHAIN_TOKENS ||
+        l.children > SPLASH_TREE_CHILDREN)
+      throw std::invalid_argument("invalid draft tree lane");
+    if (!std::isfinite(l.calibration.slope) ||
+        !std::ranges::all_of(l.calibration.intercepts, [](float value) { return std::isfinite(value); }))
+      throw std::invalid_argument("invalid draft tree calibration");
+    if (!(l.temperature >= 0.0F && std::isfinite(l.temperature)))
+      throw std::invalid_argument("invalid draft tree temperature");
+  }
+  const uint32_t count = static_cast<uint32_t>(lanes.size());
+  const uint64_t treeRows = uint64_t{count} * SPLASH_TARGET_VERIFY_ROWS;
+  requireWorkspace(buffers, count * positions);
+  requireBytes(buffers.chainTokens, uint64_t{count} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t),
+               "draft tree chain token");
+  requireBytes(buffers.chainRates,
+               uint64_t{count} * SPLASH_TREE_CHAIN_TOKENS * SPLASH_TREE_AGREEMENTS * sizeof(float),
+               "draft tree chain rate");
+  requireBytes(buffers.treeTokens, treeRows * sizeof(uint32_t), "draft tree token");
+  requireBytes(buffers.trees, treeRows * sizeof(TreeRow), "draft tree row");
+  requireBytes(buffers.treeScores, treeRows * 2 * sizeof(float), "draft tree score");
+  requireBytes(buffers.treeSizes, uint64_t{count} * sizeof(uint32_t), "draft tree size");
+  requireBytes(buffers.treeCaps, treeRows * sizeof(float), "draft tree cap");
+}
+
 // Low word first.
 void writeNoise(uint32_t (&words)[2], uint64_t noise) {
   words[0] = static_cast<uint32_t>(noise);
@@ -95,7 +125,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
                         const DraftCodebooks &codebooks, const DraftLogits &logits,
                         std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap,
                         uint32_t positions) const {
-  requireLanes(lanes, positions);
+  // Before the first dispatch, as a refused request leaves the graph as it was.
+  requireTrees(buffers, lanes, positions, softcap);
   const uint32_t count = static_cast<uint32_t>(lanes.size());
   const uint64_t codebook = uint64_t{vocabulary_} * SPLASH_DRAFT_SELECTOR_RANK * 2;
   requireBytes(buffers.selectorHidden, uint64_t{count} * positions * SPLASH_DRAFT_SELECTOR_RANK * 2,
@@ -181,9 +212,7 @@ void DraftSelector::addTop(metal::CommandGraph &graph, const DraftSelectorBuffer
 
 void DraftSelector::addTree(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
                             std::span<const DraftTreeLane> lanes, uint32_t positions, float softcap) const {
-  requireLanes(lanes, positions);
-  if (!(softcap >= 0.0F && std::isfinite(softcap)))
-    throw std::invalid_argument("invalid draft selector softcap");
+  requireTrees(buffers, lanes, positions, softcap);
   const uint32_t count = static_cast<uint32_t>(lanes.size());
   DraftTreeParams tree{};
   tree.lanes = count;
@@ -192,14 +221,6 @@ void DraftSelector::addTree(metal::CommandGraph &graph, const DraftSelectorBuffe
   std::ranges::copy(stopTokens_.ids, tree.stop_tokens);
   for (uint32_t lane = 0; lane < count; ++lane) {
     const DraftTreeLane &l = lanes[lane];
-    if (l.depth >= SPLASH_TARGET_VERIFY_ROWS || l.chain > SPLASH_TREE_CHAIN_TOKENS ||
-        l.children > SPLASH_TREE_CHILDREN)
-      throw std::invalid_argument("invalid draft tree lane");
-    if (!std::isfinite(l.calibration.slope) ||
-        !std::ranges::all_of(l.calibration.intercepts, [](float value) { return std::isfinite(value); }))
-      throw std::invalid_argument("invalid draft tree calibration");
-    if (!(l.temperature >= 0.0F && std::isfinite(l.temperature)))
-      throw std::invalid_argument("invalid draft tree temperature");
     tree.anchor[lane] = l.anchor;
     tree.depth[lane] = l.depth;
     tree.chain[lane] = l.chain;
@@ -209,18 +230,6 @@ void DraftSelector::addTree(metal::CommandGraph &graph, const DraftSelectorBuffe
     tree.temperature[lane] = l.temperature;
     writeNoise(tree.noise[lane], l.noise);
   }
-  const uint64_t treeRows = uint64_t{count} * SPLASH_TARGET_VERIFY_ROWS;
-  requireWorkspace(buffers, count * positions);
-  requireBytes(buffers.chainTokens, uint64_t{count} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t),
-               "draft tree chain token");
-  requireBytes(buffers.chainRates,
-               uint64_t{count} * SPLASH_TREE_CHAIN_TOKENS * SPLASH_TREE_AGREEMENTS * sizeof(float),
-               "draft tree chain rate");
-  requireBytes(buffers.treeTokens, treeRows * sizeof(uint32_t), "draft tree token");
-  requireBytes(buffers.trees, treeRows * sizeof(TreeRow), "draft tree row");
-  requireBytes(buffers.treeScores, treeRows * 2 * sizeof(float), "draft tree score");
-  requireBytes(buffers.treeSizes, uint64_t{count} * sizeof(uint32_t), "draft tree size");
-  requireBytes(buffers.treeCaps, treeRows * sizeof(float), "draft tree cap");
   // One thread a position and predecessor; the group's first thread then grows the tree with its whole simdgroup.
   graph.add("draft_select_tree",
             {buffers.candidates, buffers.unary, buffers.partialValues, buffers.chainTokens, buffers.chainRates,
