@@ -1,5 +1,6 @@
 #include "engine/NativeArguments.hpp"
 #include "Supervision.hpp"
+#include "model/PredictorDepth.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -103,12 +104,14 @@ struct ModelChanges final {
   // Zero for the model's own count.
   uint32_t expertsPerToken = 0;
   std::optional<std::filesystem::path> predictor, predictorAdapter;
+  std::optional<double> secondDraftAt;
 };
 
 model::ModelDescriptor inspectModel(const std::filesystem::path &root, const ModelChanges &changes) {
   try {
     model::ModelDescriptor model = model::inspectModelRoot(root, changes.predictor);
     if (changes.expertsPerToken) model = model::withExpertsPerToken(std::move(model), changes.expertsPerToken);
+    model.secondDraftAt = changes.secondDraftAt;
     if (changes.predictorAdapter) model = model::withPredictorAdapter(std::move(model), *changes.predictorAdapter);
     return changes.loopAdapter ? model::withLoopAdapter(std::move(model), *changes.loopAdapter) : model;
   } catch (const std::exception &error) {
@@ -201,6 +204,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--mtp-adapter") {
       if (value.empty()) throw UsageError("--mtp-adapter requires a file");
       changes.predictorAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--mtp-second-draft-at") {
+      // From a third token's share on, no share would draft two.
+      uint32_t percent = 0;
+      if (!parsePositive(value, percent) || percent >= 100 * model::PredictorDepth::kThirdAt)
+        throw UsageError("--mtp-second-draft-at requires a percent from 1 to 77");
+      changes.secondDraftAt = percent / 100.0;
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))
@@ -250,6 +259,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-dir requires --persistent-cache");
   if (changes.predictorAdapter && !changes.predictor)
     throw UsageError("--mtp-adapter requires --mtp-predictor");
+  if (changes.secondDraftAt && !changes.predictor)
+    throw UsageError("--mtp-second-draft-at requires --mtp-predictor");
   resources.modelRoot = requireModelRoot(argv[2], changes.predictor.has_value());
   model::ModelDescriptor inspected = inspectModel(resources.modelRoot, changes);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);

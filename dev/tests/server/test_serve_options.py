@@ -217,6 +217,19 @@ OPTIONS = {
             [f"--mtp-adapter={__file__}"],
         ],
     ),
+    "--mtp-second-draft-at": (
+        [
+            ([PREDICTOR, f"--mtp-second-draft-at={percent}"], percent)
+            for percent in (1, 60, 77)
+        ],
+        [
+            *(
+                [PREDICTOR, f"--mtp-second-draft-at={percent}"]
+                for percent in ("", "0", "78", "sixty")
+            ),
+            ["--mtp-second-draft-at=60"],
+        ],
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

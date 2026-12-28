@@ -83,6 +83,8 @@ struct ModelDescriptor final {
   std::optional<std::filesystem::path> predictor;
   // A correction of what that predictor drafts (PredictorAdapter). It changes no state and no token of the target's.
   std::optional<std::filesystem::path> predictorAdapter;
+  // The share of accepted drafts from which one lane drafts a second token with it; none for the measured one.
+  std::optional<double> secondDraftAt;
   std::optional<LoraAdapterLayout> lora;
 
   [[nodiscard]] bool hasVision() const noexcept {

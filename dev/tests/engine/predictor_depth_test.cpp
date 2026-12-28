@@ -47,6 +47,18 @@ void depthsFollowTheShare() {
           "a lane drafts more than it can take");
 }
 
+// --mtp-second-draft-at moves the second token's share of one lane alone, and never the third's.
+void theSecondDraftHasItsBound() {
+  PredictorDepth fresh, sure; // shares 0.70 and near 1
+  learn(sure, {7, 8, 9, 10}, 40);
+  const auto next = [](PredictorDepth depth, uint32_t lanes, double secondAt) {
+    return depth.next({.lanes = lanes, .streamedExperts = true, .longContext = true, .secondAt = secondAt});
+  };
+  require(next(fresh, 1, 0.70) == 2 && next(fresh, 1, 0.71) == 1 && next(sure, 1, 0.77) == 3,
+          "one lane's second token does not follow the share given");
+  require(next(fresh, 2, 0.01) == 1 && next(sure, 2, 0.77) == 3, "the bound of one lane moved two lanes'");
+}
+
 // The first token that is not the target's ends what is judged, and a token no row reached is not.
 void sharesCountWhatWasJudged() {
   const auto after = [](const std::vector<uint32_t> &selected) {
@@ -78,6 +90,7 @@ void rejectionsPause() {
 int main() {
   try {
     depthsFollowTheShare();
+    theSecondDraftHasItsBound();
     sharesCountWhatWasJudged();
     rejectionsPause();
     std::cout << "predictor depth: PASS\n";

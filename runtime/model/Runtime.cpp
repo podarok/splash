@@ -3769,7 +3769,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
                                     : entry.predictorDepth.next({.lanes = width,
                                                                  .streamedExperts = impl_->model.expertStore() != nullptr,
                                                                  .longContext = impl_->longContext(item.logicalPosition),
-                                                                 .most = depths[lane]}));
+                                                                 .most = depths[lane],
+                                                                 .secondAt = impl_->model.descriptor.secondDraftAt}));
     // A forced chain grows no tree beside it.
     holds[lane] = 1 + (proposals[lane].forced ? proposals[lane].chain() : depths[lane]);
     requests[lane] = &entry;

@@ -416,6 +416,10 @@ def parse_experts_per_token(value):
     return _whole(value, 1, 10, "must be a number of experts from 1 to 10")
 
 
+def parse_mtp_second_draft_at(value):
+    return _whole(value, 1, 77, "must be a percent from 1 to 77")
+
+
 def parse_mtp_file(value):
     path = Path(os.path.expanduser(value)).absolute()
     if not path.is_file():
@@ -691,6 +695,20 @@ SERVE_OPTIONS = (
             "the target still chooses every token (default: none)",
         ),
         engine=EngineArgument("--mtp-adapter"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--mtp-second-draft-at",
+        "requests",
+        dict(
+            type=parse_mtp_second_draft_at,
+            default=None,
+            metavar="PERCENT",
+            help="with --mtp-predictor and one request at a time, the percent of "
+            "accepted drafts from which a step drafts a second token, 1 to 77 "
+            "(default: 36 with streamed experts, 34 without)",
+        ),
+        engine=EngineArgument("--mtp-second-draft-at"),
         needs="experts",
     ),
     ServeOption(
@@ -1253,8 +1271,13 @@ def check_serve_arguments(parser, args):
                 )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
-    if args.mtp_adapter is not None and args.mtp_predictor is None:
-        parser.error("--mtp-adapter needs --mtp-predictor")
+    for option in SERVE_OPTIONS:
+        if (
+            option.flag.startswith("--mtp-")
+            and getattr(args, option.dest) is not None
+            and args.mtp_predictor is None
+        ):
+            parser.error(f"{option.flag} needs --mtp-predictor")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

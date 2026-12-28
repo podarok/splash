@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace splash::model {
@@ -11,6 +12,8 @@ namespace splash::model {
 class PredictorDepth final {
 public:
   static constexpr uint32_t kMost = 3;
+  // The share from which one lane drafts a third token with streamed experts.
+  static constexpr double kThirdAt = 0.78;
 
   struct Cycle final {
     uint32_t lanes = 1;
@@ -20,6 +23,8 @@ public:
     bool longContext = false;
     // The tokens the lane can still draft.
     uint32_t most = kMost;
+    // The share from which one lane drafts a second token, under kThirdAt; none for the measured one.
+    std::optional<double> secondAt{};
   };
 
   // Call once a cycle: a lane that rejects nearly all pauses for some of them.
@@ -52,7 +57,8 @@ private:
     const bool streamed = cycle.streamedExperts;
     switch (cycle.lanes) {
     case 1:
-      return share_ >= (streamed ? 0.78 : 0.55) ? 3 : share_ >= (streamed ? 0.36 : 0.34) ? 2 : 1;
+      if (share_ < cycle.secondAt.value_or(streamed ? 0.36 : 0.34)) return 1;
+      return share_ >= (streamed ? kThirdAt : 0.55) ? 3 : 2;
     case 2:
       return share_ >= (streamed ? 0.76 : 0.70) ? 3 : streamed ? 1 : 2;
     case 3:
