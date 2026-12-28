@@ -572,8 +572,14 @@ class ServeOptionsTests(unittest.TestCase):
     def test_launcher_forwards_exactly_what_the_server_parses(self):
         # Every option at once, but for those refused together, each without the other.
         for left_out in (
-            ("--default-reasoning-effort", "--disable-ane"),
-            ("--reasoning-effort", "--recalibrate-ane"),
+            ("--default-reasoning-effort", "--disable-ane", "--draft-adapter"),
+            (
+                "--reasoning-effort",
+                "--recalibrate-ane",
+                "--mtp-predictor",
+                "--mtp-adapter",
+                "--mtp-second-draft-at",
+            ),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)
