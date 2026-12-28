@@ -42,7 +42,8 @@ std::string_view memoryAuditErrorName(MemoryAuditError error) {
 MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                                     ActualMemoryReport actual) {
   const EngineMemoryBreakdown &budget = plan.breakdown();
-  if (!actual.targetWeightsBytes || !actual.draftWeightsBytes ||
+  // A model that drafts with its own predictor loads no draft, and its plan has none.
+  if (!actual.targetWeightsBytes || (budget.draftWeightsBytes && !actual.draftWeightsBytes) ||
       !actual.stateAllocatedBytes || !actual.sharedPrefillBytes ||
       !actual.sharedDecodeBytes || !actual.kvAllocatedBytes ||
       !actual.backendAllocatedBytes || !actual.deviceCurrentAllocatedBytes ||

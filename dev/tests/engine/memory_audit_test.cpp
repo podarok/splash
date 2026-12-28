@@ -19,7 +19,8 @@ using splash::test::require;
 
 EngineMemoryPlan plan(uint64_t visionBytes = kGiB,
                       uint64_t stateStagingBytes = 0, uint64_t aneFfnBytes = 0,
-                      uint64_t streamedTableBytes = 0, uint64_t hostHeldBackBytes = 0) {
+                      uint64_t streamedTableBytes = 0, uint64_t hostHeldBackBytes = 0,
+                      uint64_t draftBytes = kGiB) {
   DeviceCapabilities device;
   device.deviceName = "test";
   device.appleGpuFamily = 9;
@@ -32,7 +33,7 @@ EngineMemoryPlan plan(uint64_t visionBytes = kGiB,
   device.maxThreadgroupWidth = 1024;
   device.hasUnifiedMemory = true;
   ModelMemoryProfile model =
-      test::modelMemoryProfile(2 * kGiB, 1 * kGiB, visionBytes);
+      test::modelMemoryProfile(2 * kGiB, draftBytes, visionBytes);
   model.footprint.stateStagingBytes = stateStagingBytes;
   model.footprint.aneFfnBytes = aneFfnBytes;
   model.footprint.streamedTableBytes = streamedTableBytes;
@@ -86,6 +87,16 @@ TEST(UnifiedDynamicAudit) {
   require(!rejected.valid &&
               rejected.error == MemoryAuditError::CategoryExceedsPlan,
           "dynamic state/KV budget overflow was accepted");
+}
+
+TEST(OnlyAPlannedDraftMustBeMeasured) {
+  const EngineMemoryPlan without = plan(kGiB, 0, 0, 0, 0, 0);
+  require(auditActualMemory(without, report(without)).valid, "a model that loads no draft failed audit");
+  const EngineMemoryPlan with = plan();
+  ActualMemoryReport actual = report(with);
+  actual.draftWeightsBytes = 0;
+  require(auditActualMemory(with, actual).error == MemoryAuditError::MissingMeasurement,
+          "a planned draft that was not measured passed audit");
 }
 
 TEST(StateMayTakeWhatTheStoreHasNotGrownInto) {
