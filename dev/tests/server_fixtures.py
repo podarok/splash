@@ -1031,6 +1031,8 @@ def main_args(**overrides):
             "reasoning_effort": None,
             "sampling_default": [],
             "default_reasoning_effort": None,
+            "reasoning_by_step": None,
+            "reasoning_instruction": None,
             "thinking_token_budget": None,
             "thinking_end_text": None,
             "strict_thinking": "off",
