@@ -538,6 +538,54 @@ class OpeningTests(unittest.TestCase):
             with self.subTest(later=later, expected=expected):
                 self.assertEqual(opening(later, messages), expected)
 
+    def test_the_history_loses_the_openings_the_server_wrote(self):
+        options = {"reasoning_opening": "So, ", "later_reasoning_opening": "Step {step}: "}
+        plain, opened = served_app(), served_app(**options)
+
+        def rendered(app, *thoughts):
+            messages = [user("ask")]
+            for thought in thoughts:
+                said = {"role": "assistant", "content": "So, done."}
+                messages += [said | {"reasoning_content": thought}, user("more")]
+            body = {"model": "test-model", "messages": messages}
+            job = app.prepare(body, deadline=fixtures.FOREVER)
+            return family().tokenizer.decode(list(job.prompt_tokens)), job.opening
+
+        text, opening = rendered(opened, "So, yes. So, no.", "Step 2: well", "Step two")
+        bare, _ = rendered(plain, "yes. So, no.", "well", "Step two")
+        self.assertEqual(opening, "Step 4: ")
+        # Only the openings at a start go: not those within, not the answer's own words.
+        self.assertEqual(text, bare + "[THINK]Step 4: ")
+
+    def test_the_opening_never_reaches_the_answer(self):
+        opening = "So, first [THINK] of all: "
+        outputs = {
+            "yes.[/THINK]Done.": ("yes.", "Done."),
+            "[/THINK]Done.": ("", "Done."),
+            "yes.\n[/THINK]\n\nDone.": ("yes.", "Done."),
+            "cut": ("cut", ""),
+            "": ("", ""),
+            # What the model itself writes there again is its own answer, and stays.
+            "yes.[/THINK]So, done.": ("yes.", "So, done."),
+        }
+        for output, (thought, answer) in outputs.items():
+            for size in (1, 3, 7, 100):
+                with self.subTest(output=output, size=size):
+                    reader = OutputReader(
+                        family().chat_format, None, "id", thinking=True, opening=opening
+                    )
+                    events = []
+                    for start in range(0, len(output), size):
+                        events += reader.put(output[start : start + size])
+                    events += reader.finish()
+                    said = {"reasoning_content": "", "content": ""}
+                    for kind, text in events:
+                        said[kind] += text
+                    self.assertEqual(said["content"].strip(), answer)
+                    self.assertEqual(
+                        said["reasoning_content"].strip(), (opening + thought).strip()
+                    )
+
     def test_the_client_reads_the_opening_as_reasoning(self):
         reader = OutputReader(
             family().chat_format, None, "id", thinking=True, opening="So, "

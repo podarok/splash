@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import secrets
 import threading
 from array import array
@@ -928,6 +929,30 @@ class Frontend:
         )
         print_status(f"Reasoning effort · {effort} is served as {alias}: {reason}")
 
+    @cached_property
+    def _openings(self):
+        """Matches what --reasoning-opening and the later ones wrote at a reasoning's start."""
+        lines = [
+            self.reasoning_opening,
+            *(self.later_reasoning_opening or "").splitlines(),
+        ]
+        written = sorted({line for line in lines if line and line != "none"}, key=len)
+        step = re.escape("{step}")
+        return re.compile(
+            "|".join(re.escape(line).replace(step, r"\d+") for line in written[::-1])
+        )
+
+    def _without_opening(self, message):
+        """`message` without the words this server put before its reasoning. The model would
+        repeat a history whose every reasoning begins alike, and copy those words elsewhere."""
+        reasoning = message.get("reasoning_content")
+        if not isinstance(reasoning, str):
+            return message
+        opened = self._openings.match(reasoning)
+        if opened is None:
+            return message
+        return message | {"reasoning_content": reasoning[opened.end() :].lstrip()}
+
     def _render_prompt(
         self,
         prompt,
@@ -955,6 +980,8 @@ class Frontend:
             else:
                 tools = prompt.head_tools
                 source = chat_template.declaring_source
+        if self.reasoning_opening is not None:
+            messages = [self._without_opening(message) for message in messages]
         if self.chat_format.results_by_call:
             messages = results_by_call(messages)
         options = template_options(
@@ -1044,9 +1071,8 @@ class Frontend:
             and options.get("reasoning_effort") != "none"
         ):
             opening = self.reasoning_opening
-            # Where every reasoning of the history begins alike, the model may go on by repeating an old one.
-            if self.later_reasoning_opening is not None and opening in rendered:
-                step = 1 + sum(message.get("role") == "assistant" for message in messages)
+            step = 1 + sum(message.get("role") == "assistant" for message in messages)
+            if self.later_reasoning_opening is not None and step > 1:
                 # By the step alone, so that a request asked again renders alike.
                 later = self.later_reasoning_opening.splitlines()
                 opening = later[(step - 2) % len(later)].replace("{step}", str(step))
