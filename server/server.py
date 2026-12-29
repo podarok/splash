@@ -789,6 +789,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 job.thinking,
                 structured=job.response_validator is not None,
                 streaming=streaming,
+                opening=job.opening,
             )
         read = {"reasoning_content": [], "content": []}
 
@@ -1511,6 +1512,7 @@ def main():
             strict_thinking=args.strict_thinking,
             reasoning_by_step=args.reasoning_by_step,
             reasoning_instruction=args.reasoning_instruction,
+            reasoning_opening=args.reasoning_opening,
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.

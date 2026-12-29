@@ -255,6 +255,7 @@ class OutputReader:
         thinking=False,
         structured=False,
         streaming=False,
+        opening="",
     ):
         self.format = chat_format
         syntax = self.syntax = chat_format.call_syntax
@@ -265,7 +266,7 @@ class OutputReader:
         # The length of the output so far, and what of it is not yet read, after what the prompt
         # wrote of the first message.
         self.length = 0
-        self.pending = ""
+        self.pending = opening
         if chat_format.text_frames and not thinking:
             self.pending = chat_format.prompt_opens
         # "opening" while the output may yet start with think_open, which opens its reasoning.

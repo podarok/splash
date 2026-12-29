@@ -167,6 +167,8 @@ class RenderedPrompt:
     image_urls: list[str]
     image_positions: list[int]
     thinking: bool
+    # The reasoning's first words, where the prompt wrote them (--reasoning-opening).
+    opening: str
     # Counted before images are expanded, which leaves it unchanged as they come earlier.
     generation_prompt_tokens: int
     head_tokens: int
@@ -217,6 +219,7 @@ class Frontend:
         strict_thinking="off",
         reasoning_by_step=None,
         reasoning_instruction=None,
+        reasoning_opening=None,
     ):
         # What the engine reported when it became ready. A relaunch may lower the context: read max_context for that.
         served = backend.runtime.capabilities
@@ -276,6 +279,7 @@ class Frontend:
         # The most tokens a request that only continues a run thinks; None without --reasoning-by-step.
         self.continued_thinking = reasoning_by_step
         self.reasoning_instruction = reasoning_instruction
+        self.reasoning_opening = reasoning_opening
         # What each request answered, under --reasoning-by-step; None without it.
         self.reasoning_steps = (
             None if reasoning_by_step is None else Counts((ASKED, FAILED, CONTINUED))
@@ -1030,6 +1034,19 @@ class Frontend:
                 self.chat_format,
             )
         head_tokens = _head_tokens(messages, tools, tokens, self.turn_openings)
+        opening = ""
+        if (
+            self.reasoning_opening is not None
+            and add_generation_prompt
+            and not thinking
+            and options.get("reasoning_effort") != "none"
+        ):
+            opening, thinking = self.reasoning_opening, True
+            tokens = tokens + array(
+                tokens.typecode,
+                [*self.chat_format.think_start_ids, *self._tokenize(opening)],
+            )
+            rendered += self.chat_format.think_open + opening
         turn = (
             self.prompt_tokenizer.open_turn(marked, tokens, cache_salt)
             if add_generation_prompt
@@ -1042,6 +1059,7 @@ class Frontend:
             image_urls=media_urls(messages, "image_url"),
             image_positions=positions,
             thinking=thinking,
+            opening=opening,
             generation_prompt_tokens=generation_prompt_tokens,
             head_tokens=head_tokens,
             videos=videos,
@@ -1192,6 +1210,7 @@ class Frontend:
             deadline,
             flags,
             thinking=thinking,
+            opening=rendered.opening,
             reasoning=ReasoningRequest(
                 prompt.sent_effort,
                 prompt.reasoning_effort,

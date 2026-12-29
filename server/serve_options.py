@@ -970,6 +970,17 @@ SERVE_OPTIONS = (
         ),
     ),
     ServeOption(
+        "--reasoning-opening",
+        "api",
+        dict(
+            type=parse_reasoning_instruction,
+            metavar="TEXT",
+            help="the first words of every reasoning, which the model goes on "
+            "from and the client reads as its own; only for a model that opens "
+            "its reasoning itself; experimental (default: none)",
+        ),
+    ),
+    ServeOption(
         "--thinking-token-budget",
         "api",
         dict(

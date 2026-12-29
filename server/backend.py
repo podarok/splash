@@ -162,6 +162,8 @@ class Job:
     priority: wire.RequestPriority = wire.RequestPriority.NORMAL
     stop_sequences: tuple[str, ...] = ()
     thinking: bool = False
+    # The reasoning's first words where the prompt wrote them; the client reads them as output.
+    opening: str = ""
     # None for a request without a chat template, as is chat_format.
     reasoning: ReasoningRequest | None = None
     chat_format: ChatFormat | None = None

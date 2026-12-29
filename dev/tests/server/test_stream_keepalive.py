@@ -265,6 +265,7 @@ class StreamKeepaliveTests(HarnessTestCase):
         job = SimpleNamespace(
             public_id="request",
             thinking=False,
+            opening="",
             tool_policy=policy,
             may_call_tools=True,
             chat_format=QWEN,

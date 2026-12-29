@@ -1044,6 +1044,7 @@ def main_args(**overrides):
             "strict_thinking": "off",
             "reasoning_by_step": None,
             "reasoning_instruction": None,
+            "reasoning_opening": None,
             "chat_template_file": None,
             "max_context": None,
             "max_memory": None,

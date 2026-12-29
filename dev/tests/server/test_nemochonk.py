@@ -13,6 +13,7 @@ from server import protocol as wire
 from server.chat_format import NEMOCHONK
 from server.dialects import scoring
 from server.errors import APIError
+from server.output import OutputReader
 from server.reasoning_steps import step_of
 
 CITY = {
@@ -489,6 +490,41 @@ class ServingTests(fixtures.HarnessTestCase):
         ):
             with self.subTest(messages=messages):
                 self.assertEqual(ids(told, *messages), ids(plain, *same))
+
+
+class OpeningTests(unittest.TestCase):
+    def test_the_prompt_opens_the_reasoning_unless_there_is_to_be_none(self):
+        opened, plain = served_app(reasoning_opening="So, "), served_app()
+
+        def job(app, effort):
+            body = {"model": "test-model", "messages": [user("ask")]}
+            return app.prepare(
+                body | {"reasoning_effort": effort}, deadline=fixtures.FOREVER
+            )
+
+        high, was = job(opened, "high"), job(plain, "high")
+        start = family().chat_format.think_start_ids
+        added = list(high.prompt_tokens)[len(was.prompt_tokens) :]
+        self.assertEqual(
+            list(high.prompt_tokens)[: len(was.prompt_tokens)], list(was.prompt_tokens)
+        )
+        self.assertEqual(tuple(added[: len(start)]), tuple(start))
+        self.assertEqual(family().tokenizer.decode(added[len(start) :]), "So, ")
+        self.assertEqual((high.thinking, high.opening), (True, "So, "))
+        none = job(opened, "none")
+        self.assertEqual(none.prompt_tokens, job(plain, "none").prompt_tokens)
+        self.assertEqual((none.thinking, none.opening), (False, ""))
+
+    def test_the_client_reads_the_opening_as_reasoning(self):
+        reader = OutputReader(
+            family().chat_format, None, "id", thinking=True, opening="So, "
+        )
+        events = [*reader.put("yes.[/THINK]Done."), *reader.finish()]
+        said = {
+            kind: "".join(text for each, text in events if each == kind)
+            for kind in ("reasoning_content", "content")
+        }
+        self.assertEqual(said, {"reasoning_content": "So, yes.", "content": "Done."})
 
 
 class StepTests(unittest.TestCase):

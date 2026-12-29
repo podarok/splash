@@ -194,6 +194,7 @@ Completion suggests commands, installed and suggested models
 | `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | Keep a model from ending its turn while it still thinks: `auto` in requests with tools, `on` in all. Try `auto` where an agent stops without an answer. See [strict thinking](#strict-thinking). |
 | `--reasoning-by-step` | Off | The most tokens a request thinks that answers tool results alone, none of them a failure. One that answers a person or a failed call thinks as it asks; a smaller budget of its own stays. The prompt keeps its effort, so the chat stays cached. Experimental. |
 | `--reasoning-instruction` | None | Text added at the end of every chat's first system message, such as the language to reason in. Experimental. |
+| `--reasoning-opening` | None | The first words of every reasoning, such as a sentence in the language to reason in. The model goes on from them and the client reads them as its reasoning. Only for a model that opens its reasoning itself. Experimental. |
 | `--chat-template-file` | The model's own | A Jinja chat template to use instead of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
 | `--max-image-pixels` | `4194304` | The most pixels an image is resized to, from 65,536 up to the default. Lower it to save memory: at the default an image takes up to about 600 MiB while it is read. See [vision](models.md#vision). |

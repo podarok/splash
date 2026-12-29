@@ -575,6 +575,7 @@ class StructuredToolProjectionTest(unittest.TestCase):
             tool_policy=policy(),
             response_validator=validator,
             thinking=False,
+            opening="",
         )
 
     def finalize(self, text, job, incomplete=False, size=None, stop_sequence=None):
