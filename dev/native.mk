@@ -140,7 +140,7 @@ METAL_TEST_INPUTS := $(sort $(filter $(BUILD)/%,$(subst $(newline), ,$(METAL_TES
 # Benchmarks, tools and the tests of a real model, which no suite runs.
 TOOLS := model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
 	gguf-projection-benchmark gguf-moe-benchmark vision-tower-benchmark dense-linear-benchmark \
-	message-gate-benchmark weight-digests write-test-clip
+	message-gate-benchmark ane-module-benchmark weight-digests write-test-clip
 
 # What the lists build, by the configuration it records.
 TEST_CONFIG_TARGETS := $(sort $(addprefix $T/,$(CPU_TESTS) $(TOOLS)) $(filter-out %.metallib,$(METAL_TEST_INPUTS)))
@@ -327,6 +327,7 @@ $T/graph-encode-benchmark: dev/benchmarks/graph_encode_benchmark.mm $T/metal-bac
 $T/gguf-projection-benchmark: dev/benchmarks/gguf_projection_benchmark.mm $(LIB)
 $T/gguf-moe-benchmark: dev/benchmarks/gguf_moe_benchmark.mm $(LIB)
 $T/message-gate-benchmark: dev/benchmarks/message_gate_benchmark.mm $(LIB)
+$T/ane-module-benchmark: dev/benchmarks/ane_module_benchmark.mm $(LIB)
 $T/vision-tower-benchmark: dev/benchmarks/vision_tower_benchmark.mm $(LIB)
 $T/dense-linear-benchmark: dev/benchmarks/dense_linear_benchmark.mm $(LIB)
 $T/backend-benchmark: dev/benchmarks/backend_benchmark.mm $(LIB) $(BUILD_ID_HEADER)
