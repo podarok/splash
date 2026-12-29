@@ -18,8 +18,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <mutex>
@@ -1157,6 +1159,18 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std
         if (!counted || !descriptors || counted->tiles > bound)
           throw std::runtime_error("a MoE block's tiles are out of bounds");
         partTiles.push_back({descriptors, counted->tiles});
+      }
+      // Experiment only (I310): how many rows took each expert, for ec_expert_map.py.
+      if (static const char *path = std::getenv("EC_ROUTE_LOG"); path) {
+        static std::ofstream file(path, std::ios::binary | std::ios::app);
+        std::vector<uint32_t> record(2 + shape.experts);
+        record[0] = index;
+        record[1] = loadUse == LoadUse::Decode;
+        for (std::span<const MoeTileDescriptor> tiles : partTiles)
+          for (const MoeTileDescriptor &tile : tiles)
+            if (tile.expert < shape.experts) record[2 + tile.expert] += tile.rows;
+        file.write(reinterpret_cast<const char *>(record.data()), std::streamsize(record.size() * sizeof(uint32_t)));
+        file.flush();
       }
       route(index, partTiles, longChunk(rows), guested(size, rows) ? geometry.guests : 0, use);
       if (loadUse == LoadUse::Prefill)
