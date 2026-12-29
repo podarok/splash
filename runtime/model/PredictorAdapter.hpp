@@ -78,6 +78,18 @@ struct DraftAdapterStats final {
       ++drafts.accepted;
     }
   }
+
+  // A DFlash2 draft's block, whole behind its anchor: `candidates` holds a row of them a place, the likeliest first.
+  void noteBlock(bool corrects, std::span<const uint32_t> candidates, size_t row,
+                 std::span<const uint32_t> selected) noexcept {
+    Drafts &drafts = corrects ? corrected : plain;
+    const size_t places = std::min(candidates.size() / row, selected.size());
+    for (size_t place = 0; place < places; ++place) {
+      ++drafts.judged;
+      if (candidates[place * row] != selected[place]) return;
+      ++drafts.accepted;
+    }
+  }
 };
 
 } // namespace splash::model

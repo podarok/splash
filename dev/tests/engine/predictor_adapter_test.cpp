@@ -62,6 +62,14 @@ void counts() {
   stats.note({}, std::array<uint32_t, 1>{1}, behind);
   require(stats.corrected == DraftAdapterStats::Drafts{5, 4} && stats.plain == DraftAdapterStats::Drafts{2, 1},
           "the judged drafts are counted otherwise");
+  const std::array<uint32_t, 6> candidates{1, 9, 2, 9, 5, 9}; // three places of two
+  DraftAdapterStats blocks;
+  blocks.noteBlock(true, candidates, 2, std::array<uint32_t, 4>{1, 2, 5, 3});  // all three right
+  blocks.noteBlock(true, candidates, 2, std::array<uint32_t, 3>{1, 9, 5});     // the second is a second choice
+  blocks.noteBlock(false, candidates, 2, std::array<uint32_t, 1>{1});
+  blocks.noteBlock(false, {}, 2, std::array<uint32_t, 1>{1});
+  require(blocks.corrected == DraftAdapterStats::Drafts{5, 4} && blocks.plain == DraftAdapterStats::Drafts{1, 1},
+          "the judged blocks are counted otherwise");
 }
 
 } // namespace

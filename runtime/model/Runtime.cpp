@@ -631,11 +631,14 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
-    if (const PredictorAdapterWeights *adapter = predictorAdapter()) {
+    const PredictorAdapterWeights *adapter = predictorAdapter();
+    const auto &file = adapter ? model.descriptor.predictorAdapter : model.descriptor.draftAdapter;
+    if (!adapter && model.draft.adapter) adapter = &*model.draft.adapter;
+    if (adapter) {
       const auto *behind = contents<uint8_t>(adapter->behind, "adapter tokens");
       const auto now = std::chrono::system_clock::now().time_since_epoch();
       counters.draftAdapter = DraftAdapterStats{
-          .file = model.descriptor.predictorAdapter.value_or("").filename().string(),
+          .file = file.value_or("").filename().string(),
           .rank = adapter->rank,
           .tokens = static_cast<uint32_t>(std::count(behind, behind + adapter->behind.sizeBytes(), 1)),
           .sinceUnixMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count())};
@@ -2988,6 +2991,21 @@ struct Runtime::Impl {
     }
   }
 
+  // What the target made of the first choices of a draft with an adapter; copies of the history count nowhere.
+  void noteDraftBlocks(std::span<const DecodeLaneResult> lanes) {
+    const size_t cells = size_t{draftPositions(static_cast<uint32_t>(lanes.size()))} * SPLASH_DRAFT_CANDIDATES;
+    const auto *candidates = contents<uint32_t>(decodeArena->all(DecodeTensor::Candidates), "draft candidates");
+    const metal::MetalBuffer &behind = model.draft.adapter->behind;
+    const auto *corrects = contents<uint8_t>(behind, "adapter tokens");
+    for (size_t lane = 0; lane < lanes.size(); ++lane) {
+      const DecodeLaneResult &result = lanes[lane];
+      if (!result.drafted || result.forcedChain || result.currentAnchor >= behind.sizeBytes()) continue;
+      counters.draftAdapter->noteBlock(
+          corrects[result.currentAnchor], {candidates + lane * cells, cells}, SPLASH_DRAFT_CANDIDATES,
+          {retainedTokens(result), std::min(result.retained, result.ownSelections)});
+    }
+  }
+
   // Teaches the draft's and the copies' acceptance from a cycle's lanes. A constrained lane's masks reject lookup
   // tokens whatever the target would choose.
   void learnAcceptance(std::span<const DecodeLaneResult> lanes) {
@@ -3057,6 +3075,7 @@ struct Runtime::Impl {
     const bool teaches = verifyBudget && commits && !forcedStep;
     if (teaches) learnAcceptance(lanes.first(items.size()));
     if (predicts() && commits) notePredictions(lanes.first(items.size()), items, teaches);
+    else if (commits && model.draft.adapter && counters.draftAdapter) noteDraftBlocks(lanes.first(items.size()));
     const AwakeClock::duration learned = AwakeClock::now() - learning;
 
     std::vector<ModelStepResult> results;
