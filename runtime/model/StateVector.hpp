@@ -5,6 +5,7 @@
 //   EC_STATE_VECTOR=FILE   the vectors, scaled already; a block of zeros is left as it is
 //   EC_STATE_SUMS=PREFIX   writes PREFIX.N after the Nth prompt: a float of rows read, then each block's sum over them
 //   EC_STATE_CODE=FILE     the tokens that open or close code, each holding an odd number of backticks
+//   EC_STATE_TOKENS=FILE   F32 [tokens]: what the vector is multiplied by on a row that reads the token
 // One request at a time.
 
 #include "metal/CommandGraph.hpp"
@@ -49,6 +50,15 @@ public:
         for (uint32_t token = 0; ticks >> token;) ticks_.insert(token);
         if (!ticks.eof() || ticks_.empty()) throw std::invalid_argument("EC_STATE_CODE is not a list of tokens");
       }
+      if (const char *table = std::getenv("EC_STATE_TOKENS"); table && *table) {
+        std::ifstream weights(table, std::ios::binary | std::ios::ate);
+        const std::streamoff bytes = weights.tellg();
+        if (bytes <= 0 || bytes % std::streamoff{sizeof(float)})
+          throw std::invalid_argument("EC_STATE_TOKENS is not a float for each token");
+        weights_ = backend.allocateBuffer(static_cast<uint64_t>(bytes), metal::BufferStorage::Shared, "state-tokens");
+        if (!weights.seekg(0).read(static_cast<char *>(weights_.contents()), bytes))
+          throw std::invalid_argument("EC_STATE_TOKENS cannot be read");
+      }
       added_ = views(backend, blocks, blockBytes, "state-vector", addedBase_);
       for (uint32_t block = 0; block < blocks; ++block)
         if (std::all_of(at(block), at(block) + width, [](float value) { return value == 0.0F; })) added_[block] = {};
@@ -65,10 +75,25 @@ public:
     const std::vector<metal::MetalBuffer> &buffers = decode ? added_ : sums_;
     if (block >= buffers.size() || !buffers[block]) return;
     if (!decode && !block) rows_ += rows;
-    const std::string kernel = std::string(decode ? "add_vector" : "sum_rows") +
-                               (element == ops::FloatOutput::Float32 ? "_f32" : "_bf16");
+    const char *const suffix = element == ops::FloatOutput::Float32 ? "_f32" : "_bf16";
+    if (decode && weights_) {
+      if (!tokens_ || tokens_.sizeBytes() < uint64_t{rows} * sizeof(uint32_t))
+        throw std::logic_error("EC_STATE_TOKENS: the pass's tokens are not known");
+      graph.add(std::string("add_weighted_vector") + suffix, {streams, buffers[block], tokens_, weights_},
+                RowCopyParams{.rows = rows,
+                              .width = width_,
+                              .source_row = static_cast<uint32_t>(weights_.sizeBytes() / sizeof(float))},
+                {(width_ + 255) / 256, 1, 1}, {256, 1, 1});
+      return;
+    }
+    const std::string kernel = std::string(decode ? "add_vector" : "sum_rows") + suffix;
     graph.add(kernel, {streams, buffers[block]}, RowCopyParams{.rows = rows, .width = width_},
               {(width_ + 255) / 256, 1, 1}, {256, 1, 1});
+  }
+
+  // The tokens the rows of the next decode step read. A draft's own come before its verify's.
+  void read(const metal::MetalBuffer &tokens) {
+    if (weights_) tokens_ = tokens;
   }
 
   // The tokens a pass wrote, `first` for the first after a prompt. The vector rests between backticks: moved there, a
@@ -119,7 +144,7 @@ private:
 
   uint32_t width_ = 0;
   std::vector<float> vectors_;
-  metal::MetalBuffer addedBase_, sumsBase_;
+  metal::MetalBuffer addedBase_, sumsBase_, weights_, tokens_;
   std::vector<metal::MetalBuffer> added_, sums_;
   std::string prefix_;
   uint64_t rows_ = 0, prompts_ = 0;

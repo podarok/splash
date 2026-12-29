@@ -87,6 +87,7 @@ std::vector<metal::MetalBuffer> NemoChonkTarget::scratchBuffers() const { return
 ops::EmbeddingWeights NemoChonkTarget::tokenTable(metal::CommandGraph &graph, metal::MetalBuffer &tokens,
                                                   uint32_t rows, ops::StepKind step, bool written) const {
   const ops::EmbeddingWeights &table = weights_.tokenEmbedding;
+  if (step == ops::StepKind::Decode) StateVector::shared().read(tokens);
   if (!weights_.streamedTable) return table;
   const NemoChonkSteps::TokenRows staged = steps_.tokenRows(rows);
   const bool decode = step == ops::StepKind::Decode;
