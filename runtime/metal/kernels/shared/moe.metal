@@ -480,3 +480,9 @@ kernel void moe_combine_convolution(
   const ulong i = ulong(packed) * p.channels + c;
   output[i] = bfloat((p.residual ? residual[i] : 0.0f) + y);
 }
+
+// Experiment (I310): adds a bias to each expert's score before the choice, for a router of the wide width.
+kernel void moe_route_push(device float *scores [[buffer(0)]], device const float *bias [[buffer(1)]],
+                           uint i [[thread_position_in_grid]]) {
+  scores[i] += bias[i % SPLASH_MOE_WIDE_EXPERT_SLOTS];
+}

@@ -578,6 +578,8 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
               {rows, 1, 1}, {width, 1, 1});
     return;
   }
+  // Experiment (I310): EC_ROUTE_BIAS.
+  if (selectionBias) graph.add("moe_route_push", {scores, selectionBias}, {rows, 1, 1}, {width, 1, 1});
   metal::BufferList bindings{scores};
   if (shape.sharedGate) bindings.insert(bindings.end(), {input, sharedScalarGate.plane0});
   bindings.insert(bindings.end(), {selected, routingWeights});
