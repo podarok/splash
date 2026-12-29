@@ -21,3 +21,15 @@ struct RowCopyParams {
 
 static_assert(sizeof(RowCopyParams) == 32,
               "Row copy parameters are 32 bytes on both sides");
+
+// `weights` counts the table's tokens, 0 without one; `state_lanes` holds the gate of each lane of the step.
+struct StateVectorParams {
+  uint32_t rows;
+  uint32_t width;
+  uint32_t weights;
+  uint32_t lanes;
+  uint32_t state_lanes[4];
+};
+
+static_assert(sizeof(StateVectorParams) == 32,
+              "State vector parameters are 32 bytes on both sides");

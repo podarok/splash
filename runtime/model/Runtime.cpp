@@ -1431,7 +1431,7 @@ struct Runtime::Impl {
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
     followThought(entry, tokens);
     if (!entry.pendingToken) StateVector::shared().promptRead();
-    StateVector::shared().follow(tokens, entry.thoughtOpen, !entry.pendingToken);
+    StateVector::shared().follow(entry.stateLane, tokens, entry.thoughtOpen, !entry.pendingToken);
     commitThinking(entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken, tokens);
     // The index already holds the previous anchor.
     if (entry.pendingToken) entry.tokens.push_back(*entry.pendingToken);
@@ -2728,6 +2728,7 @@ struct Runtime::Impl {
     std::vector<QwenTargetPrefillSequence> sequences(lanes);
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       Request &entry = laneEntry(entries, lane);
+      StateVector::shared().seat(lane, entry.stateLane);
       const LaneTables tables = laneTables(entry.stateLane);
       current[lane] = states.current(entry.stateLane).stateBase;
       next[lane] = states.next(entry.stateLane).stateBase;

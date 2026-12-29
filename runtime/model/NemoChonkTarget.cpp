@@ -304,7 +304,8 @@ void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
       ops::StreamMix::add(step.graph, s.streams, pass, streamShape(step), step.rows);
   step.normalized = prepared[0];
   if (block < geometry_.targetLayers())
-    StateVector::shared().add(step.graph, s.streams, block, step.rows, step.decode, streamShape(step).element);
+    StateVector::shared().add(step.graph, s.streams, block, step.rows, step.decode, streamShape(step).element,
+                              b.laneRows, static_cast<uint32_t>(step.sequences.size()));
   addDraftCapture(step, block, b.normalized);
   if (layer.mixture)
     linear.add(step.graph,
