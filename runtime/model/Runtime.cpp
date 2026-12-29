@@ -39,7 +39,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <limits>
@@ -269,6 +271,7 @@ struct Runtime::Impl {
     std::optional<uint32_t> pendingToken;
     // Its thinking under a budget; none once it ended or without one.
     std::optional<Thinking> thinking;
+    bool thoughtOpen = false; // experiment (I312)
     // A constrained request's last prompt row, in the residual stream's element, held until its first token is
     // selected. Cache state never stores it: a cache hit replays one input token to regenerate it.
     std::vector<uint8_t> finalTargetHidden;
@@ -1290,12 +1293,47 @@ struct Runtime::Impl {
                       std::numeric_limits<uint32_t>::max());
   }
 
-  static ops::SamplingPenalties samplingPenalties(const Request &entry) noexcept {
+  // Experiment (I312): EC_THOUGHT_PENALTY names a file of lines "TOKEN WEIGHT". While a thought is open, each token's logit
+  // is lowered by its weight. The weight stands in the table as a count of thousandths, so that a token drafted twice in
+  // one block, which the kernel counts too, loses a thousandth and no more. A request with penalties of its own keeps those.
+  static constexpr float kThoughtPenaltyUnit = 0.001F;
+  static const std::vector<std::pair<uint32_t, uint32_t>> &thoughtPenalties() {
+    static const std::vector<std::pair<uint32_t, uint32_t>> listed = [] {
+      std::vector<std::pair<uint32_t, uint32_t>> read;
+      const char *path = std::getenv("EC_THOUGHT_PENALTY");
+      if (!path || !*path) return read;
+      std::ifstream file(path);
+      uint32_t token = 0;
+      float weight = 0;
+      while (file >> token >> weight) {
+        if (!(weight >= 0.0F && weight <= 1000.0F)) throw std::runtime_error("EC_THOUGHT_PENALTY: a weight outside 0 to 1000");
+        read.emplace_back(token, static_cast<uint32_t>(std::lround(weight / kThoughtPenaltyUnit)));
+      }
+      if (!file.eof() || read.empty()) throw std::runtime_error("EC_THOUGHT_PENALTY: not a list of TOKEN WEIGHT");
+      logLine("Experiment · penalty within the thought · " + std::to_string(read.size()) + " tokens");
+      return read;
+    }();
+    return listed;
+  }
+
+  static ops::SamplingPenalties requestPenalties(const Request &entry) noexcept {
     return {entry.sampling.repetitionPenalty, entry.sampling.presencePenalty,
             entry.sampling.frequencyPenalty};
   }
 
-  static ops::SamplingPolicy samplingPolicy(const Request &entry) noexcept {
+  static ops::SamplingPenalties samplingPenalties(const Request &entry) {
+    const ops::SamplingPenalties own = requestPenalties(entry);
+    if (own.active() || !entry.thoughtOpen || thoughtPenalties().empty()) return own;
+    return {.frequency = kThoughtPenaltyUnit};
+  }
+
+  // [THINK] and [/THINK] of Mistral 5.
+  static void followThought(Request &entry, std::span<const uint32_t> tokens) noexcept {
+    for (const uint32_t token : tokens)
+      if (token == 34 || token == 35) entry.thoughtOpen = token == 34;
+  }
+
+  static ops::SamplingPolicy samplingPolicy(const Request &entry) {
     ops::SamplingPolicy policy{entry.sampling.topK,
                                entry.sampling.temperature,
                                entry.sampling.topP,
@@ -1363,9 +1401,17 @@ struct Runtime::Impl {
   // Rebuilds the penalty words when a request takes a state lane, before any command reads them.
   void bindPenalties(const Request &entry,
                      std::span<const uint32_t> history) const {
-    const ops::SamplingPenalties penalties = samplingPenalties(entry);
-    if (!penalties.active())
+    const ops::SamplingPenalties penalties = requestPenalties(entry);
+    if (!penalties.active()) {
+      if (thoughtPenalties().empty()) return;
+      const std::span<uint32_t> words = penaltyWords(entry.stateLane);
+      std::ranges::fill(words, 0U);
+      for (const auto &[token, count] : thoughtPenalties()) {
+        if (token >= words.size()) throw std::runtime_error("EC_THOUGHT_PENALTY: a token outside the vocabulary");
+        words[token] = count;
+      }
       return;
+    }
     ops::Sampling::rebuildPenaltyWords(penaltyWords(entry.stateLane), history,
                                        entry.generatedTokens,
                                        entry.pendingToken,
@@ -1377,8 +1423,9 @@ struct Runtime::Impl {
   void commitSelected(Request &entry, std::span<const uint32_t> tokens) {
     if (tokens.empty())
       throw std::logic_error("no selected token to commit");
-    if (samplingPenalties(entry).active())
+    if (requestPenalties(entry).active())
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
+    followThought(entry, tokens);
     commitThinking(entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken, tokens);
     // The index already holds the previous anchor.
     if (entry.pendingToken) entry.tokens.push_back(*entry.pendingToken);
@@ -3329,6 +3376,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.constraint = request.constraint;
   entry.flags = request.flags;
   entry.thinking = startThinking(request.thinkingBudget, request.flags, request.prompt);
+  Impl::followThought(entry, request.prompt);
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
   std::vector<Impl::ImageState> images;
