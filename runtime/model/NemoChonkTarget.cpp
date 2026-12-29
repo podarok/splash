@@ -2,6 +2,7 @@
 
 #include "metal/abi/Predictor.h"
 #include "model/SparseRowStore.hpp"
+#include "model/StateVector.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/DeltaProduct.hpp"
 #include "ops/Embedding.hpp"
@@ -56,6 +57,7 @@ NemoChonkTarget::NemoChonkTarget(const NemoChonkWeights &weights, const QwenTarg
     throw std::invalid_argument("NemoChonk's predictor is not the one its layout states");
   for (uint32_t block = 0; block < weights_.layers.size(); ++block)
     factors_.push_back(block < geometry_.targetLayers() ? factors(weights_.layers[block]) : predictorFactors());
+  StateVector::shared().load(backend, geometry_.targetLayers(), kStreams * geometry_.hiddenSize);
 }
 
 NemoChonkTarget::Factors NemoChonkTarget::predictorFactors() {
@@ -300,6 +302,8 @@ void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
   const std::array<ops::PreparedInput, 2> prepared =
       ops::StreamMix::add(step.graph, s.streams, pass, streamShape(step), step.rows);
   step.normalized = prepared[0];
+  if (block < geometry_.targetLayers())
+    StateVector::shared().add(step.graph, s.streams, block, step.rows, step.decode, streamShape(step).element);
   addDraftCapture(step, block, b.normalized);
   if (layer.mixture)
     linear.add(step.graph,

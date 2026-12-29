@@ -19,3 +19,22 @@ COPY_ROWS(copy_rows_f32, float, float)
 COPY_ROWS(copy_rows_bf16_f32, bfloat, float)
 COPY_ROWS(copy_rows_f32_bf16, float, bfloat)
 #undef COPY_ROWS
+
+// Experiment (I309): one thread per column of rows of `width` values.
+#define VECTOR_ROWS(Element, Suffix) \
+  kernel void add_vector_##Suffix(device Element *values [[buffer(0)]], device const float *vector [[buffer(1)]], \
+                                  constant RowCopyParams &p [[buffer(2)]], uint column [[thread_position_in_grid]]) { \
+    if (column >= p.width) return; \
+    for (uint row = 0; row < p.rows; ++row) \
+      values[ulong(row) * p.width + column] = Element(float(values[ulong(row) * p.width + column]) + vector[column]); \
+  } \
+  kernel void sum_rows_##Suffix(device const Element *values [[buffer(0)]], device float *sums [[buffer(1)]], \
+                                constant RowCopyParams &p [[buffer(2)]], uint column [[thread_position_in_grid]]) { \
+    if (column >= p.width) return; \
+    float sum = 0; \
+    for (uint row = 0; row < p.rows; ++row) sum += float(values[ulong(row) * p.width + column]); \
+    sums[column] += sum; \
+  }
+VECTOR_ROWS(bfloat, bf16)
+VECTOR_ROWS(float, f32)
+#undef VECTOR_ROWS

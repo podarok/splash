@@ -16,6 +16,7 @@
 #include "model/RuntimeArenas.hpp"
 #include "model/SpilledKvReads.hpp"
 #include "model/StepCosts.hpp"
+#include "model/StateVector.hpp"
 #include "model/StepScratch.hpp"
 #include "model/Thinking.hpp"
 #include "model/VerifyBudget.hpp"
@@ -1429,6 +1430,8 @@ struct Runtime::Impl {
     if (requestPenalties(entry).active())
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
     followThought(entry, tokens);
+    if (!entry.pendingToken) StateVector::shared().promptRead();
+    StateVector::shared().open(entry.thoughtOpen);
     commitThinking(entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken, tokens);
     // The index already holds the previous anchor.
     if (entry.pendingToken) entry.tokens.push_back(*entry.pendingToken);
