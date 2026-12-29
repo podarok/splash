@@ -4,6 +4,7 @@
 // Both files hold F32 [blocks][streams * hidden].
 //   EC_STATE_VECTOR=FILE   the vectors, scaled already; a block of zeros is left as it is
 //   EC_STATE_SUMS=PREFIX   writes PREFIX.N after the Nth prompt: a float of rows read, then each block's sum over them
+//   EC_STATE_CODE=FILE     the tokens that open or close code, each holding an odd number of backticks
 // One request at a time.
 
 #include "metal/CommandGraph.hpp"
@@ -16,8 +17,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace splash::model {
@@ -41,6 +44,11 @@ public:
       if (!file.read(reinterpret_cast<char *>(vectors_.data()), std::streamsize(blocks * blockBytes)) ||
           file.peek() != EOF)
         throw std::invalid_argument("EC_STATE_VECTOR is not a float for each value of each block's streams");
+      if (const char *list = std::getenv("EC_STATE_CODE"); list && *list) {
+        std::ifstream ticks(list);
+        for (uint32_t token = 0; ticks >> token;) ticks_.insert(token);
+        if (!ticks.eof() || ticks_.empty()) throw std::invalid_argument("EC_STATE_CODE is not a list of tokens");
+      }
       added_ = views(backend, blocks, blockBytes, "state-vector", addedBase_);
       for (uint32_t block = 0; block < blocks; ++block)
         if (std::all_of(at(block), at(block) + width, [](float value) { return value == 0.0F; })) added_[block] = {};
@@ -63,6 +71,19 @@ public:
               {(width_ + 255) / 256, 1, 1}, {256, 1, 1});
   }
 
+  // The tokens a pass wrote, `first` for the first after a prompt. The vector rests between backticks: moved there, a
+  // name's letters turn Cyrillic.
+  // ponytail: one unpaired backtick rests it until the next; a parser of Markdown if that shows.
+  void follow(std::span<const uint32_t> tokens, bool thoughtOpen, bool first) {
+    if (first) code_ = false;
+    for (const uint32_t token : tokens) {
+      if (token == 34 || token == 35) code_ = false; // [THINK], [/THINK]
+      else if (ticks_.contains(token)) code_ = !code_;
+    }
+    open(thoughtOpen && !code_);
+  }
+
+private:
   // From the next pass on. No pass may be in flight.
   void open(bool on) {
     if (added_.empty() || on == open_) return;
@@ -71,6 +92,7 @@ public:
     open_ = on;
   }
 
+public:
   void promptRead() {
     if (sums_.empty()) return;
     const float rows = static_cast<float>(rows_);
@@ -101,7 +123,8 @@ private:
   std::vector<metal::MetalBuffer> added_, sums_;
   std::string prefix_;
   uint64_t rows_ = 0, prompts_ = 0;
-  bool open_ = false;
+  std::unordered_set<uint32_t> ticks_;
+  bool open_ = false, code_ = false;
 };
 
 } // namespace splash::model

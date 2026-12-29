@@ -1431,7 +1431,7 @@ struct Runtime::Impl {
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
     followThought(entry, tokens);
     if (!entry.pendingToken) StateVector::shared().promptRead();
-    StateVector::shared().open(entry.thoughtOpen);
+    StateVector::shared().follow(tokens, entry.thoughtOpen, !entry.pendingToken);
     commitThinking(entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken, tokens);
     // The index already holds the previous anchor.
     if (entry.pendingToken) entry.tokens.push_back(*entry.pendingToken);
