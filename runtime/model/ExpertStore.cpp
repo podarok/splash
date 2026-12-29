@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <mutex>
@@ -448,7 +449,9 @@ struct ExpertStore::Impl {
   // loadTables: the slot tables' copies for the passes after a load. grid:
   // MTLDispatchThreadgroupsIndirectArguments. All Shared.
   metal::MetalBuffer tables, loadTables, staging, jobs, sources, grid;
-  metal::MetalBuffer routeBias; // experiment (I310): EC_ROUTE_BIAS, F32 [blocks][experts]
+  metal::MetalBuffer routeBias; // experiment (I310): EC_ROUTE_BIAS, F32 [blocks][experts], while pushed; else zeros
+  std::vector<float> push;
+  bool pushed = false;
   // The prediction of the next block's routes: fp32 router scores, then each row's experts and
   // weights. predictionSum: each expert's summed weight, negative when none.
   metal::MetalBuffer predictionScores, predictionRoutes, predictionWeights;
@@ -1385,8 +1388,10 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), tableBytes / sizeof(uint32_t), MOE_SLOT_ABSENT);
   if (const char *path = std::getenv("EC_ROUTE_BIAS")) {
     impl.routeBias = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/route-bias");
+    std::memset(impl.routeBias.contents(), 0, tableBytes);
+    impl.push.resize(tableBytes / sizeof(float));
     std::ifstream file(path, std::ios::binary);
-    if (!file.read(static_cast<char *>(impl.routeBias.contents()), std::streamsize(tableBytes)) || file.peek() != EOF)
+    if (!file.read(reinterpret_cast<char *>(impl.push.data()), std::streamsize(tableBytes)) || file.peek() != EOF)
       throw std::invalid_argument("EC_ROUTE_BIAS is not a float for each expert of each block");
   }
   impl.loadTables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/load-slot-tables");
@@ -1619,6 +1624,18 @@ uint64_t ExpertStore::releaseAboveFloor() {
   if (!impl.mayShrink()) return 0;
   const uint32_t index = impl.shrinkingSize();
   return index == kNoSlot ? 0 : impl.shrink(index, impl.sizes[index].chunks.liveChunks() - 1);
+}
+
+void ExpertStore::pushRoutes(bool on) {
+  Impl &impl = *impl_;
+  if (impl.push.empty() || impl.pushed == on) return;
+  auto *bias = static_cast<float *>(impl.routeBias.contents());
+  if (on)
+    std::ranges::copy(impl.push, bias);
+  else
+    std::fill_n(bias, impl.push.size(), 0.0F);
+  impl.pushed = on;
+  logLine("event=route_push on=", on ? 1 : 0);
 }
 
 bool ExpertStore::returnLoan(const metal::AllocationAdmission &admit) {

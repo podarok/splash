@@ -54,6 +54,8 @@ public:
   [[nodiscard]] static uint32_t cycleRows() noexcept;
   // The most loads for a prompt's chunks in one command, whose event steps its queue bounds.
   [[nodiscard]] uint32_t commandLoads() const noexcept;
+  // Experiment (I310): the bias of EC_ROUTE_BIAS applies from the next pass on, or no more. No pass may be in flight.
+  void pushRoutes(bool on);
 
   // Points `weights` at the block's slots; its router, shared gate and selection bias, set before, predict routes.
   void bind(uint32_t block, ops::BlockMoeWeights &weights);

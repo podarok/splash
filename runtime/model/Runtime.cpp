@@ -269,6 +269,7 @@ struct Runtime::Impl {
     std::optional<uint32_t> pendingToken;
     // Its thinking under a budget; none once it ended or without one.
     std::optional<Thinking> thinking;
+    bool thoughtOpen = false; // experiment (I310)
     // A constrained request's last prompt row, in the residual stream's element, held until its first token is
     // selected. Cache state never stores it: a cache hit replays one input token to regenerate it.
     std::vector<uint8_t> finalTargetHidden;
@@ -1384,6 +1385,10 @@ struct Runtime::Impl {
     if (entry.pendingToken) entry.tokens.push_back(*entry.pendingToken);
     entry.tokens.insert(entry.tokens.end(), tokens.begin(), tokens.end() - 1);
     entry.pendingToken = tokens.back();
+    // Experiment (I310): the routes are pushed only while this model's thought is open; one request at a time.
+    for (const uint32_t token : tokens)
+      if (token == 34 || token == 35) entry.thoughtOpen = token == 34; // [THINK], [/THINK]
+    if (ExpertStore *store = model.expertStore()) store->pushRoutes(entry.thoughtOpen);
     entry.lookup.append(tokens);
   }
 
@@ -3329,6 +3334,9 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.constraint = request.constraint;
   entry.flags = request.flags;
   entry.thinking = startThinking(request.thinkingBudget, request.flags, request.prompt);
+  for (const uint32_t token : request.prompt)
+    if (token == 34 || token == 35) entry.thoughtOpen = token == 34;
+  if (ExpertStore *store = impl_->model.expertStore()) store->pushRoutes(false); // no push while the prompt is read
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
   std::vector<Impl::ImageState> images;
