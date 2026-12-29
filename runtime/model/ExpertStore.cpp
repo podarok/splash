@@ -448,6 +448,7 @@ struct ExpertStore::Impl {
   // loadTables: the slot tables' copies for the passes after a load. grid:
   // MTLDispatchThreadgroupsIndirectArguments. All Shared.
   metal::MetalBuffer tables, loadTables, staging, jobs, sources, grid;
+  metal::MetalBuffer routeBias; // experiment (I310): EC_ROUTE_BIAS, F32 [blocks][experts]
   // The prediction of the next block's routes: fp32 router scores, then each row's experts and
   // weights. predictionSum: each expert's summed weight, negative when none.
   metal::MetalBuffer predictionScores, predictionRoutes, predictionWeights;
@@ -1382,6 +1383,12 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   const uint64_t tableBytes = uint64_t{shape.experts} * impl.blocks.size() * sizeof(uint32_t);
   impl.tables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/slot-tables");
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), tableBytes / sizeof(uint32_t), MOE_SLOT_ABSENT);
+  if (const char *path = std::getenv("EC_ROUTE_BIAS")) {
+    impl.routeBias = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/route-bias");
+    std::ifstream file(path, std::ios::binary);
+    if (!file.read(static_cast<char *>(impl.routeBias.contents()), std::streamsize(tableBytes)) || file.peek() != EOF)
+      throw std::invalid_argument("EC_ROUTE_BIAS is not a float for each expert of each block");
+  }
   impl.loadTables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/load-slot-tables");
   std::memset(impl.loadTables.contents(), 0, tableBytes);
   const auto predictionBuffer = [&](uint64_t perRow, const char *label) {
@@ -1427,6 +1434,9 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   Impl::Block &streamed = impl.blocks.at(block);
   streamed.router = weights.router;
   streamed.scalarGate = weights.sharedScalarGate;
+  if (impl.routeBias)
+    weights.selectionBias = impl.backend.view(impl.routeBias, uint64_t{block} * impl.shape.experts * sizeof(float),
+                                              uint64_t{impl.shape.experts} * sizeof(float));
   streamed.selectionBias = weights.selectionBias;
   const Impl::Size &size = impl.sizes[streamed.size];
   // Format and size only; the planes are the chunks'.
