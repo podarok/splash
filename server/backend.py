@@ -1057,7 +1057,8 @@ class NativeBackend:
             chat_format.call_open_id
             if job.may_call_tools and chat_format.calls_in_reasoning
             else chat_format.think_end_id,
-            chat_format.budget_start_ids,
+            # Behind an opening's words the prompt no longer ends with the start, which the engine would wait for.
+            () if job.opening else chat_format.budget_start_ids,
         )
 
     def release_weights(self, timeout=5.0):

@@ -445,6 +445,27 @@ class ServingTests(fixtures.HarnessTestCase):
             self.assertEqual(status, 200, payload)
             self.assertEqual(runtime.requests[-1].frame.thinking_budget.tokens, limit)
 
+    def test_a_budget_behind_an_opening_waits_for_no_start(self):
+        # The engine takes a budget with a start as spent where the prompt does not end with it.
+        tokens = family().tokenizer.encode("H[/THINK]4", add_special_tokens=False)
+        for opening, start in ((None, family().chat_format.think_start_ids), ("So, ", ())):
+            with self.subTest(opening=opening):
+                runtime = fixtures.FakeRuntime(fixtures.Plan([tokens]))
+                harness = self.harness(
+                    runtime,
+                    tokenizer=family().tokenizer,
+                    chat_format=family().chat_format,
+                    max_context=4096,
+                    reasoning_opening=opening,
+                )
+                body = fixtures.chat_body(max_tokens=64, thinking_token_budget=5)
+                status, _, payload = harness.request(
+                    "POST", "/v1/chat/completions", body
+                )
+                self.assertEqual(status, 200, payload)
+                budget = runtime.requests[-1].frame.thinking_budget
+                self.assertEqual((budget.tokens, tuple(budget.start)), (5, tuple(start)))
+
     def test_a_step_that_continues_thinks_within_a_cap_behind_the_same_prompt(self):
         app = served_app(reasoning_by_step=64)
         said = called(("a", "weather", "{}"), reasoning_content="why")
