@@ -538,6 +538,38 @@ class OpeningTests(unittest.TestCase):
             with self.subTest(later=later, expected=expected):
                 self.assertEqual(opening(later, messages), expected)
 
+    def test_a_later_opening_names_the_tools_that_answered(self):
+        later = "{tool} says that\n{failed} failed, as\nNow, \nThen, "
+        app = served_app(reasoning_opening="So, ", later_reasoning_opening=later)
+        one, two = ("a", "weather", "{}"), ("b", "time", "{}")
+
+        def opening(*messages):
+            body = {"model": "test-model", "messages": [user("ask"), *messages]}
+            return app.prepare(body, deadline=fixtures.FOREVER).opening
+
+        both = called(one, two)
+        for messages, expected in (
+            ((called(one), result("a", "sun")), "weather says that"),
+            ((both, result("a", "sun"), result("b", "5")), "weather, time says that"),
+            ((both, result("a", "sun"), result("b", "Error: x")), "time failed, as"),
+            ((called(one), result("a", "sun"), user("more")), "Now, "),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(opening(*messages), expected)
+                # Written into the history, it goes out of it again.
+                said = [
+                    {"role": "assistant", "content": "x", "reasoning_content": thought}
+                    for thought in (expected + "yes", "yes")
+                ]
+                prompts = [
+                    app.prepare(
+                        {"model": "test-model", "messages": [user("ask"), each, user("on")]},
+                        deadline=fixtures.FOREVER,
+                    ).prompt_tokens
+                    for each in said
+                ]
+                self.assertEqual(*map(list, prompts))
+
     def test_the_history_loses_the_openings_the_server_wrote(self):
         options = {"reasoning_opening": "So, ", "later_reasoning_opening": "Step {step}: "}
         plain, opened = served_app(), served_app(**options)

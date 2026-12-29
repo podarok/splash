@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import re
 import secrets
 import threading
 from array import array
@@ -47,7 +46,15 @@ from .errors import (
 from .latency import LatencyMetrics
 from .metrics import is_finite_number
 from .output import MAX_STOP_CHARACTERS, REJECTED_CALL_REASONS, Counts
-from .reasoning_steps import ASKED, CONTINUED, FAILED, instructed, step_of
+from .reasoning_steps import (
+    ASKED,
+    CONTINUED,
+    FAILED,
+    instructed,
+    later_opening,
+    openings_pattern,
+    step_of,
+)
 from .replies import OpenTurn
 from .serve_options import STRICT_THINKING_MODES
 from .tokenization import PromptTokenizer, tokenizable, unquoted
@@ -932,15 +939,8 @@ class Frontend:
     @cached_property
     def _openings(self):
         """Matches what --reasoning-opening and the later ones wrote at a reasoning's start."""
-        lines = [
-            self.reasoning_opening,
-            *(self.later_reasoning_opening or "").splitlines(),
-        ]
-        written = sorted({line for line in lines if line and line != "none"}, key=len)
-        step = re.escape("{step}")
-        return re.compile(
-            "|".join(re.escape(line).replace(step, r"\d+") for line in written[::-1])
-        )
+        later = (self.later_reasoning_opening or "").splitlines()
+        return openings_pattern([self.reasoning_opening, *later])
 
     def _without_opening(self, message):
         """`message` without the words this server put before its reasoning. The model would
@@ -1071,13 +1071,12 @@ class Frontend:
             and options.get("reasoning_effort") != "none"
         ):
             opening = self.reasoning_opening
-            step = 1 + sum(message.get("role") == "assistant" for message in messages)
-            if self.later_reasoning_opening is not None and step > 1:
-                # By the step alone, so that a request asked again renders alike.
-                later = self.later_reasoning_opening.splitlines()
-                opening = later[(step - 2) % len(later)].replace("{step}", str(step))
-                if opening == "none":
-                    opening = ""
+            if self.later_reasoning_opening is not None and any(
+                message.get("role") == "assistant" for message in messages
+            ):
+                opening = later_opening(
+                    messages, self.later_reasoning_opening.splitlines()
+                )
         if opening:
             thinking = True
             tokens = tokens + array(

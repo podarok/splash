@@ -76,6 +76,59 @@ def step_of(messages):
     return CONTINUED
 
 
+# What a later opening writes the tools' names in place of, by the step it is for.
+NAMES = {CONTINUED: "{tool}", FAILED: "{failed}"}
+_TOOL_NAME = re.compile(r"[\w.:-]{1,64}")
+
+
+def _answering_tools(messages):
+    """The names of the tools whose results end the messages, those that failed alone if any did; three at most."""
+    ends, calls = [], {}
+    for message in reversed(messages):
+        if message.get("role") == "assistant":
+            calls = {
+                call.get("id"): call.get("function", {}).get("name")
+                for call in message.get("tool_calls") or ()
+            }
+            break
+        ends.append(message)
+    failed = [end for end in ends if result_failed(end.get("content"))]
+    names = (
+        calls.get(end.get("tool_call_id")) or end.get("name")
+        for end in reversed(failed or ends)
+    )
+    known = [name for name in names if name and _TOOL_NAME.fullmatch(name)]
+    return ", ".join(list(dict.fromkeys(known))[:3])
+
+
+def later_opening(messages, lines):
+    """The opening of an answer that is not the first: of the lines for this kind of step, in turn by the number of
+    the answer alone, so that a request asked again renders alike."""
+    number = 1 + sum(message.get("role") == "assistant" for message in messages)
+    mark = NAMES.get(step_of(messages))
+    names = _answering_tools(messages) if mark else ""
+    fit = [line for line in lines if names and mark in line]
+    fit = fit or [line for line in lines if not any(m in line for m in NAMES.values())]
+    if not fit:
+        return ""
+    line = fit[(number - 2) % len(fit)].replace("{step}", str(number))
+    return "" if line == "none" else line.replace(mark or "{tool}", names)
+
+
+def openings_pattern(lines):
+    """Matches what the lines write."""
+    written = sorted({line for line in lines if line and line != "none"}, key=len)
+    names = rf"{_TOOL_NAME.pattern}(?:, {_TOOL_NAME.pattern}){{0,2}}"
+    marks = {"{step}": r"\d+"} | dict.fromkeys(NAMES.values(), names)
+    patterns = []
+    for line in reversed(written):
+        pattern = re.escape(line)
+        for mark, stands in marks.items():
+            pattern = pattern.replace(re.escape(mark), stands)
+        patterns.append(pattern)
+    return re.compile("|".join(patterns))
+
+
 def instructed(messages, text):
     """The messages with the text at the end of the first, a system message, put there if there is none."""
     first = messages[0] if messages else None
