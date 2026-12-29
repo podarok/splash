@@ -387,6 +387,9 @@ OPTIONS = {
         "--reasoning-by-step", {"0": 0, "1024": 1024}, ("-1", "1.5", "on")
     ),
     "--reasoning-opening": values("--reasoning-opening", {"So, ": "So, "}, ("", " ")),
+    "--later-reasoning-opening": values(
+        "--later-reasoning-opening", {"none": "none"}, ("", " ")
+    ),
     "--reasoning-instruction": values(
         "--reasoning-instruction", {"Reason so.": "Reason so."}, ("", " ")
     ),

@@ -1513,6 +1513,7 @@ def main():
             reasoning_by_step=args.reasoning_by_step,
             reasoning_instruction=args.reasoning_instruction,
             reasoning_opening=args.reasoning_opening,
+            later_reasoning_opening=args.later_reasoning_opening,
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.

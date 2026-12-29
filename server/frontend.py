@@ -220,6 +220,7 @@ class Frontend:
         reasoning_by_step=None,
         reasoning_instruction=None,
         reasoning_opening=None,
+        later_reasoning_opening=None,
     ):
         # What the engine reported when it became ready. A relaunch may lower the context: read max_context for that.
         served = backend.runtime.capabilities
@@ -280,6 +281,7 @@ class Frontend:
         self.continued_thinking = reasoning_by_step
         self.reasoning_instruction = reasoning_instruction
         self.reasoning_opening = reasoning_opening
+        self.later_reasoning_opening = later_reasoning_opening
         # What each request answered, under --reasoning-by-step; None without it.
         self.reasoning_steps = (
             None if reasoning_by_step is None else Counts((ASKED, FAILED, CONTINUED))
@@ -1041,7 +1043,14 @@ class Frontend:
             and not thinking
             and options.get("reasoning_effort") != "none"
         ):
-            opening, thinking = self.reasoning_opening, True
+            opening = self.reasoning_opening
+            # Where every reasoning of the history begins alike, the model may go on by repeating an old one.
+            if self.later_reasoning_opening is not None and opening in rendered:
+                step = 1 + sum(message.get("role") == "assistant" for message in messages)
+                later = self.later_reasoning_opening
+                opening = "" if later == "none" else later.replace("{step}", str(step))
+        if opening:
+            thinking = True
             tokens = tokens + array(
                 tokens.typecode,
                 [*self.chat_format.think_start_ids, *self._tokenize(opening)],

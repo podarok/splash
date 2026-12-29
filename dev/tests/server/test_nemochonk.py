@@ -515,6 +515,26 @@ class OpeningTests(unittest.TestCase):
         self.assertEqual(none.prompt_tokens, job(plain, "none").prompt_tokens)
         self.assertEqual((none.thinking, none.opening), (False, ""))
 
+    def test_a_history_with_the_opening_takes_the_later_one(self):
+        said = {"role": "assistant", "reasoning_content": "So, yes.", "content": "Done."}
+        chat = [user("ask"), said, user("more")]
+
+        def opening(later, messages):
+            app = served_app(reasoning_opening="So, ", later_reasoning_opening=later)
+            body = {"model": "test-model", "messages": messages}
+            job = app.prepare(body, deadline=fixtures.FOREVER)
+            self.assertEqual(job.thinking, bool(job.opening))
+            return job.opening
+
+        for later, messages, expected in (
+            ("Step {step}: ", chat[:1], "So, "),
+            ("Step {step}: ", chat, "Step 2: "),
+            ("none", chat, ""),
+            (None, chat, "So, "),
+        ):
+            with self.subTest(later=later, expected=expected):
+                self.assertEqual(opening(later, messages), expected)
+
     def test_the_client_reads_the_opening_as_reasoning(self):
         reader = OutputReader(
             family().chat_format, None, "id", thinking=True, opening="So, "

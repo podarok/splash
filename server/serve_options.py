@@ -981,6 +981,18 @@ SERVE_OPTIONS = (
         ),
     ),
     ServeOption(
+        "--later-reasoning-opening",
+        "api",
+        dict(
+            type=parse_reasoning_instruction,
+            metavar="TEXT",
+            help="the first words in place of --reasoning-opening once the history "
+            "holds those: {step} becomes the number of the answer in the chat, and "
+            "'none' leaves the reasoning unopened; experimental (default: the same "
+            "words)",
+        ),
+    ),
+    ServeOption(
         "--thinking-token-budget",
         "api",
         dict(
