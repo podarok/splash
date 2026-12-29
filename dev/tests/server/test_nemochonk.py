@@ -556,38 +556,22 @@ class OpeningTests(unittest.TestCase):
         ):
             with self.subTest(expected=expected):
                 self.assertEqual(opening(*messages), expected)
-                # Written into the history, it goes out of it again.
-                said = [
-                    {"role": "assistant", "content": "x", "reasoning_content": thought}
-                    for thought in (expected + "yes", "yes")
-                ]
-                prompts = [
-                    app.prepare(
-                        {"model": "test-model", "messages": [user("ask"), each, user("on")]},
-                        deadline=fixtures.FOREVER,
-                    ).prompt_tokens
-                    for each in said
-                ]
-                self.assertEqual(*map(list, prompts))
 
-    def test_the_history_loses_the_openings_the_server_wrote(self):
-        options = {"reasoning_opening": "So, ", "later_reasoning_opening": "Step {step}: "}
-        plain, opened = served_app(), served_app(**options)
-
-        def rendered(app, *thoughts):
-            messages = [user("ask")]
-            for thought in thoughts:
-                said = {"role": "assistant", "content": "So, done."}
-                messages += [said | {"reasoning_content": thought}, user("more")]
+    def test_a_step_s_prompt_begins_with_the_last_one_and_its_opening(self):
+        # The cache serves a prompt only as far as it repeats the last one, so the history keeps the openings.
+        later = "{tool} says that\n{failed} failed, as\nNow, "
+        app = served_app(reasoning_opening="So,", later_reasoning_opening=later)
+        messages, last = [user("ask")], []
+        for number, answer in enumerate(("sun", "Error: x", "rain", "snow")):
             body = {"model": "test-model", "messages": messages}
             job = app.prepare(body, deadline=fixtures.FOREVER)
-            return family().tokenizer.decode(list(job.prompt_tokens)), job.opening
-
-        text, opening = rendered(opened, "So, yes. So, no.", "Step 2: well", "Step two")
-        bare, _ = rendered(plain, "yes. So, no.", "well", "Step two")
-        self.assertEqual(opening, "Step 4: ")
-        # Only the openings at a start go: not those within, not the answer's own words.
-        self.assertEqual(text, bare + "[THINK]Step 4: ")
+            tokens = list(job.prompt_tokens)
+            self.assertEqual(tokens[: len(last)], last)
+            last = tokens
+            call = called(
+                (f"c{number}", "weather", "{}"), reasoning_content=job.opening + " yes."
+            )
+            messages = [*messages, call, result(f"c{number}", answer)]
 
     def test_the_opening_never_reaches_the_answer(self):
         opening = "So, first [THINK] of all: "

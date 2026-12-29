@@ -52,7 +52,6 @@ from .reasoning_steps import (
     FAILED,
     instructed,
     later_opening,
-    openings_pattern,
     step_of,
 )
 from .replies import OpenTurn
@@ -936,23 +935,6 @@ class Frontend:
         )
         print_status(f"Reasoning effort · {effort} is served as {alias}: {reason}")
 
-    @cached_property
-    def _openings(self):
-        """Matches what --reasoning-opening and the later ones wrote at a reasoning's start."""
-        later = (self.later_reasoning_opening or "").splitlines()
-        return openings_pattern([self.reasoning_opening, *later])
-
-    def _without_opening(self, message):
-        """`message` without the words this server put before its reasoning. The model would
-        repeat a history whose every reasoning begins alike, and copy those words elsewhere."""
-        reasoning = message.get("reasoning_content")
-        if not isinstance(reasoning, str):
-            return message
-        opened = self._openings.match(reasoning)
-        if opened is None:
-            return message
-        return message | {"reasoning_content": reasoning[opened.end() :].lstrip()}
-
     def _render_prompt(
         self,
         prompt,
@@ -980,8 +962,6 @@ class Frontend:
             else:
                 tools = prompt.head_tools
                 source = chat_template.declaring_source
-        if self.reasoning_opening is not None:
-            messages = [self._without_opening(message) for message in messages]
         if self.chat_format.results_by_call:
             messages = results_by_call(messages)
         options = template_options(

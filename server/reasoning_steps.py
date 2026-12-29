@@ -115,20 +115,6 @@ def later_opening(messages, lines):
     return "" if line == "none" else line.replace(mark or "{tool}", names)
 
 
-def openings_pattern(lines):
-    """Matches what the lines write."""
-    written = sorted({line for line in lines if line and line != "none"}, key=len)
-    names = rf"{_TOOL_NAME.pattern}(?:, {_TOOL_NAME.pattern}){{0,2}}"
-    marks = {"{step}": r"\d+"} | dict.fromkeys(NAMES.values(), names)
-    patterns = []
-    for line in reversed(written):
-        pattern = re.escape(line)
-        for mark, stands in marks.items():
-            pattern = pattern.replace(re.escape(mark), stands)
-        patterns.append(pattern)
-    return re.compile("|".join(patterns))
-
-
 def instructed(messages, text):
     """The messages with the text at the end of the first, a system message, put there if there is none."""
     first = messages[0] if messages else None
