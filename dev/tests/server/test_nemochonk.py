@@ -529,6 +529,9 @@ class OpeningTests(unittest.TestCase):
         for later, messages, expected in (
             ("Step {step}: ", chat[:1], "So, "),
             ("Step {step}: ", chat, "Step 2: "),
+            ("First, \nNow, ", chat, "First, "),
+            ("First, \nNow, ", [*chat, said, user("on")], "Now, "),
+            ("First, \nNow, ", [*chat, said, user("on"), said, user("on")], "First, "),
             ("none", chat, ""),
             (None, chat, "So, "),
         ):

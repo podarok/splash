@@ -1047,8 +1047,11 @@ class Frontend:
             # Where every reasoning of the history begins alike, the model may go on by repeating an old one.
             if self.later_reasoning_opening is not None and opening in rendered:
                 step = 1 + sum(message.get("role") == "assistant" for message in messages)
-                later = self.later_reasoning_opening
-                opening = "" if later == "none" else later.replace("{step}", str(step))
+                # By the step alone, so that a request asked again renders alike.
+                later = self.later_reasoning_opening.splitlines()
+                opening = later[(step - 2) % len(later)].replace("{step}", str(step))
+                if opening == "none":
+                    opening = ""
         if opening:
             thinking = True
             tokens = tokens + array(
