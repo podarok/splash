@@ -14,7 +14,7 @@ from server.chat_format import NEMOCHONK
 from server.dialects import scoring
 from server.errors import APIError
 from server.output import OutputReader
-from server.reasoning_steps import step_of
+from server.reasoning_steps import later_opening, step_of
 
 CITY = {
     "type": "object",
@@ -667,6 +667,50 @@ class StepTests(unittest.TestCase):
         ):
             with self.subTest(messages=messages):
                 self.assertEqual(step_of(messages), expected)
+
+    def test_a_notice_of_the_client_is_no_person_s_message(self):
+        ask, said = user("ask"), {"role": "assistant", "content": ""}
+        limit = (
+            "Your last response hit the output token limit (stop reason: length). "
+            "Do not apologize, recap, or repeat yourself."
+        )
+
+        def ran(state, text, kind="shell"):
+            return (
+                f'<background-result kind="{kind}" id="sh_1" state="{state}" '
+                f'command="a > b\nc">\n{text}\n</background-result>'
+            )
+
+        ok, error = result("a", "ok"), result("a", "Error: x")
+        note = {"role": "system", "content": "The tools have changed."}
+        for expected, ends in (
+            ("continued", [user(limit)]),
+            ("continued", [user([{"type": "text", "text": limit}])]),
+            ("continued", [user("The server restarted while you were working. Go on."), note]),
+            ("continued", [user(ran("completed", "x\n\nExit code: 0"))]),
+            ("continued", [ok, note]),
+            ("continued", [ok, user(ran("completed", "x")), user(limit)]),
+            ("failed", [user(ran("completed", "x\n\nExit code: 1"))]),
+            ("failed", [user(ran("error", "Model unavailable", "subagent"))]),
+            ("failed", [error, user(limit)]),
+            # A person who writes beside a notice, or quotes one, is still asked for.
+            ("asked", [note]),
+            ("asked", [user(limit), ask]),
+            ("asked", [ask, user(limit)]),
+            ("asked", [user([{"type": "text", "text": limit}, {"type": "image"}])]),
+            ("asked", [user(limit + "\nWhy?")]),
+            ("asked", [user("Why? " + limit)]),
+            ("asked", [user(ran("completed", "x") + "\nWhy?")]),
+        ):
+            with self.subTest(ends=ends):
+                self.assertEqual(step_of([ask, said, *ends]), expected)
+
+    def test_a_failed_notice_does_not_name_the_tool_that_ended_well(self):
+        failed = user('<subagent sessionID="s" state="error">\nx\n</subagent>')
+        messages = [user("ask"), called(("a", "weather", "{}")), result("a", "ok")]
+        lines = ["{failed} failed", "{tool} ended", "so"]
+        self.assertEqual(later_opening(messages, lines), "weather ended")
+        self.assertEqual(later_opening([*messages, failed], lines), "so")
 
 
 if __name__ == "__main__":

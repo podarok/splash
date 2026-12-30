@@ -59,21 +59,53 @@ def result_failed(content):
     )
 
 
+# What opencode tells the model by itself, in the user's role: each is a paragraph alone.
+_NOTICES = (
+    "Your last response hit the output token limit",
+    "The server restarted while you were working.",
+    "Summarize the task tool output above and continue with your task.",
+    "Continue if you have next steps, or stop and ask for clarification",
+)
+
+# The result of a command or an agent that opencode ran beside the chat, in the user's role too.
+_BACKGROUND = re.compile(
+    r"<(background-result|subagent|shell) (?:kind=\"\w+\" )?(?:id|sessionID)=\"\w+\" state=\"(\w+)\""
+    r"(.*)</\1>",
+    re.DOTALL,
+)
+
+
+def _notice(content):
+    """What a user message is that the client wrote and no person: CONTINUED or FAILED; None for a person's."""
+    # An image, or words around the notice, leave the message to the person.
+    if isinstance(content, list) and any(part.get("type") != "text" for part in content):
+        return None
+    text = _text(content).strip()
+    if text.startswith(_NOTICES) and "\n" not in text:
+        return CONTINUED
+    if (result := _BACKGROUND.fullmatch(text)) is None:
+        return None
+    failed = result[2] == "error" or result_failed(result[3])
+    return FAILED if failed else CONTINUED
+
+
+def _end_of(message):
+    """What one message behind the last answer asks for."""
+    if message.get("role") == "tool":
+        return FAILED if result_failed(message.get("content")) else CONTINUED
+    return _notice(message.get("content")) or ASKED
+
+
 def step_of(messages):
-    """What the model answers: a person (or anything but tool results), a failed tool call, or results that only
-    continue its work."""
-    results = []
+    """What the model answers: a person, a failed tool call, or results and the client's notices that only continue
+    its work. A system message among them changes nothing."""
+    ends = set()
     for message in reversed(messages):
         if message.get("role") == "assistant":
             break
-        if message.get("role") != "tool":
-            return ASKED
-        results.append(message)
-    if not results:
-        return ASKED
-    if any(result_failed(message.get("content")) for message in results):
-        return FAILED
-    return CONTINUED
+        if message.get("role") != "system":
+            ends.add(_end_of(message))
+    return next((step for step in (ASKED, FAILED, CONTINUED) if step in ends), ASKED)
 
 
 # What a later opening writes the tools' names in place of, by the step it is for.
@@ -92,7 +124,7 @@ def _answering_tools(messages):
             }
             break
         ends.append(message)
-    failed = [end for end in ends if result_failed(end.get("content"))]
+    failed = [end for end in ends if _end_of(end) == FAILED]
     names = (
         calls.get(end.get("tool_call_id")) or end.get("name")
         for end in reversed(failed or ends)
