@@ -69,7 +69,7 @@ _NOTICES = (
 
 # The result of a command or an agent that opencode ran beside the chat, in the user's role too.
 _BACKGROUND = re.compile(
-    r"<(background-result|subagent|shell) (?:kind=\"\w+\" )?(?:id|sessionID)=\"\w+\" state=\"(\w+)\""
+    r"<(background-result|subagent|shell) (?:kind=\"\w+\" )?(?:id|sessionID)=\"\w+\" state=\"(\w+)(?:\".*?)?\">"
     r"(.*)</\1>",
     re.DOTALL,
 )

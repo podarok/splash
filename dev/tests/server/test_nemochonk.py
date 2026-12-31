@@ -691,6 +691,8 @@ class StepTests(unittest.TestCase):
             ("continued", [ok, note]),
             ("continued", [ok, user(ran("completed", "x")), user(limit)]),
             ("failed", [user(ran("completed", "x\n\nExit code: 1"))]),
+            ("failed", [user(ran("completed", "Error: no such file"))]),
+            ("failed", [user('<shell id="a" state="completed">\nError: x\n</shell>')]),
             ("failed", [user(ran("error", "Model unavailable", "subagent"))]),
             ("failed", [error, user(limit)]),
             # A person who writes beside a notice, or quotes one, is still asked for.
