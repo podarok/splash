@@ -59,12 +59,13 @@ def result_failed(content):
     )
 
 
-# What opencode tells the model by itself, in the user's role: each is a paragraph alone.
+# How what opencode tells the model by itself begins, in the user's role: each is a paragraph alone. Far enough into it
+# that a person who asks about one does not write the same.
 _NOTICES = (
-    "Your last response hit the output token limit",
-    "The server restarted while you were working.",
+    "Your last response hit the output token limit (stop reason: ",
+    "The server restarted while you were working. Continue from where you left off",
     "Summarize the task tool output above and continue with your task.",
-    "Continue if you have next steps, or stop and ask for clarification",
+    "Continue if you have next steps, or stop and ask for clarification if you are unsure",
 )
 
 # The result of a command or an agent that opencode ran beside the chat, in the user's role too. The command stands in the

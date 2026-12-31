@@ -693,6 +693,7 @@ class StepTests(unittest.TestCase):
             "Your last response hit the output token limit (stop reason: length). "
             "Do not apologize, recap, or repeat yourself."
         )
+        restarted = "The server restarted while you were working."
 
         def ran(state, text, kind="shell"):
             return (
@@ -705,7 +706,7 @@ class StepTests(unittest.TestCase):
         for expected, ends in (
             ("continued", [user(limit)]),
             ("continued", [user([{"type": "text", "text": limit}])]),
-            ("continued", [user("The server restarted while you were working. Go on."), note]),
+            ("continued", [user(restarted + " Continue from where you left off."), note]),
             ("continued", [user(ran("completed", "x\n\nExit code: 0"))]),
             ("continued", [ok, note]),
             ("continued", [ok, user(ran("completed", "x")), user(limit)]),
@@ -725,6 +726,8 @@ class StepTests(unittest.TestCase):
             ("asked", [user([{"type": "text", "text": limit}, {"type": "image"}])]),
             ("asked", [user(limit + "\nWhy?")]),
             ("asked", [user("Why? " + limit)]),
+            ("asked", [user(restarted + " Did the edit save?")]),
+            ("asked", [user("Your last response hit the output token limit, so be brief")]),
             ("asked", [user(ran("completed", "x") + "\nWhy?")]),
         ):
             with self.subTest(ends=ends):
