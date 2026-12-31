@@ -20,20 +20,24 @@ namespace splash::model {
 inline constexpr std::string_view kPredictorAdapter = "mtp", kDFlashAdapter = "dflash";
 
 // A drafter's output x behind a token of `behind` reaches the head as x + |x| up^T tanh(down x / |x|), |x| its root
-// mean square; `down` and `up` are [rank][hidden]. A DFlash2 draft's block is behind its anchor.
+// mean square; `down` and `up` are [rank][hidden]. A DFlash2 draft's block is behind its anchor. An adapter may have
+// several modules, each with tokens of its own: `down` and `up` then hold one after another, [module][rank][hidden].
 struct PredictorAdapter final {
   uint32_t rank = 0;
   std::vector<uint32_t> behind;
   std::vector<float> down, up;
+  // The module of each of `behind`, from 1; empty: all are the first's.
+  std::vector<uint8_t> modules{};
 };
 
 // The line "# splash-DRAFTER-adapter v1 vocab=V width=H rank=R behind=N", then little-endian N token ids (uint32) and the
-// floats of `down` and of `up`. Throws WeightStoreError for a file of another drafter, model or size, a token off the
-// vocabulary and a value that is not finite.
+// floats of `down` and of `up`. Files of one rank in a row, as cat joins them, are the modules of one adapter. Throws
+// WeightStoreError for a file of another drafter, model or size, a token off the vocabulary or of two modules and a value
+// that is not finite.
 [[nodiscard]] PredictorAdapter readPredictorAdapter(const std::filesystem::path &path, uint32_t vocabulary,
                                                     uint32_t hidden, std::string_view drafter = kPredictorAdapter);
 
-// PredictorAdapter's: a byte a token, set for those it acts behind, and two float32 [rank][hidden].
+// PredictorAdapter's: a byte a token, the module that acts behind it or 0, and two float32 [module][rank][hidden].
 struct PredictorAdapterWeights final {
   metal::MetalBuffer behind, down, up;
   uint32_t rank = 0;

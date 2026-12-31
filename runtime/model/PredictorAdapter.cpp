@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 
 namespace splash::model {
@@ -18,34 +19,47 @@ PredictorAdapter readPredictorAdapter(const std::filesystem::path &path, uint32_
   };
   std::ifstream file(path, std::ios::binary);
   if (!file) refuse("cannot be opened");
-  std::string header;
-  std::getline(file, header);
   const std::string start = "# splash-" + kind + " v1 vocab=" + std::to_string(vocabulary) +
                             " width=" + std::to_string(hidden) + " rank=";
-  if (!header.starts_with(start)) refuse("the header does not start with \"" + start + "\"");
-  uint32_t rank = 0, behind = 0;
-  const char *const end = header.data() + header.size();
-  const auto ranked = std::from_chars(header.data() + start.size(), end, rank);
-  constexpr std::string_view mark = " behind=";
-  if (ranked.ec != std::errc{} || !std::string_view(ranked.ptr, end).starts_with(mark))
-    refuse("the header has no rank and count of tokens");
-  const auto counted = std::from_chars(ranked.ptr + mark.size(), end, behind);
-  if (counted.ec != std::errc{} || counted.ptr != end) refuse("the header has no count of tokens");
-  if (!rank || rank > SPLASH_PREDICTOR_ADAPTER_MOST_RANK)
-    refuse("the rank is not from 1 to " + std::to_string(SPLASH_PREDICTOR_ADAPTER_MOST_RANK));
-  if (!behind || behind > vocabulary) refuse("the count of tokens is not one of the vocabulary");
-  PredictorAdapter result{rank, std::vector<uint32_t>(behind), std::vector<float>(uint64_t{rank} * hidden),
-                          std::vector<float>(uint64_t{rank} * hidden)};
-  const auto read = [&](auto &values) {
-    const auto bytes = static_cast<std::streamsize>(values.size() * sizeof(values[0]));
-    if (!file.read(reinterpret_cast<char *>(values.data()), bytes)) refuse("is shorter than its header says");
-  };
-  read(result.behind);
-  read(result.down);
-  read(result.up);
-  if (file.peek() != std::ifstream::traits_type::eof()) refuse("is longer than its header says");
-  if (std::ranges::any_of(result.behind, [&](uint32_t id) { return id >= vocabulary; }))
-    refuse("holds a token id off the vocabulary");
+  PredictorAdapter result;
+  std::vector<bool> taken(vocabulary);
+  uint32_t module = 0;
+  do {
+    if (++module > std::numeric_limits<uint8_t>::max()) refuse("has too many modules");
+    std::string header;
+    std::getline(file, header);
+    if (!header.starts_with(start)) refuse("the header does not start with \"" + start + "\"");
+    uint32_t rank = 0, behind = 0;
+    const char *const end = header.data() + header.size();
+    const auto ranked = std::from_chars(header.data() + start.size(), end, rank);
+    constexpr std::string_view mark = " behind=";
+    if (ranked.ec != std::errc{} || !std::string_view(ranked.ptr, end).starts_with(mark))
+      refuse("the header has no rank and count of tokens");
+    const auto counted = std::from_chars(ranked.ptr + mark.size(), end, behind);
+    if (counted.ec != std::errc{} || counted.ptr != end) refuse("the header has no count of tokens");
+    if (!rank || rank > SPLASH_PREDICTOR_ADAPTER_MOST_RANK)
+      refuse("the rank is not from 1 to " + std::to_string(SPLASH_PREDICTOR_ADAPTER_MOST_RANK));
+    if (module > 1 && rank != result.rank) refuse("its modules are of different ranks");
+    if (!behind || behind > vocabulary) refuse("the count of tokens is not one of the vocabulary");
+    result.rank = rank;
+    const auto read = [&](auto &values, uint64_t count) {
+      const size_t held = values.size();
+      values.resize(held + count);
+      const auto bytes = static_cast<std::streamsize>(count * sizeof(values[0]));
+      if (!file.read(reinterpret_cast<char *>(values.data() + held), bytes)) refuse("is shorter than its header says");
+    };
+    read(result.behind, behind);
+    read(result.down, uint64_t{rank} * hidden);
+    read(result.up, uint64_t{rank} * hidden);
+    result.modules.resize(result.behind.size(), static_cast<uint8_t>(module));
+    for (const uint32_t id : std::span(result.behind).last(behind)) {
+      if (id >= vocabulary) refuse("holds a token id off the vocabulary");
+      if (taken[id]) refuse("names a token twice");
+      taken[id] = true;
+    }
+    if (const auto next = file.peek(); next != std::ifstream::traits_type::eof() && next != '#')
+      refuse("is longer than its header says");
+  } while (!file.eof());
   const auto finite = [](float value) { return std::isfinite(value); };
   if (!std::ranges::all_of(result.down, finite) || !std::ranges::all_of(result.up, finite))
     refuse("holds a value that is not finite");
@@ -68,7 +82,8 @@ PredictorAdapterWeights loadAdapter(metal::MetalBackend &backend, const Predicto
   std::ranges::copy(adapter.up, static_cast<float *>(loaded.up.contents()));
   auto *const behind = static_cast<uint8_t *>(loaded.behind.contents());
   std::fill_n(behind, vocabulary, uint8_t{0});
-  for (const uint32_t token : adapter.behind) behind[token] = 1;
+  for (size_t place = 0; place < adapter.behind.size(); ++place)
+    behind[adapter.behind[place]] = adapter.modules.empty() ? 1 : adapter.modules[place];
   return loaded;
 }
 

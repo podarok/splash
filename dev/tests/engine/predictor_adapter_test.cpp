@@ -48,6 +48,19 @@ void files() {
   bad = adapter;
   bad.up[9] = std::numeric_limits<float>::quiet_NaN();
   rejects([&] { read(bad); }, "not finite", "an adapter with a NaN was accepted");
+
+  PredictorAdapter second = adapter;
+  second.behind = {8, 9, 10};
+  std::ranges::reverse(second.down);
+  const auto file = [](const PredictorAdapter &from, uint32_t rank) {
+    return splash::test::adapterFile(from, rank, kVocabulary, kHidden);
+  };
+  const PredictorAdapter both = read(adapter, kRank, 0, file(second, kRank));
+  require(both.behind == std::vector<uint32_t>{7, 300, 8, 9, 10} && both.modules == std::vector<uint8_t>{1, 1, 2, 2, 2} &&
+              both.down.size() == 2 * adapter.down.size() && std::ranges::equal(second.down, std::span(both.down).last(second.down.size())),
+          "two modules read otherwise than written");
+  rejects([&] { read(adapter, kRank, 0, file(adapter, kRank)); }, "twice", "a token of two modules was accepted");
+  rejects([&] { read(adapter, kRank, 0, file(second, 4)); }, "different ranks", "modules of two ranks were accepted");
 }
 
 void counts() {

@@ -641,7 +641,8 @@ struct Runtime::Impl {
       counters.draftAdapter = DraftAdapterStats{
           .file = file.value_or("").filename().string(),
           .rank = adapter->rank,
-          .tokens = static_cast<uint32_t>(std::count(behind, behind + adapter->behind.sizeBytes(), 1)),
+          .tokens = static_cast<uint32_t>(adapter->behind.sizeBytes() -
+                                          std::count(behind, behind + adapter->behind.sizeBytes(), 0)),
           .sinceUnixMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count())};
     }
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);

@@ -624,14 +624,11 @@ void checkAdapter(metal::MetalBackend &backend) {
   constexpr uint32_t kRank = 224;
   constexpr std::array<uint32_t, 3> read{300, 8, 7};
   for (const uint32_t hidden : {kHidden, model::NemoChonkLayout{}.hiddenSize}) {
-    const model::PredictorAdapter adapter = test::randomAdapter({7, 300}, kRank, hidden);
-    const model::PredictorAdapterWeights weights{test::sharedBuffer(backend, 512),
-                                                 test::sharedBuffer(backend, adapter.down.size() * 4),
-                                                 test::sharedBuffer(backend, adapter.up.size() * 4), kRank};
-    std::memset(contents<uint8_t>(weights.behind), 0, 512);
-    for (const uint32_t token : adapter.behind) contents<uint8_t>(weights.behind)[token] = 1;
-    std::ranges::copy(adapter.down, contents<float>(weights.down));
-    std::ranges::copy(adapter.up, contents<float>(weights.up));
+    // Two modules, a token each.
+    model::PredictorAdapter adapter = test::randomAdapter({7, 300}, 2 * kRank, hidden);
+    adapter.rank = kRank;
+    adapter.modules = {1, 2};
+    const model::PredictorAdapterWeights weights = model::loadAdapter(backend, adapter, 512);
     const uint64_t bytes = uint64_t{read.size()} * hidden * 2;
     const metal::MetalBuffer input = test::sharedBuffer(backend, bytes), output = test::sharedBuffer(backend, bytes),
                              tokens = test::sharedBuffer(backend, sizeof(read));
@@ -655,7 +652,8 @@ void checkAdapter(metal::MetalBackend &backend) {
       std::transform(in, in + hidden, x.begin(), widenBfloat16);
       want = x;
       const double size = std::sqrt(std::inner_product(x.begin(), x.end(), x.begin(), 0.0) / hidden) + 1e-6;
-      for (uint32_t k = 0; k < kRank; ++k) {
+      const uint32_t from = read[row] == 300 ? kRank : 0;
+      for (uint32_t k = from; k < from + kRank; ++k) {
         const float *down = adapter.down.data() + uint64_t{k} * hidden, *up = adapter.up.data() + uint64_t{k} * hidden;
         const double share = std::tanh(std::inner_product(x.begin(), x.end(), down, 0.0) / size);
         for (uint32_t c = 0; c < hidden; ++c) want[c] += size * share * up[c];
