@@ -644,6 +644,11 @@ struct Runtime::Impl {
           .tokens = static_cast<uint32_t>(adapter->behind.sizeBytes() -
                                           std::count(behind, behind + adapter->behind.sizeBytes(), 0)),
           .sinceUnixMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count())};
+      for (const std::string &name : adapter->names) {
+        const auto module = static_cast<uint8_t>(counters.draftAdapter->modules.size() + 1);
+        counters.draftAdapter->modules.push_back(
+            {name, static_cast<uint32_t>(std::count(behind, behind + adapter->behind.sizeBytes(), module))});
+      }
     }
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);

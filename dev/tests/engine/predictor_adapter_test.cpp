@@ -61,6 +61,16 @@ void files() {
           "two modules read otherwise than written");
   rejects([&] { read(adapter, kRank, 0, file(adapter, kRank)); }, "twice", "a token of two modules was accepted");
   rejects([&] { read(adapter, kRank, 0, file(second, 4)); }, "different ranks", "modules of two ranks were accepted");
+
+  const auto named = [&](const std::string &name) {
+    std::string bytes = file(second, kRank);
+    bytes.insert(bytes.find('\n'), " name=" + name);
+    return read(adapter, kRank, 0, bytes).names;
+  };
+  require(both.names == std::vector<std::string>{"", ""} && named("other-2") == std::vector<std::string>{"", "other-2"},
+          "a module's name reads otherwise than written");
+  for (const std::string &name : {std::string(), std::string("Uk"), std::string("a b"), std::string(33, 'a')})
+    rejects([&] { named(name); }, "the name is not", "a bad name of a module was accepted: " + name);
 }
 
 void counts() {
@@ -77,11 +87,14 @@ void counts() {
           "the judged drafts are counted otherwise");
   const std::array<uint32_t, 6> candidates{1, 9, 2, 9, 5, 9}; // three places of two
   DraftAdapterStats blocks;
-  blocks.noteBlock(true, candidates, 2, std::array<uint32_t, 4>{1, 2, 5, 3});  // all three right
-  blocks.noteBlock(true, candidates, 2, std::array<uint32_t, 3>{1, 9, 5});     // the second is a second choice
-  blocks.noteBlock(false, candidates, 2, std::array<uint32_t, 1>{1});
-  blocks.noteBlock(false, {}, 2, std::array<uint32_t, 1>{1});
-  require(blocks.corrected == DraftAdapterStats::Drafts{5, 4} && blocks.plain == DraftAdapterStats::Drafts{1, 1},
+  blocks.modules = {{"uk", 1}, {"other", 5}};
+  blocks.noteBlock(1, candidates, 2, std::array<uint32_t, 4>{1, 2, 5, 3});  // all three right
+  blocks.noteBlock(2, candidates, 2, std::array<uint32_t, 3>{1, 9, 5});     // the second is a second choice
+  blocks.noteBlock(0, candidates, 2, std::array<uint32_t, 1>{1});
+  blocks.noteBlock(0, {}, 2, std::array<uint32_t, 1>{1});
+  require(blocks.corrected == DraftAdapterStats::Drafts{5, 4, 2} && blocks.plain == DraftAdapterStats::Drafts{1, 1, 1} &&
+              blocks.modules[0].drafts == DraftAdapterStats::Drafts{3, 3, 1} &&
+              blocks.modules[1].drafts == DraftAdapterStats::Drafts{2, 1, 1},
           "the judged blocks are counted otherwise");
 }
 

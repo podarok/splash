@@ -36,7 +36,17 @@ PredictorAdapter readPredictorAdapter(const std::filesystem::path &path, uint32_
     if (ranked.ec != std::errc{} || !std::string_view(ranked.ptr, end).starts_with(mark))
       refuse("the header has no rank and count of tokens");
     const auto counted = std::from_chars(ranked.ptr + mark.size(), end, behind);
-    if (counted.ec != std::errc{} || counted.ptr != end) refuse("the header has no count of tokens");
+    std::string_view name(counted.ptr, end);
+    constexpr std::string_view named = " name=";
+    if (counted.ec != std::errc{} || (!name.empty() && !name.starts_with(named)))
+      refuse("the header has no count of tokens");
+    if (!name.empty()) {
+      name.remove_prefix(named.size());
+      if (name.empty() || name.size() > 32 ||
+          name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string_view::npos)
+        refuse("the name is not 1 to 32 small letters, digits and dashes");
+    }
+    result.names.emplace_back(name);
     if (!rank || rank > SPLASH_PREDICTOR_ADAPTER_MOST_RANK)
       refuse("the rank is not from 1 to " + std::to_string(SPLASH_PREDICTOR_ADAPTER_MOST_RANK));
     if (module > 1 && rank != result.rank) refuse("its modules are of different ranks");
@@ -77,7 +87,8 @@ PredictorAdapterWeights loadAdapter(metal::MetalBackend &backend, const Predicto
   const metal::MetalBuffer buffer =
       backend.allocateBuffer(adapterBytes(adapter, vocabulary), metal::BufferStorage::Shared, "draft adapter");
   PredictorAdapterWeights loaded{backend.view(buffer, 2 * matrix, vocabulary), backend.view(buffer, 0, matrix),
-                                 backend.view(buffer, matrix, matrix), adapter.rank};
+                                 backend.view(buffer, matrix, matrix), adapter.rank, adapter.names};
+  if (loaded.names.empty()) loaded.names.emplace_back();
   std::ranges::copy(adapter.down, static_cast<float *>(loaded.down.contents()));
   std::ranges::copy(adapter.up, static_cast<float *>(loaded.up.contents()));
   auto *const behind = static_cast<uint8_t *>(loaded.behind.contents());

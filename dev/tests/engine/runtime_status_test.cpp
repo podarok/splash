@@ -1026,11 +1026,15 @@ void testDraftAdapterStatus() {
                                                     .rank = 64,
                                                     .tokens = 1,
                                                     .sinceUnixMs = 1000,
-                                                    .corrected = {4, 3},
-                                                    .plain = {2, 1}};
+                                                    .corrected = {4, 3, 2},
+                                                    .plain = {2, 1, 1},
+                                                    .modules = {{"uk", 1, {4, 3, 2}}, {"", 7}}};
   require(statusOf(memoryPlan, {.telemetry = telemetry})
                   .find(",\"draft_adapter\":{\"file\":\"uk.adapter\",\"rank\":64,\"tokens\":1,\"since_unix_ms\":1000,"
-                        "\"corrected\":{\"judged\":4,\"accepted\":3},\"plain\":{\"judged\":2,\"accepted\":1}},") !=
+                        "\"corrected\":{\"judged\":4,\"accepted\":3,\"blocks\":2},"
+                        "\"plain\":{\"judged\":2,\"accepted\":1,\"blocks\":1},\"modules\":["
+                        "{\"name\":\"uk\",\"tokens\":1,\"judged\":4,\"accepted\":3,\"blocks\":2},"
+                        "{\"name\":\"\",\"tokens\":7,\"judged\":0,\"accepted\":0,\"blocks\":0}]},") !=
               std::string::npos,
           "the draft adapter's status differs");
 }

@@ -765,8 +765,11 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     w.key("streamed_experts");
     writeStreamedExperts(w, sample.streamedExperts);
     if (const auto &adapter = sample.telemetry.draftAdapter) {
+      const auto counted = [&](const model::DraftAdapterStats::Drafts &counts) {
+        w.field("judged", counts.judged).field("accepted", counts.accepted).field("blocks", counts.blocks);
+      };
       const auto drafts = [&](std::string_view name, const model::DraftAdapterStats::Drafts &counts) {
-        w.object(name, [&] { w.field("judged", counts.judged).field("accepted", counts.accepted); });
+        w.object(name, [&] { counted(counts); });
       };
       w.object("draft_adapter", [&] {
         w.field("file", adapter->file)
@@ -775,6 +778,13 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
             .field("since_unix_ms", adapter->sinceUnixMs);
         drafts("corrected", adapter->corrected);
         drafts("plain", adapter->plain);
+        w.array("modules", [&] {
+          for (const auto &module : adapter->modules)
+            w.object([&] {
+              w.field("name", module.name).field("tokens", module.tokens);
+              counted(module.drafts);
+            });
+        });
       });
     }
     if (sample.kvSpill) {
