@@ -386,6 +386,16 @@ OPTIONS = {
     "--reasoning-by-step": values(
         "--reasoning-by-step", {"0": 0, "1024": 1024}, ("-1", "1.5", "on")
     ),
+    "--reasoning-after-failure": (
+        [
+            (["--reasoning-by-step=1024", f"--reasoning-after-failure={n}"], n)
+            for n in (0, 4096)
+        ],
+        [
+            ["--reasoning-after-failure=4096"],
+            ["--reasoning-by-step=1024", "--reasoning-after-failure=-1"],
+        ],
+    ),
     "--reasoning-opening": values("--reasoning-opening", {"So, ": "So, "}, ("", " ")),
     "--later-reasoning-opening": values(
         "--later-reasoning-opening", {"none": "none"}, ("", " ")

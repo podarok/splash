@@ -493,6 +493,25 @@ class ServingTests(fixtures.HarnessTestCase):
             app.reasoning_steps.stats(), {"asked": 2, "failed": 1, "continued": 4}
         )
 
+    def test_a_step_behind_a_failed_call_has_a_cap_of_its_own(self):
+        app = served_app(reasoning_by_step=64, reasoning_after_failure=256)
+        said = called(("a", "weather", "{}"), reasoning_content="why")
+
+        def budget(*answer, **fields):
+            messages = [user("ask"), *((said, *answer) if answer else ())]
+            body = {"model": "test-model", "messages": messages}
+            job = app.prepare(body | fields, deadline=fixtures.FOREVER)
+            return job.thinking_token_budget
+
+        failed = result("a", "Error: x")
+        self.assertEqual(budget(failed), 256)
+        self.assertEqual(budget(failed, thinking_token_budget=16), 16)
+        self.assertEqual(budget(failed, thinking_token_budget=4096), 256)
+        self.assertEqual(budget(result("a", "ok")), 64)
+        self.assertIsNone(budget())
+        with self.assertRaises(ValueError):
+            served_app(reasoning_after_failure=256)
+
     def test_a_reasoning_instruction_ends_the_first_system_message(self):
         told, plain = served_app(reasoning_instruction="Reason so."), served_app()
 

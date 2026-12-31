@@ -225,6 +225,7 @@ class Frontend:
         sampling_defaults=None,
         strict_thinking="off",
         reasoning_by_step=None,
+        reasoning_after_failure=None,
         reasoning_instruction=None,
         reasoning_opening=None,
         later_reasoning_opening=None,
@@ -284,8 +285,13 @@ class Frontend:
         if strict_thinking not in STRICT_THINKING_MODES:
             raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
-        # The most tokens a request that only continues a run thinks; None without --reasoning-by-step.
-        self.continued_thinking = reasoning_by_step
+        if reasoning_after_failure is not None and reasoning_by_step is None:
+            raise ValueError("reasoning_after_failure needs reasoning_by_step")
+        # The most tokens a request thinks, by what it answers; none for a person's, nor without --reasoning-by-step.
+        self.step_thinking = {
+            CONTINUED: reasoning_by_step,
+            FAILED: reasoning_after_failure,
+        }
         self.reasoning_instruction = reasoning_instruction
         self.reasoning_opening = reasoning_opening
         self.later_reasoning_opening = later_reasoning_opening
@@ -1117,13 +1123,12 @@ class Frontend:
         )
         if prompt.step is not None:
             self.reasoning_steps.add([prompt.step])
-        if prompt.step == CONTINUED:
+        cap = self.step_thinking.get(prompt.step)
+        if cap is not None:
             # The prompt keeps the effort asked for, so the chat behind it stays cached.
             budget = options.thinking_token_budget
-            if budget is None or budget > self.continued_thinking:
-                options = replace(
-                    options, thinking_token_budget=self.continued_thinking
-                )
+            if budget is None or budget > cap:
+                options = replace(options, thinking_token_budget=cap)
         tools, tool_policy = prompt.tools, prompt.tool_policy
         response_schema, response_validator = (
             prompt.response_schema,

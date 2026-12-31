@@ -1511,6 +1511,7 @@ def main():
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
             reasoning_by_step=args.reasoning_by_step,
+            reasoning_after_failure=args.reasoning_after_failure,
             reasoning_instruction=args.reasoning_instruction,
             reasoning_opening=args.reasoning_opening,
             later_reasoning_opening=args.later_reasoning_opening,

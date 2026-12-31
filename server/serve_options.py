@@ -960,6 +960,16 @@ SERVE_OPTIONS = (
         ),
     ),
     ServeOption(
+        "--reasoning-after-failure",
+        "api",
+        dict(
+            type=parse_thinking_token_budget,
+            metavar="TOKENS",
+            help="with --reasoning-by-step, a request that answers a failed "
+            "call thinks for at most TOKENS; experimental (default: as it asks)",
+        ),
+    ),
+    ServeOption(
         "--reasoning-instruction",
         "api",
         dict(
@@ -1317,6 +1327,8 @@ def check_serve_arguments(parser, args):
             parser.error(f"{option.flag} needs --mtp-predictor")
     if args.draft_adapter is not None and args.mtp_predictor is not None:
         parser.error("--draft-adapter corrects the draft --mtp-predictor replaces")
+    if args.reasoning_after_failure is not None and args.reasoning_by_step is None:
+        parser.error("--reasoning-after-failure needs --reasoning-by-step")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

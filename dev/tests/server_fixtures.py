@@ -1043,6 +1043,7 @@ def main_args(**overrides):
             "thinking_end_text": None,
             "strict_thinking": "off",
             "reasoning_by_step": None,
+            "reasoning_after_failure": None,
             "reasoning_instruction": None,
             "reasoning_opening": None,
             "later_reasoning_opening": None,
