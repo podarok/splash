@@ -739,6 +739,10 @@ class StepTests(unittest.TestCase):
         lines = ["{failed} failed", "{tool} ended", "so"]
         self.assertEqual(later_opening(messages, lines), "weather ended")
         self.assertEqual(later_opening([*messages, failed], lines), "so")
+        # A call without an id is not the notice's either.
+        del messages[1]["tool_calls"][0]["id"], messages[2]["tool_call_id"]
+        self.assertEqual(later_opening(messages, lines), "weather ended")
+        self.assertEqual(later_opening([*messages, failed], lines), "so")
 
 
 if __name__ == "__main__":

@@ -130,6 +130,7 @@ def _answering_tools(messages):
     names = (
         calls.get(end.get("tool_call_id")) or end.get("name")
         for end in reversed(failed or ends)
+        if end.get("role") == "tool"
     )
     known = [name for name in names if name and _TOOL_NAME.fullmatch(name)]
     return ", ".join(list(dict.fromkeys(known))[:3])
