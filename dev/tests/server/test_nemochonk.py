@@ -712,6 +712,10 @@ class StepTests(unittest.TestCase):
             ("failed", [user(ran("completed", "x\n\nExit code: 1"))]),
             ("failed", [user(ran("completed", "Error: no such file"))]),
             ("failed", [user('<shell id="a" state="completed">\nError: x\n</shell>')]),
+            # What the tag looks like further on, in the command or in its output, does not end it.
+            ("failed", [user('<shell id="a" state="completed">\nError: x\n<a href="y">z</a>\n</shell>')]),
+            ("failed", [user('<shell id="a" state="completed" command="echo "a">b">\nError: x\n</shell>')]),
+            ("continued", [user('<shell id="a" state="completed" command="grep "x" y">\nz\n</shell>')]),
             ("failed", [user(ran("error", "Model unavailable", "subagent"))]),
             ("failed", [error, user(limit)]),
             # A person who writes beside a notice, or quotes one, is still asked for.

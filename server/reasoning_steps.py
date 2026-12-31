@@ -67,9 +67,10 @@ _NOTICES = (
     "Continue if you have next steps, or stop and ask for clarification",
 )
 
-# The result of a command or an agent that opencode ran beside the chat, in the user's role too.
+# The result of a command or an agent that opencode ran beside the chat, in the user's role too. The command stands in the
+# tag with its own quotes as they are, so the tag ends where a line does.
 _BACKGROUND = re.compile(
-    r"<(background-result|subagent|shell) (?:kind=\"\w+\" )?(?:id|sessionID)=\"\w+\" state=\"(\w+)(?:\".*?)?\">"
+    r"<(background-result|subagent|shell) (?:kind=\"\w+\" )?(?:id|sessionID)=\"\w+\" state=\"(\w+)\b.*?\">\n"
     r"(.*)</\1>",
     re.DOTALL,
 )
