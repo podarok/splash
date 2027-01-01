@@ -224,6 +224,13 @@ OPTIONS = {
             [PREDICTOR, f"--draft-adapter={__file__}"],
         ],
     ),
+    "--draft-keep-list": (
+        [([f"--draft-keep-list={__file__}"], Path(__file__))],
+        [
+            ["--draft-keep-list=/no/such.list"],
+            [PREDICTOR, f"--draft-keep-list={__file__}"],
+        ],
+    ),
     "--mtp-second-draft-at": (
         [
             ([PREDICTOR, f"--mtp-second-draft-at={percent}"], percent)
@@ -586,7 +593,12 @@ class ServeOptionsTests(unittest.TestCase):
     def test_launcher_forwards_exactly_what_the_server_parses(self):
         # Every option at once, but for those refused together, each without the other.
         for left_out in (
-            ("--default-reasoning-effort", "--disable-ane", "--draft-adapter"),
+            (
+                "--default-reasoning-effort",
+                "--disable-ane",
+                "--draft-adapter",
+                "--draft-keep-list",
+            ),
             (
                 "--reasoning-effort",
                 "--recalibrate-ane",

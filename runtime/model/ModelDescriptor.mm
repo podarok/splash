@@ -1445,6 +1445,13 @@ ModelDescriptor withDraftAdapter(ModelDescriptor model, const std::filesystem::p
   return model;
 }
 
+ModelDescriptor withDraftKeepList(ModelDescriptor model, const std::filesystem::path &list) {
+  if (!model.draft.layers) throw std::invalid_argument("a draft keep-list shortens the head of a DFlash2 draft alone");
+  static_cast<void>(readDraftKeepList(list, model.draft.vocabularySize));
+  model.draftKeepList = list;
+  return model;
+}
+
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);

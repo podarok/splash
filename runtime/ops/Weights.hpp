@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -254,6 +255,9 @@ public:
   // or the leading inputs of every row, without LoRA: the caller must add that update over all inputs.
   [[nodiscard]] Projection rows(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const;
   [[nodiscard]] Projection leadingInputs(uint32_t inputs) const;
+  // A copy, made by the CPU, of the rows `kept`, whole tiles of them, of a loaded projection of one quantized tensor.
+  [[nodiscard]] Projection gathered(metal::MetalBackend &backend, std::span<const uint32_t> kept,
+                                    std::string_view label) const;
   // Reads split planes by their leading bits alone.
   [[nodiscard]] Projection leadingBits() const;
   // Whether Linear::addRankedHead takes it at `rows`: one row group's at most, as past it top-k ranks cost more than a

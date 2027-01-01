@@ -151,6 +151,8 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
                                        layout.vocabularySize);
     result.draft.actualAllocatedBytes += metal::allocationDelta(baseline, backend.memoryStats().allocatedBytes);
   }
+  if (result.descriptor.draftKeepList)
+    result.draft.keep = readDraftKeepList(*result.descriptor.draftKeepList, result.draft.layout.vocabularySize);
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -79,6 +81,29 @@ DFlashDraftRing::DFlashDraftRing(metal::MetalBackend &backend, std::shared_ptr<S
     }
 }
 
+std::vector<uint32_t> readDraftKeepList(const std::filesystem::path &path, uint32_t vocabulary) {
+  const auto refuse = [&](const std::string &cause) {
+    throw WeightStoreError("the draft keep-list " + path.string() + ": " + cause);
+  };
+  std::ifstream file(path);
+  if (!file) refuse("cannot be opened");
+  const std::string header = "# splash-draft-list v1 vocab=" + std::to_string(vocabulary);
+  std::string line;
+  if (!std::getline(file, line) || line != header) refuse("the first line is not \"" + header + "\"");
+  std::vector<uint32_t> tokens;
+  while (std::getline(file, line)) {
+    uint32_t token = 0;
+    const char *const end = line.data() + line.size();
+    const auto [read, error] = std::from_chars(line.data(), end, token);
+    if (error != std::errc{} || read != end || token >= vocabulary || (!tokens.empty() && token <= tokens.back()))
+      refuse("line " + std::to_string(tokens.size() + 2) + " is not a token id above the one before it");
+    tokens.push_back(token);
+  }
+  if (tokens.empty() || tokens.size() % QUANT_TILE_ROWS)
+    refuse("holds " + std::to_string(tokens.size()) + " tokens, not a multiple of " + std::to_string(QUANT_TILE_ROWS));
+  return tokens;
+}
+
 DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBlock,
                          metal::MetalBackend &backend,
                          const ops::ExecutionPlans &operators,
@@ -95,6 +120,18 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBloc
        (subset != ops::DraftVocabulary{} || narrowSubset != ops::DraftVocabulary{})))
     throw std::invalid_argument("a draft's head finish holds its tokens, a padded head's over its whole vocabulary");
   constexpr ops::DraftVocabulary whole{};
+  if (!weights.keep.empty()) {
+    // The listed rows lie together in a copy, a tenth of the head to read. Every lane proposes from them.
+    if (weights.keep.back() >= finish.tokens) throw std::invalid_argument("a draft's keep-list lies in its vocabulary");
+    const auto rows = static_cast<uint32_t>(weights.keep.size());
+    vocabularies_.push_back({whole,
+                             {{{0, rows}, {}}},
+                             head.gathered(backend, weights.keep, "draft kept head").plannedAs(head.outputSize)});
+    kept_ = backend.allocateBuffer(weights.keep.size() * sizeof(uint32_t), metal::BufferStorage::Shared,
+                                   "draft kept tokens");
+    std::ranges::copy(weights.keep, static_cast<uint32_t *>(kept_.contents()));
+    return;
+  }
   if (narrowSubset != whole && (subset == whole || narrowSubset.leading > subset.leading ||
                                 narrowSubset.trailing < subset.trailing))
     throw std::invalid_argument("a draft's narrower subset is a part of its subset");
@@ -137,6 +174,7 @@ DFlashDraftStep DFlashDraft::step(std::span<const std::span<const uint32_t>> tok
 
 ops::DraftLogits DFlashDraft::logits(const DFlashDraftStep &step) const {
   ops::DraftLogits result;
+  result.kept = kept_;
   for (size_t place = 0; place < step.lanes.size(); ++place) result.places[step.order[place]] = static_cast<uint8_t>(place);
   uint64_t first = 0;
   for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {

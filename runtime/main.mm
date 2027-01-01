@@ -137,7 +137,7 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--experts-per-token N]"
       " [--mtp-predictor FILE] [--mtp-adapter FILE] [--mtp-second-draft-at PERCENT]"
-      " [--draft-adapter FILE]"
+      " [--draft-adapter FILE] [--draft-keep-list FILE]"
       " [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS] [--loop-adapter DIRECTORY]");

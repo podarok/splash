@@ -102,6 +102,10 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
     result.draftBytes += adapterBytes(readPredictorAdapter(*descriptor.draftAdapter, descriptor.draft.vocabularySize,
                                                            descriptor.draft.hiddenSize, kDFlashAdapter),
                                       descriptor.draft.vocabularySize);
+  // The draft copies the kept rows of the target's head, whose bytes are at most those of Q8_0.
+  if (descriptor.draftKeepList)
+    result.draftBytes += readDraftKeepList(*descriptor.draftKeepList, descriptor.draft.vocabularySize).size() *
+                         (uint64_t{descriptor.draft.hiddenSize} * 17 / 16 + sizeof(uint32_t));
   result.loadedBytes += result.draftBytes;
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));

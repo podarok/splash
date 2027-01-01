@@ -310,6 +310,35 @@ void anAdapterCorrectsItsLanesAlone(MetalBackend &backend, const ops::ExecutionP
   requireAsAlone(backend, plans, adapted, lanes);
 }
 
+// With a keep-list of every other token, a position's candidates are the kept ones of the whole head's, in their order
+// and with their scores, and then other kept tokens.
+void aKeepListNarrowsTheHead(MetalBackend &backend, const ops::ExecutionPlans &plans, const Draft &draft) {
+  Draft kept(backend);
+  for (uint32_t token = 1; token < kVocabulary; token += 2) kept.weights.keep.push_back(token);
+  const std::vector<Lane> lanes{laneOf(0, kWholeText), laneOf(1, kWholeText)};
+  const Proposals whole = run(backend, plans, draft, lanes), step = run(backend, plans, kept, lanes);
+  uint32_t compared = 0;
+  for (uint32_t lane = 0; lane < lanes.size(); ++lane)
+    for (uint32_t position = 0; position < kPositions; ++position) {
+      const uint32_t at = position * SPLASH_DRAFT_CANDIDATES;
+      const uint32_t *all = whole.of<uint32_t>(whole.buffers.candidates, lane, kRanked) + at,
+                     *own = step.of<uint32_t>(step.buffers.candidates, lane, kRanked) + at;
+      const float *allScores = whole.of<float>(whole.buffers.unary, lane, kRanked) + at,
+                  *ownScores = step.of<float>(step.buffers.unary, lane, kRanked) + at;
+      for (uint32_t rank = 0, next = 0; rank < SPLASH_DRAFT_CANDIDATES; ++rank) {
+        require(own[rank] % 2 == 1 && own[rank] < kVocabulary, "a draft proposed a token off its keep-list");
+        if (all[rank] % 2 == 0) continue;
+        require(own[next] == all[rank] &&
+                    std::abs(ownScores[next] - allScores[rank]) <= kTileRounding * std::abs(allScores[0]),
+                "a keep-list moved the candidates of lane " + std::to_string(lane) + ", position " +
+                    std::to_string(position));
+        ++next, ++compared;
+      }
+    }
+  require(compared > kPositions, "the whole head's candidates hold too few kept tokens to compare");
+  requireAsAlone(backend, plans, kept, lanes);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -321,6 +350,7 @@ int main(int argc, char **argv) {
     lanesProposeAsAlone(backend, plans, draft);
     lanesProposeFromTheirOwnVocabularies(backend, plans, draft);
     anAdapterCorrectsItsLanesAlone(backend, plans, draft);
+    aKeepListNarrowsTheHead(backend, plans, draft);
     std::cout << "draft head: PASS, a wide step's scores within " << largestRounding << " of a lane's alone\n";
     return 0;
   } catch (const std::exception &error) {

@@ -135,6 +135,11 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(codebooks.successor, codebook, "draft successor codebook");
   SelectorBatchParams params{};
   addTop(graph, buffers, logits, lanes, shards, positions, params);
+  if (logits.kept) {
+    requireBytes(logits.kept, uint64_t{params.run[0].tokens} * sizeof(uint32_t), "draft kept token");
+    graph.add("draft_select_kept", {buffers.partialIds, logits.kept}, params,
+              {uint64_t{count} * positions * shards, 1, 1}, {SPLASH_DRAFT_CANDIDATES, 1, 1});
+  }
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
              buffers.unary, buffers.selectorHidden, codebooks.predecessor,

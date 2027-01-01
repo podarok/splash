@@ -725,6 +725,19 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--draft-adapter"),
     ),
     ServeOption(
+        "--draft-keep-list",
+        "requests",
+        dict(
+            type=parse_mtp_file,
+            default=None,
+            metavar="FILE",
+            help="the token ids a DFlash2 draft proposes from, one a line, so "
+            "that it reads those rows of the output head alone; the target "
+            "still chooses from every token (default: none)",
+        ),
+        engine=EngineArgument("--draft-keep-list"),
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(
@@ -1327,6 +1340,8 @@ def check_serve_arguments(parser, args):
             parser.error(f"{option.flag} needs --mtp-predictor")
     if args.draft_adapter is not None and args.mtp_predictor is not None:
         parser.error("--draft-adapter corrects the draft --mtp-predictor replaces")
+    if args.draft_keep_list is not None and args.mtp_predictor is not None:
+        parser.error("--draft-keep-list is for the draft --mtp-predictor replaces")
     if args.reasoning_after_failure is not None and args.reasoning_by_step is None:
         parser.error("--reasoning-after-failure needs --reasoning-by-step")
     if args.recalibrate_ane and args.disable_ane:

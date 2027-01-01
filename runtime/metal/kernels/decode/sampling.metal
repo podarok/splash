@@ -876,6 +876,15 @@ kernel void draft_select_top16_sharded(
   }
 }
 
+// The partial top-16 of a head that holds listed rows alone, from its columns to their tokens. The list ascends, so the
+// order of equal scores stays; a place without an entry stays as it is.
+kernel void draft_select_kept(device uint *partial_ids [[buffer(0)]], device const uint *kept [[buffer(1)]],
+                              constant SelectorBatchParams &params [[buffer(2)]],
+                              uint id [[thread_position_in_grid]]) {
+  const uint column = partial_ids[id];
+  if (column < params.run[0].tokens) partial_ids[id] = kept[column];
+}
+
 // Merges the sorted shard partials of one row (a power of two of them) into rank order, lane `rank` keeping its entry.
 inline void top16_merge_shards(device const uint *partial_ids,
                                device const float *partial_values,

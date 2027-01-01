@@ -85,6 +85,8 @@ struct ModelDescriptor final {
   std::optional<std::filesystem::path> predictorAdapter;
   // The same for a DFlash2 draft.
   std::optional<std::filesystem::path> draftAdapter;
+  // The tokens a DFlash2 draft proposes from (readDraftKeepList), for a shorter head; none for the family's own.
+  std::optional<std::filesystem::path> draftKeepList;
   // The share of accepted drafts from which one lane drafts a second token with it; none for the measured one.
   std::optional<double> secondDraftAt;
   std::optional<LoraAdapterLayout> lora;
@@ -134,6 +136,8 @@ struct ModelDescriptor final {
 [[nodiscard]] ModelDescriptor withPredictorAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 // The same for a model that drafts with a DFlash2 draft.
 [[nodiscard]] ModelDescriptor withDraftAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// `model`, whose DFlash2 draft proposes from the tokens of `list` alone. Throws for a model without such a draft.
+[[nodiscard]] ModelDescriptor withDraftKeepList(ModelDescriptor model, const std::filesystem::path &list);
 // `model` with the loop in `adapter`. Throws for a target other than a Qwen4 or a loop Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 

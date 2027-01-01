@@ -88,6 +88,8 @@ struct DraftLogits final {
   std::array<DraftTokenRun, SPLASH_DRAFT_TOKEN_RUNS> runs{};
   uint32_t count = 0;
   std::array<uint8_t, SPLASH_MAXIMUM_BATCH_WIDTH> places{};
+  // uint32, ascending: the token of each column of a head that holds listed rows alone; none where columns are tokens.
+  metal::MetalBuffer kept{};
 
   // Adds the block of places 0 to `lanes` - 1, rows `stride` floats apart from float `first` on.
   void add(std::span<const Projection::RowRange> tokens, uint32_t stride, uint32_t lanes, uint64_t first);

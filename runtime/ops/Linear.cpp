@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -153,6 +154,58 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   result.destination = destination;
   result.rotation = rotation;
   result.lora = std::move(update);
+  return result;
+}
+
+Projection Projection::gathered(metal::MetalBackend &backend, std::span<const uint32_t> kept,
+                                std::string_view label) const {
+  if (weights_.segments.size() != 1 || planeInputs_ || rotation || lora ||
+      weights_.segments.front().layout != QuantizedSegment::Layout::Planes || weights_.segments.front().isTrellis())
+    throw std::invalid_argument("rows are gathered from a projection of one quantized tensor");
+  const QuantizedSegment &tensor = weights_.segments.front();
+  if (kept.empty() || kept.size() % QUANT_TILE_ROWS ||
+      std::ranges::any_of(kept, [&](uint32_t row) { return row >= tensor.outputSize; }))
+    throw std::invalid_argument("the gathered rows are whole QUANT_TILE_ROWS tiles of the tensor's rows");
+  const QuantFormat &format = tensor.format();
+  // A plane holds units of `bytes` as [tile][unit][row of the tile].
+  struct Plane final {
+    const metal::MetalBuffer &from;
+    uint64_t units, bytes, offset = 0;
+  };
+  const uint64_t groups = inputSize / 32;
+  std::array<Plane, 4> planes{{{tensor.plane0, groups, format.plane0_bytes},
+                               {tensor.plane1, tensor.plane1 ? groups : 0, format.plane1_bytes},
+                               {tensor.meta, groups / format.meta_groups, format.meta_bytes},
+                               {tensor.norms, tensor.norms ? uint64_t{1} : 0, sizeof(float)}}};
+  constexpr uint64_t kAlignment = 256;
+  uint64_t bytes = 0;
+  for (Plane &plane : planes) {
+    plane.offset = bytes;
+    bytes += (kept.size() * plane.units * plane.bytes + kAlignment - 1) / kAlignment * kAlignment;
+  }
+  const metal::MetalBuffer copy = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+  const auto view = [&](const Plane &plane) {
+    const uint64_t size = kept.size() * plane.units * plane.bytes;
+    return size ? backend.view(copy, plane.offset, size) : metal::MetalBuffer{};
+  };
+  for (const Plane &plane : planes) {
+    if (!plane.units || !plane.bytes) continue;
+    const auto *const from = static_cast<const uint8_t *>(plane.from.contents());
+    auto *const to = static_cast<uint8_t *>(copy.contents()) + plane.offset;
+    const auto at = [&](uint64_t row, uint64_t unit) {
+      return ((row / QUANT_TILE_ROWS * plane.units + unit) * QUANT_TILE_ROWS + row % QUANT_TILE_ROWS) * plane.bytes;
+    };
+    for (size_t row = 0; row < kept.size(); ++row)
+      for (uint64_t unit = 0; unit < plane.units; ++unit)
+        std::memcpy(to + at(row, unit), from + at(kept[row], unit), plane.bytes);
+  }
+  const auto rows = static_cast<uint32_t>(kept.size());
+  QuantizedSegment segment = QuantizedSegment::planes(tensor.formatId, rows, inputSize, view(planes[0]),
+                                                      view(planes[1]), view(planes[2]));
+  segment.codes = tensor.codes;
+  segment.norms = view(planes[3]);
+  Projection result(rows, inputSize, BlockWeights{{std::move(segment)}});
+  result.destination = destination;
   return result;
 }
 

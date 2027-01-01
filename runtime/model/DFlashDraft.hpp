@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <array>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -224,6 +225,8 @@ struct DFlashDraftWeights final {
   // The mask token's BF16 embedding, or none.
   metal::MetalBuffer maskEmbedding;
   std::optional<PredictorAdapterWeights> adapter;
+  // The tokens it proposes from (readDraftKeepList); empty: those of the target's draft vocabularies.
+  std::vector<uint32_t> keep;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
 };
@@ -233,6 +236,10 @@ class DraftCheckpointLoader;
 [[nodiscard]] DFlashDraftWeights
 loadDFlashDraftWeights(metal::MetalBackend &backend, DraftCheckpointLoader &files,
                        DFlashDraftLayout layout);
+
+// The line "# splash-draft-list v1 vocab=V", then a token id a line, ascending, whole tiles of 64 of them. Throws
+// WeightStoreError for any other file.
+[[nodiscard]] std::vector<uint32_t> readDraftKeepList(const std::filesystem::path &path, uint32_t vocabulary);
 
 // A decode step: the lanes' order in the head, a wider vocabulary's first, and how many propose from each vocabulary or
 // a wider one, the narrowest first.
@@ -313,6 +320,8 @@ private:
   ops::LogitFinishValues finish_;
   // Their heads are planned as the subset's (ops::Projection::plannedAs), so none may add more rows than it holds.
   std::vector<Vocabulary> vocabularies_;
+  // DraftLogits::kept, with a keep-list.
+  metal::MetalBuffer kept_;
   // Each layer's key and value rows of its QKV projection, views of its planes.
   std::vector<ops::Projection> contextKvProjections_;
 };
